@@ -69,7 +69,7 @@ use crate::{
         effects::{EffType, EffectVar},
         r#trait::{Trait, TraitAssociatedConstIndex},
         r#type::{SubscriptType, Type, TypeDef},
-        type_inference::effect_solver::EffectConstraintOrigin,
+        type_inference::{effect_solver::EffectConstraintOrigin, unify::UnifiedTypeInference},
         type_like::TypeLike,
         type_properties::{
             TypeDefEnv, TypePropertyEnv, concrete_type_is_trivial_copy, trivial_copy_impl_key,
@@ -684,6 +684,27 @@ impl<'a> TraitSolver<'a> {
         types
             .into_iter()
             .flat_map(TypeLike::inner_ty_vars)
+            .map(|var| var.name() + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// An inference of its own for matching `types`, which knows their type variables and the
+    /// modes that they leave open.
+    fn scratch_inference<'t>(
+        types: impl IntoIterator<Item = &'t Type> + Clone,
+    ) -> UnifiedTypeInference {
+        let mut ty_inf = UnifiedTypeInference::new_with_ty_vars(Self::type_var_capacity_for_types(
+            types.clone(),
+        ));
+        ty_inf.add_mut_vars(Self::mut_var_capacity_for_types(types));
+        ty_inf
+    }
+
+    fn mut_var_capacity_for_types<'t>(types: impl IntoIterator<Item = &'t Type>) -> u32 {
+        types
+            .into_iter()
+            .flat_map(|ty| ty.summary().free_mut_vars.iter().collect::<Vec<_>>())
             .map(|var| var.name() + 1)
             .max()
             .unwrap_or(0)

@@ -9,7 +9,8 @@ use std::{env, fs};
 
 use ariadne::{Label, Source};
 use ferlium::compiler::error::{
-    CompilationError, CompilationErrorImpl, LocatedError, MutabilityMustBeWhat,
+    CompilationError, CompilationErrorImpl, LocatedError, MUTABILITY_BY_DEFAULT_HINT,
+    MutabilityMustBeWhat,
 };
 use ferlium::format::FormatWith;
 use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
@@ -145,6 +146,7 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
             reason_span,
             what,
             ctx,
+            by_default,
         } => {
             let source = &src[source_span.as_range()];
             let reason = &src[reason_span.as_range()];
@@ -154,22 +156,25 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
             let reason_span = Span(*reason_span);
             use MutabilityMustBeWhat::*;
             match what {
-                Mutable => Report::build(ReportKind::Error, span)
-                    .with_message(format!("{subject} must be mutable."))
-                    .with_label(
-                        Label::new(source_span)
-                            .with_message("This expression is just a value.")
-                            .with_color(Color::Blue),
-                    )
-                    .with_label(
-                        Label::new(reason_span)
-                            .with_message("But it must be mutable due to this.")
-                            .with_color(Color::Green)
-                            .with_order(1),
-                    )
-                    .finish()
-                    .eprint(&mut cache)
-                    .unwrap(),
+                Mutable => {
+                    let mut report = Report::build(ReportKind::Error, span)
+                        .with_message(format!("{subject} must be mutable."))
+                        .with_label(
+                            Label::new(source_span)
+                                .with_message("This expression is just a value.")
+                                .with_color(Color::Blue),
+                        )
+                        .with_label(
+                            Label::new(reason_span)
+                                .with_message("But it must be mutable due to this.")
+                                .with_color(Color::Green)
+                                .with_order(1),
+                        );
+                    if *by_default {
+                        report = report.with_help(MUTABILITY_BY_DEFAULT_HINT);
+                    }
+                    report.finish().eprint(&mut cache).unwrap()
+                }
                 Constant => Report::build(ReportKind::Error, span)
                     .with_message(format!("{subject} must be constant."))
                     .with_label(

@@ -9,8 +9,15 @@ use super::{selection::SelectionPhase, substitution::InstSubst, unify::UnifiedTy
 use crate::{
     FxHashMap, FxHashSet,
     compiler::error::InternalCompilationError,
-    hir::{self, NodeArena, NodeId, NodeKind},
-    module::{LocalDecl, ModuleEnv, PendingTakeLocalValueMode, TraitId, id::Id},
+    hir::{
+        self, NodeArena, NodeId, NodeKind,
+        borrow_checker::{
+            BorrowContext, call_arguments, let_arguments_overlapping_later_argument_writes,
+            let_arguments_overlapping_mutable,
+        },
+        function::ArgConvention,
+    },
+    module::{LocalDecl, LocalDeclId, ModuleEnv, PendingTakeLocalValueMode, TraitId, id::Id},
     parser::location::Location,
     std::{
         core_traits_names::{NUM_TRAIT_NAME, VALUE_TRAIT_NAME},
@@ -27,6 +34,18 @@ use crate::{
         type_scheme::PubTypeConstraint,
     },
 };
+
+/// Whether the call `kind` returns a place.
+fn call_returns_place(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::FunctionApply(app) => app.ty.returns_place(),
+        NodeKind::SubscriptApply(app) => app.ty.returns_place(),
+        NodeKind::StaticApply(app) => app.ty.returns_place(),
+        NodeKind::TraitMethodApply(app) => app.ty.returns_place(),
+        NodeKind::CallDictionaryFunction(call) => call.ty.returns_place(),
+        _ => false,
+    }
+}
 
 /// A transitive boundary over public constraints, defined by seed type variables.
 #[derive(Debug, Clone, Default)]
@@ -390,7 +409,7 @@ impl UnifiedTypeInference {
     /// Resolve local ownership decisions and activate the `Value` constraints that are still needed.
     pub fn resolve_local_storage_and_activate_value_constraints(
         &mut self,
-        arena: &NodeArena,
+        arena: &mut NodeArena,
         root: NodeId,
         locals: &mut [LocalDecl],
         value_trait_id: TraitId,
@@ -418,7 +437,155 @@ impl UnifiedTypeInference {
         self.activate_take_local_value_constraints(arena, root, locals, value_trait_id, env)?;
         self.activate_assignment_value_constraints(arena, root, locals, value_trait_id, env)?;
         self.activate_product_layout_constraints(arena, root, value_trait_id, env)?;
+        self.activate_call_argument_value_constraints(arena, root, value_trait_id, env)?;
         Ok(())
+    }
+
+    /// Decides how each call through a value passes its arguments, from the modes of its
+    /// callee, and asks for the `Value` that its snapshots and temporaries need, as elaboration
+    /// will plan them. A call with a mode that is still open is left to the next activation:
+    /// modes are all known after the first publication.
+    fn activate_call_argument_value_constraints(
+        &mut self,
+        arena: &mut NodeArena,
+        root: NodeId,
+        value_trait_id: TraitId,
+        env: ModuleEnv<'_>,
+    ) -> Result<(), InternalCompilationError> {
+        // First how every call passes its arguments: what one argument writes while it is
+        // evaluated depends on the calls within it.
+        let mut calls = Vec::new();
+        self.set_value_call_passing(arena, root, &mut calls);
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let calls = calls.into_iter().collect::<FxHashSet<_>>();
+        let mut aliases = FxHashMap::default();
+        self.add_call_argument_value_constraints(
+            arena,
+            root,
+            &calls,
+            &mut aliases,
+            value_trait_id,
+            env,
+        )?;
+        Ok(())
+    }
+
+    /// Sets the passing of the calls through a value under `node` whose modes are all known,
+    /// and collects these calls.
+    fn set_value_call_passing(
+        &mut self,
+        arena: &mut NodeArena,
+        node: NodeId,
+        calls: &mut Vec<NodeId>,
+    ) {
+        for child in arena[node].kind.child_node_ids() {
+            self.set_value_call_passing(arena, child, calls);
+        }
+        let NodeKind::FunctionApply(app) = &mut arena[node].kind else {
+            return;
+        };
+        let modes = app
+            .ty
+            .fn_ty
+            .args
+            .iter()
+            .map(|arg| self.substitute_in_mut_type(arg.mut_ty))
+            .collect::<Vec<_>>();
+        if modes.iter().any(|mode| mode.is_variable()) {
+            return;
+        }
+        for (argument, mode) in app.arguments.iter_mut().zip(modes) {
+            argument.passing = if mode.is_mutable() {
+                ArgConvention::MutableRef
+            } else {
+                ArgConvention::Let
+            };
+        }
+        calls.push(node);
+    }
+
+    /// Asks for the `Value` of the arguments under `node` that need a snapshot or a temporary,
+    /// and returns whether `node` holds one of `calls`, whose passing was just decided.
+    ///
+    /// Such a call gets all its requirements here. A call of another kind had its own at the
+    /// walk, but for what an argument writes while it is evaluated, which a call within that
+    /// argument can now do.
+    fn add_call_argument_value_constraints(
+        &mut self,
+        arena: &NodeArena,
+        node: NodeId,
+        calls: &FxHashSet<NodeId>,
+        aliases: &mut FxHashMap<LocalDeclId, NodeId>,
+        value_trait_id: TraitId,
+        env: ModuleEnv<'_>,
+    ) -> Result<bool, InternalCompilationError> {
+        // A binding of an accessor stands for the place that the accessor gives, within its body.
+        let binding = match &arena[node].kind {
+            NodeKind::WithYielded(with) => Some((with.binding, with.accessor, with.body)),
+            NodeKind::WithPlace(with) => Some((with.binding, with.place, with.body)),
+            _ => None,
+        };
+        let mut holds_call = false;
+        for child in arena[node].kind.child_node_ids() {
+            let scoped = binding.filter(|(_, _, body)| *body == child);
+            let previous = scoped.map(|(binding, source, _)| aliases.insert(binding, source));
+            holds_call |= self.add_call_argument_value_constraints(
+                arena,
+                child,
+                calls,
+                aliases,
+                value_trait_id,
+                env,
+            )?;
+            if let Some((binding, _, _)) = scoped {
+                match previous.flatten() {
+                    Some(previous) => aliases.insert(binding, previous),
+                    None => aliases.remove(&binding),
+                };
+            }
+        }
+        let decided = calls.contains(&node);
+        let Some(arguments) = call_arguments(&arena[node].kind) else {
+            return Ok(holds_call);
+        };
+        if !decided && !holds_call {
+            return Ok(false);
+        }
+        let context = BorrowContext::new(env.modules, aliases);
+        let mut needs_value = vec![false; arguments.len()];
+        for (let_index, _) in
+            let_arguments_overlapping_later_argument_writes(arena, arguments, &context)
+        {
+            needs_value[let_index] = true;
+        }
+        if decided {
+            for (let_index, _) in let_arguments_overlapping_mutable(arena, arguments, &context) {
+                needs_value[let_index] = true;
+            }
+            for (index, argument) in arguments.iter().enumerate() {
+                // A value that is not in caller storage is held in a temporary for the call.
+                if argument.passing == ArgConvention::Let
+                    && !hir::node_is_stable_place_reference(arena, argument.value)
+                {
+                    needs_value[index] = true;
+                }
+            }
+        } else if call_returns_place(&arena[node].kind)
+            && let Some(base) = hir::addressor_place_base_argument_index(arena, arguments)
+        {
+            // A returned place stays rooted in the caller's storage, which is not snapshotted.
+            needs_value[base] = false;
+        }
+        let span = arena[node].span;
+        for (argument, needs_value) in arguments.iter().zip(needs_value) {
+            if needs_value {
+                let ty = arena[argument.value].ty;
+                self.add_activated_value_constraint(value_trait_id, ty, span, env)?;
+            }
+        }
+        Ok(true)
     }
 
     /// Replace the public prerequisite of a compiler-derived `Value<X>` application with the
@@ -568,7 +735,7 @@ impl UnifiedTypeInference {
         let node = &arena[node_id];
         if let NodeKind::TakeLocalValue(take) = &node.kind
             && matches!(take.mode, PendingTakeLocalValueMode::Unknown)
-            && !locals[take.id.as_index()].owns_storage()
+            && !locals[take.id.as_index()].may_own_storage()
         {
             self.add_activated_value_constraint(value_trait_id, node.ty, node.span, env)?;
         }
@@ -676,7 +843,8 @@ impl UnifiedTypeInference {
             self.remaining_ty_constraints.replace(remaining);
             // Normalize and deduplicate once against the pass's final bindings.
             self.normalize_remaining_constraints()?;
-            let bounds_progress = self.propagate_type_bounds()?
+            let bounds_progress = self.release_write_backs()?
+                | self.propagate_type_bounds()?
                 | self.select_lower_bounds(false, SelectionPhase::Inference)?;
             let new_remaining_constraints = self
                 .remaining_ty_constraints
@@ -1239,8 +1407,15 @@ impl UnifiedTypeInference {
             self.resolve_remaining_constraints_to_fixed_point(trait_solver, arena)?;
             self.publish_type_bounds()?;
             let after: FxHashSet<_> = self.remaining_ty_constraints.iter().cloned().collect();
+            // Publication is where solving has nothing left to do: a mode that nothing waiting
+            // can decide is by value from here, which can let more be solved.
             if before == after {
-                return Ok(());
+                if !self.default_eligible_modes()? {
+                    return Ok(());
+                }
+                // What waited for these modes is solved before anything more is published: an
+                // application that they let answer can decide what publication would force.
+                self.resolve_remaining_constraints_to_fixed_point(trait_solver, arena)?;
             }
         }
     }

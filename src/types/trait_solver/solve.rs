@@ -1064,9 +1064,7 @@ impl<'a> TraitSolver<'a> {
                         continue;
                     }
                 }
-                let mut ty_inf = UnifiedTypeInference::new_with_ty_vars(
-                    Self::type_var_capacity_for_types(input_tys),
-                );
+                let mut ty_inf = Self::scratch_inference(input_tys);
                 for _ in 0..Self::effect_var_capacity(input_tys, &[]) {
                     ty_inf.fresh_effect_var();
                 }
@@ -1361,6 +1359,7 @@ impl<'a> TraitSolver<'a> {
     ) -> Result<SymbolicApplication, InternalCompilationError> {
         let sub_key = candidate.sub_key;
         let mut ty_inf = UnifiedTypeInference::new_with_ty_vars(type_var_base);
+        ty_inf.add_mut_vars(Self::mut_var_capacity_for_types(input_tys));
         for _ in 0..effect_var_base {
             ty_inf.fresh_effect_var();
         }

@@ -127,7 +127,7 @@ pub fn is_empty(seq) {
 }
 
 /// Reduces the sequence seq to a single value by repeatedly applying f, left to right.
-pub fn fold(seq, init, f) {
+pub fn fold(seq, init, f: (&mut _, _) -> _) {
 	let mut it = iter(seq);
 	let mut acc = init;
 	loop {
@@ -142,7 +142,7 @@ pub fn fold(seq, init, f) {
 }
 
 /// Reduces the sequence seq to a single value by repeatedly applying f, left to right, as long as f returns Continue.
-pub fn try_fold(seq, init, f) {
+pub fn try_fold(seq, init, f: (&mut _, _) -> _) {
 	let mut it = iter(seq);
 	let mut acc = init;
 	loop {

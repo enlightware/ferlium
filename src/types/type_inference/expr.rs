@@ -178,6 +178,10 @@ pub struct TypeInference {
     pub(super) ty_constraints: Vec<TypeConstraint>,
     pub(super) mut_unification_table: InPlaceUnificationTable<MutVarKey>,
     pub(super) mut_constraints: Vec<MutConstraint>,
+    /// The modes of the parameters of callees whose type is not known where they are called,
+    /// each with its call and the index of its argument: solving types decides them, where
+    /// every other mutability is decided before.
+    pub(super) open_modes: Vec<(MutVar, Location, usize)>,
     pub(super) ty_coverage_constraints: Vec<(Location, Type, Vec<LiteralValue>)>,
     pub(super) effects: EffectSolver,
     /// Memoised results of `TrivialCopy` solver probes keyed by the queried concrete type.
@@ -1742,7 +1746,12 @@ impl TypeInference {
                             )?;
                             (nodes, params, effects, diverge)
                         }
-                        None => self.infer_exprs_ret_arg_ty_until_never(env, &data.args)?,
+                        None => self.infer_exprs_ret_arg_ty_until_never(
+                            env,
+                            &data.args,
+                            sp(data.func),
+                            expr_span,
+                        )?,
                     };
                     if args_diverge {
                         let nodes =
@@ -1810,14 +1819,12 @@ impl TypeInference {
                             .as_deref()
                             .filter(|abi_args| abi_args.len() == args_tys.len())
                             .unwrap_or(&args_tys);
-                        let prepared_arguments = self.prepare_call_arguments(
+                        let prepared_arguments = self.prepare_value_call_arguments(
                             env,
                             &mut args_nodes,
                             &args_tys,
                             abi_arg_tys,
-                            false,
                             expr_span,
-                            None,
                         );
                         // Store and return the result
                         let call = K::FunctionApply(b(hir::FunctionApplication {
@@ -5284,6 +5291,37 @@ impl TypeInference {
         arguments
     }
 
+    /// Prepares the arguments of a call through a value. How its callee takes each of them is
+    /// known for sure only once types are solved, and decides which need `Value` for a
+    /// snapshot or a temporary: see `activate_call_argument_value_constraints`. Here a place
+    /// is prepared as its mode asks, and as both modes ask while the mode is open.
+    fn prepare_value_call_arguments(
+        &mut self,
+        env: &mut TypingEnv,
+        args: &mut [NodeId],
+        arg_tys: &[FnArgType],
+        abi_arg_tys: &[FnArgType],
+        span: Location,
+    ) -> Vec<CallArgument> {
+        let arg_passing = self.argument_passing_for_args(arg_tys, abi_arg_tys, None);
+        for ((arg, arg_ty), passing) in args.iter_mut().zip(arg_tys).zip(&arg_passing) {
+            let open = arg_ty.mut_ty.is_variable();
+            let by_value = open || *passing == ArgConvention::Let;
+            let mutable = open || *passing == ArgConvention::MutableRef;
+            if by_value && Self::node_is_scoped_place_value(env.ir_arena, *arg) {
+                let prepared = self.prepare_scoped_place_value_for_consumer(env, *arg);
+                *arg = self.wrap_prepared_call_place(env, prepared, *arg);
+            }
+            if node_is_place_reference(env.ir_arena, *arg)
+                && (mutable || !node_is_stable_place_reference(env.ir_arena, *arg))
+            {
+                let prepared = self.prepare_place_for_consumer(env, *arg, span);
+                *arg = self.wrap_prepared_call_place(env, prepared, *arg);
+            }
+        }
+        CallArgument::from_value_slice_and_passing(args, arg_passing)
+    }
+
     /// Keep place-normalization work at the argument's source evaluation position.
     /// Generated locals are cleaned by the call's enclosing scope, so this inner block owns no
     /// cleanup itself. In particular, writes in the prefix remain visible to final call-lifetime
@@ -6557,23 +6595,32 @@ impl TypeInference {
     //     Ok((nodes_and_tys, combined_effects))
     // }
 
+    /// Checks the arguments of a callee whose type is not known here. Each parameter gets a
+    /// type and a mode of its own, which solving types decides from what the callee turns out
+    /// to be: the argument tells what it can supply, not how it is taken.
     fn infer_exprs_ret_arg_ty_until_never(
         &mut self,
         env: &mut TypingEnv,
         exprs: &[DExprId],
+        callee_span: Location,
+        call_span: Location,
     ) -> Result<(Vec<NodeId>, Vec<FnArgType>, EffType, bool), InternalCompilationError> {
         let mut node_ids = Vec::with_capacity(exprs.len());
         let mut tys = Vec::with_capacity(exprs.len());
         let mut effects = Vec::with_capacity(exprs.len());
         let mut diverges = false;
-        for expr in exprs {
-            let (node_id, mut_ty) = self.infer_expr(env, *expr)?;
-            let ty = env.ir_arena[node_id].ty;
+        for (index, expr) in exprs.iter().enumerate() {
+            let ty = self.fresh_type_var_ty();
+            let mode = self.fresh_mut_var();
+            self.open_modes.push((mode, call_span, index));
+            let mode = MutType::variable(mode);
+            let node_id = self.check_expr(env, *expr, ty, mode, callee_span)?;
             let expr_effects = env.ir_arena[node_id].effects.clone();
+            let diverging = env.ir_arena[node_id].ty == Type::never();
             node_ids.push(node_id);
-            tys.push(FnArgType::new(ty, mut_ty));
+            tys.push(FnArgType::new(ty, mode));
             effects.push(expr_effects);
-            if ty == Type::never() {
+            if diverging {
                 diverges = true;
                 break;
             }

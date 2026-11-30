@@ -12,7 +12,7 @@ use test_log::test;
 
 use indoc::indoc;
 
-use crate::harness::{TestSession, float, int, variant_0};
+use crate::harness::{TestSession, float, int, signature, variant_0};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -176,6 +176,271 @@ fn a_function_value_of_known_type_tells_how_its_arguments_are_passed() {
     }
 }
 
+/// A callee whose type is not known where it is called takes each argument by value unless
+/// something requires it mutable: a function written to it that mutates, its own body for a
+/// lambda, or an annotation. What the argument is does not decide.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_callee_of_unknown_type_takes_a_value_unless_required_mutable() {
+    let prelude = "fn bump(c: &mut int) { c += 1 }
+         fn read(c: int) { () }
+         fn pair(a: int, b: int) -> int { a * 10 + b }
+         fn both(a: int, b: &mut int) -> int { b += 1; a }";
+    for (body, expected) in [
+        // Nothing in `forward` requires `g` to mutate, even with a mutable argument.
+        (
+            "fn forward(g, p: &mut int) { g(p) } let mut x = 1; forward(read, x); x",
+            1,
+        ),
+        (
+            "fn forward(g: (&mut int) -> (), p: &mut int) { g(p) }
+             let mut x = 1; forward(bump, x); x",
+            2,
+        ),
+        ("fn twice(g) { let mut q = 1; g(q, q) } twice(pair)", 11),
+        // A mutable local is called as what is written to it makes it, in whatever order.
+        ("let mut x = 1; let mut f = read; f = bump; f(x); x", 2),
+        (
+            "let mut x = 1; let mut f = bump; f(x); f = read; f(x); x",
+            2,
+        ),
+        ("let mut p = (0, 5); let mut g = bump; g(p.1); p.1", 6),
+        ("let mut xs = [1, 2]; let mut g = bump; g(xs[1]); xs[1]", 3),
+        ("let mut q = 1; let mut g = pair; g(q, q)", 11),
+        // A lambda takes its parameter as its body uses it.
+        ("let mut p = (0, 5); let g = |c| { c += 1 }; g(p.1); p.1", 6),
+        // An argument taken by value is snapshotted before another one writes its place.
+        ("let mut q = 1; let mut g = both; g(q, q) * 10 + q", 12),
+        (
+            "let mut q = 1; let g = |a, b| { b += 1; a }; g(q, q) * 10 + q",
+            12,
+        ),
+        // A write to the callable within one of its arguments counts.
+        (
+            "let mut x = 1; let xs = [1]; let mut f = read; let mut sink = read;
+             sink(xs[{ f = bump; 0 }]); f(x); x",
+            2,
+        ),
+        // The reducer of a fold may update its accumulator in place, or only read it.
+        ("fold([1, 2, 3], 0, |acc, x| { acc += x; acc })", 6),
+        ("fold([1, 2, 3], 0, |acc, x| acc + x)", 6),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // What mutates does not fit a callee that takes a value, and no value is a mutable place,
+    // in whatever order the callable is written.
+    for body in [
+        "fn forward(g, p: &mut int) { g(p) } let mut x = 1; forward(bump, x)",
+        "let mut g = read; g = bump; g(1)",
+        "let mut g = bump; g = read; g(1)",
+        "let p = (0, 5); let mut g = read; g = bump; g(p.1)",
+        "let p = (0, 5); let mut g = bump; g = read; g(p.1)",
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert!(matches!(
+            TestSession::new().fail_compilation(&source).into_inner(),
+            CompilationErrorImpl::MutabilityMustBe { .. }
+        ));
+    }
+    // Two mutable arguments on one place overlap, for a lambda as for a named function.
+    let source = "let mut q = [1, 2]; let g = |a, b| { a += 1; b += 1 }; g(q[0], q[0])";
+    assert!(matches!(
+        TestSession::new().fail_compilation(source).into_inner(),
+        CompilationErrorImpl::MutablePathsOverlap { .. }
+    ));
+}
+
+/// How a callee takes an argument can decide a type, and that type how another callee takes
+/// its own. A mode is by value only once nothing that waits can decide it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mode_is_by_value_only_once_nothing_can_decide_it() {
+    // `choose_cb` gives a writer for a function that takes a value, and a reader for one that
+    // mutates.
+    let prelude = "fn rd(x: int) -> int { x }
+         fn wr(x: &mut int) -> int { x += 1; x }
+         struct Holder<F>(F)
+         trait Choose<Self |-> Out> { fn choose_cb(s: Self) -> Out; }
+         impl<! E> Choose for <Self = Holder<((int) -> int ! E)> |-> Out = (&mut int) -> int> {
+             fn choose_cb(s: Holder<((int) -> int ! E)>) -> (&mut int) -> int { wr }
+         }
+         impl<! E> Choose for <Self = Holder<((&mut int) -> int ! E)> |-> Out = (int) -> int> {
+             fn choose_cb(s: Holder<((&mut int) -> int ! E)>) -> (int) -> int { rd }
+         }";
+    let cycle = |g: &str, h: &str| {
+        format!(
+            "let mut g{g} = rd; let mut h{h} = rd;
+             let a = |x| g(x); let b = |x| h(x);
+             g = choose_cb(Holder(b)); h = choose_cb(Holder(a));
+             let mut x = 3; let mut y = 3; g(x); h(y); x * 10 + y"
+        )
+    };
+    let writer = ": (&mut int) -> int";
+    for (body, expected) in [
+        // One mode decides another, in the order of the dependency.
+        (
+            "let mut gate = wr; let forward = |x| gate(x);
+             let chosen = choose_cb(Holder(forward)); let mut q = 3; chosen(q); q"
+                .to_string(),
+            3,
+        ),
+        (
+            "let mut gate = rd; let forward = |x| gate(x);
+             let chosen = choose_cb(Holder(forward)); let mut q = 3; chosen(q); q"
+                .to_string(),
+            4,
+        ),
+        // A mode that nothing decides is by value, and only then the one that depends on it.
+        (
+            "let forward = |x| rd(x); let chosen = choose_cb(Holder(forward));
+             let mut q = 3; chosen(q); q"
+                .to_string(),
+            4,
+        ),
+        // Two modes that only decide each other: an annotation on either decides.
+        (cycle("", writer), 34),
+        (cycle(writer, ""), 43),
+        (cycle(writer, writer), 33),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // The same when the output comes from the `where` clause of an impl whose head does not
+    // look at the mode.
+    let outer = "struct Wrapped<F>(F)
+         trait Outer<Self |-> Out> { fn outer(w: Self) -> Out; }
+         impl<F, O> Outer for <Self = Wrapped<F> |-> Out = O> where Holder<F>: Choose<Out = O> {
+             fn outer(w: Wrapped<F>) -> O { choose_cb(Holder(w.0)) }
+         }";
+    for (gate, expected) in [("wr", 3), ("rd", 4)] {
+        let source = format!(
+            "{prelude}\n{outer}
+             let mut gate = {gate}; let forward = |x| gate(x);
+             let chosen = outer(Wrapped(forward)); let mut q = 3; chosen(q); q"
+        );
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // Without an annotation, both are by value, which the writers that this selects do not fit.
+    // The error tells that an annotation decides.
+    let source = format!("{prelude}\n{}", cycle("", ""));
+    assert!(matches!(
+        TestSession::new().fail_compilation(&source).into_inner(),
+        CompilationErrorImpl::MutabilityMustBe {
+            by_default: true,
+            ..
+        }
+    ));
+    // It does not when the argument itself is no mutable place.
+    let source = format!("{prelude}\nlet mut g = rd; g = wr; g(1)");
+    assert!(matches!(
+        TestSession::new().fail_compilation(&source).into_inner(),
+        CompilationErrorImpl::MutabilityMustBe {
+            by_default: false,
+            ..
+        }
+    ));
+
+    // An impl that does not look at the mode is selected while the mode is open: here the
+    // write to `g` then decides it.
+    let source = "fn rd(x: int) -> int { x }
+         fn wr(x: &mut int) -> int { x += 1; x }
+         struct Holder<F>(F)
+         trait Choose<Self |-> Out> { fn choose_cb(s: Self) -> Out; }
+         impl<F> Choose for <Self = Holder<F> |-> Out = (&mut int) -> int> {
+             fn choose_cb(s: Holder<F>) -> (&mut int) -> int { wr }
+         }
+         let mut g = rd; let forward = |x| g(x); g = choose_cb(Holder(forward));
+         let mut q = 3; g(q); q";
+    assert_val_eq!(TestSession::new().run(source), int(4));
+
+    // A default decides a callee through two applications that follow each other.
+    let prelude = "fn rd(x: int) -> int { x }
+         fn wr(x: &mut int) -> int { x += 1; x }
+         struct Holder<F>(F)
+         trait Tag<Self |-> Out> { fn tag(h: Self) -> Out; }
+         impl<! E> Tag for <Self = Holder<((int) -> int ! E)> |-> Out = int> {
+             fn tag(h: Holder<((int) -> int ! E)>) -> int { 0 }
+         }
+         impl<! E> Tag for <Self = Holder<((&mut int) -> int ! E)> |-> Out = bool> {
+             fn tag(h: Holder<((&mut int) -> int ! E)>) -> bool { true }
+         }
+         trait Pick<Self |-> Out> { fn pick(s: Self) -> Out; }
+         impl Pick for <Self = int |-> Out = (&mut int) -> int> {
+             fn pick(s: int) -> (&mut int) -> int { wr }
+         }
+         impl Pick for <Self = bool |-> Out = (int) -> int> {
+             fn pick(s: bool) -> (int) -> int { rd }
+         }";
+    for (gate, g) in [("", ""), (": (int) -> int", ""), ("", writer)] {
+        let source = format!(
+            "{prelude}
+             fn test(gate{gate}) -> int {{
+                 let forward = |x| gate(x);
+                 let mut g{g} = rd;
+                 g = pick(tag(Holder(forward)));
+                 let mut q = 3; g(q); q
+             }}
+             test(rd)"
+        );
+        assert_val_eq!(TestSession::new().run(&source), int(4));
+    }
+}
+
+/// A snapshot of an argument needs `Value`, and whether there is one depends on how the callee
+/// takes its arguments and on what they are.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn value_for_a_snapshot_follows_the_modes_of_the_callee() {
+    let source = "fn same<T>(f: (T, T) -> (), x: T) { f(x, x) }
+         fn mixed<T>(f: (T, &mut T) -> (), x: &mut T) { f(x, x) }
+         fn apart<T>(f: (T, &mut T) -> (), x: T, y: &mut T) { f(x, y) }
+         // The same through a mutable local, whose modes are known only once types are solved.
+         fn late_same<T>(f: (T, T) -> (), x: &mut T) { let mut g = f; g(x, x) }
+         fn late_mixed<T>(f: (T, &mut T) -> (), x: &mut T) { let mut g = f; g(x, x) }
+         fn late_apart<T>(f: (T, &mut T) -> (), x: T, y: &mut T) { let mut g = f; g(x, y) }";
+    let mut session = TestSession::new();
+    for (name, snapshot) in [
+        ("same", false),
+        ("mixed", true),
+        ("apart", false),
+        ("late_same", false),
+        ("late_mixed", true),
+        ("late_apart", false),
+    ] {
+        let signature = signature(&mut session, source, name);
+        assert_eq!(signature.contains("T: Value"), snapshot, "{signature}");
+    }
+}
+
+/// A mode that is known late decides `Value` beyond the arguments of its own call: for a call
+/// around it, whose earlier argument it may write, and for a local that reads its argument.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mode_known_late_decides_the_value_that_others_need() {
+    // `sink` reads `x` before `g(x)` can write it, so it needs a snapshot if `g` mutates.
+    for (callback, snapshot) in [("(&mut T) -> int", true), ("(T) -> int", false)] {
+        let source = format!(
+            "fn sink<T>(x: T, n: int) -> int {{ n }}
+             fn outer<T>(f: {callback}, x: &mut T) -> int {{
+                 let mut g = f;
+                 sink(x, g(x))
+             }}"
+        );
+        let signature = signature(&mut TestSession::new(), &source, "outer");
+        assert_eq!(signature.contains("T: Value"), snapshot, "{signature}");
+    }
+    // `y` can alias `x` once `g` is known to take `x` by value.
+    let source = "fn observe<T>(y: T) -> int { 0 }
+         fn demo<T>(g, x) -> int {
+             let y: T = x;
+             let n: int = g(x);
+             n + observe(y)
+         }";
+    let signature = signature(&mut TestSession::new(), source, "demo");
+    assert!(!signature.contains("Value"), "{signature}");
+}
+
 /// The result of a call is known to be `never` only once the type of its callee is: discarding
 /// it then asks nothing of it.
 #[test]
@@ -322,7 +587,7 @@ fn an_immutable_argument_to_a_function_value_is_reported_at_the_argument() {
     for call in ["f(a)", "a |> f()"] {
         let source = format!("let f = |x| (x[0] = 1); let a = [1]; {call}");
         let error = session.fail_compilation(&source);
-        let (source_span, reason_span, what, _) = error.as_mutability_must_be().unwrap();
+        let (source_span, reason_span, what, ..) = error.as_mutability_must_be().unwrap();
         assert_eq!(*what, MutabilityMustBeWhat::Mutable);
         assert_eq!(&source[source_span.as_range()], "a");
         assert_eq!(&source[reason_span.as_range()], "f");
@@ -358,9 +623,13 @@ fn a_type_or_field_error_is_reported_before_a_mutability_error() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_mutability_mismatch_on_a_piped_argument_does_not_panic() {
     let mut session = TestSession::new();
-    let error = session.fail_compilation("fn a(mut a) { for Some in a.a |> a() { a |> a() } }");
-    let (_, _, what, ctx) = error.as_mutability_must_be().unwrap();
-    assert_eq!(*what, MutabilityMustBeWhat::Equal);
+    let error = session.fail_compilation(
+        "fn read(c: int) { () }
+         fn bump(c: &mut int) { c += 1 }
+         let mut g = read; g = bump; 1 |> g()",
+    );
+    let (_, _, what, ctx, _) = error.as_mutability_must_be().unwrap();
+    assert_eq!(*what, MutabilityMustBeWhat::Mutable);
     assert_eq!(*ctx, MutabilityMustBeContext::FnTypeArg(0));
 }
 

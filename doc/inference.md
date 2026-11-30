@@ -314,10 +314,10 @@ also described in the [Rust compiler's coercion documentation](https://rustc-dev
 Mutability constraints distinguish having at least the required access from having exactly the
 same mutability. A mutable place can satisfy a read-only requirement; a read-only place cannot
 satisfy a mutable requirement. Both same-type relations require equal mutability. The solver
-resolves mutability constraints before structural type relations, so callable comparisons know
-which arguments require invariance. It saves the first error from these constraints and reports it
-only if solving types succeeds or reports a mutability error. Mutability is not abstracted over in
-type schemes.
+resolves the mutability constraints of expressions before structural type relations, so callable
+comparisons know which arguments require invariance, [open modes](#argument-modes) aside. It
+saves the first error from these constraints and reports it only if solving types succeeds or
+reports a mutability error. Mutability is not abstracted over in type schemes.
 
 Returning a value and exposing a place have different typing requirements. A value may be widened
 by subtyping, while an exposed place preserves its referent type so writes remain valid.
@@ -325,9 +325,24 @@ by subtyping, while an exposed place preserves its referent type so writes remai
 callers do not inspect the result transport convention. A diverging expression supplies neither
 a value nor a place, but its effects and control-flow behavior must still be preserved.
 
-How an argument is passed is decided where its call is written, as mutability is solved before
-types. A callee of known type tells how it takes each argument. For a callee of a type not known
-yet, a mutable variable is passed as one, and any other argument is read.
+### Argument modes
+
+A callee of known type tells how it takes each argument: by value, or as a mutable place. A
+callee whose type is not known where it is called, such as a parameter or a mutable local, takes
+each argument by value unless a function written to it mutates it or an annotation says so; a
+lambda takes each parameter as its body uses it. The argument does not decide: a mutable variable
+passed to an unannotated function parameter is read.
+
+Such a mode is open while types are solved, and what reads it waits: the write-back check of
+callable subtyping, a join or a meet of two callables, and a trait selection whose choice of
+implementation depends on it. At publication, an open mode that nothing waiting can decide
+becomes by value, and what waited for it is solved before more is published. Modes that only
+depend on each other become by value together; what contradicts that is an ordinary error, which
+an annotation resolves.
+
+How a call through a value passes its arguments, and the `Value` that their snapshots need, are
+decided once modes are known. The member of a subscript on the way to an argument is still
+chosen where the call is written.
 
 ### Mutable locals
 

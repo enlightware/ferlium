@@ -241,7 +241,7 @@ fn emit_expr_unsafe_inner(
             .get_mut(lambda_id)
             .expect("expected pending function body");
         ty_inf.resolve_local_storage_and_activate_value_constraints(
-            &descr.code.arena,
+            &mut descr.code.arena,
             descr.code.entry_node_id,
             &mut descr.locals,
             value_trait_id,
@@ -290,7 +290,7 @@ fn emit_expr_unsafe_inner(
                 .get_mut(lambda_id)
                 .expect("pending lambda body");
             ty_inf.resolve_local_storage_and_activate_value_constraints(
-                &descr.code.arena,
+                &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
                 value_trait_id,
@@ -324,6 +324,7 @@ fn emit_expr_unsafe_inner(
             private_impl_module,
         )?;
     }
+    ty_inf.close_modes();
 
     // A type variable of the body or its lambdas that nothing determines defaults to `never`; the
     // expression's own type stays checked, as it is the result.

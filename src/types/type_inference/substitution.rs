@@ -6,7 +6,7 @@ use crate::{
     FxHashMap,
     compiler::error::InternalCompilationError,
     format::FormatWith,
-    hir::{self, FnInstData, dictionary::DictionaryReq},
+    hir::{self, FnInstData, dictionary::DictionaryReq, function::arg_convention_for_arg},
     module::{LocalDecl, LocalStorage, ModuleEnv, PendingModuleFunction},
     types::{
         effects::{EffType, EffectVar, EffectsInstSubst},
@@ -103,6 +103,7 @@ impl UnifiedTypeInference {
         &mut self,
         descr: &mut PendingModuleFunction,
     ) -> Result<()> {
+        self.close_modes();
         let span = descr.code.arena[descr.code.entry_node_id].span;
         descr
             .evidence_plan
@@ -213,20 +214,15 @@ impl UnifiedTypeInference {
         self.lookup_type_var(var)
     }
 
-    fn substitute_mut_lookup(&mut self, mut_ty: MutType, accept_var: bool) -> MutType {
+    fn substitute_mut_lookup(&mut self, mut_ty: MutType) -> MutType {
         match mut_ty {
             MutType::Resolved(_) => mut_ty,
             MutType::Variable(var) => {
                 let root = self.mut_unification_table.find(var);
                 match self.mut_unification_table.probe_value(root) {
                     Some(val) => MutType::resolved(val),
-                    _ => {
-                        if accept_var {
-                            MutType::variable(root)
-                        } else {
-                            panic!("Unresolved mutability variable")
-                        }
-                    }
+                    // An open mode stays a variable until solving ends, see `close_modes`.
+                    _ => MutType::variable(root),
                 }
             }
         }
@@ -272,9 +268,18 @@ impl UnifiedTypeInference {
         arena: &mut hir::NodeArena,
         node_id: hir::NodeId,
     ) -> Result<()> {
+        self.close_modes();
+        self.substitute_in_node_closed(arena, node_id)
+    }
+
+    fn substitute_in_node_closed(
+        &mut self,
+        arena: &mut hir::NodeArena,
+        node_id: hir::NodeId,
+    ) -> Result<()> {
         let children = arena[node_id].kind.child_node_ids();
         for child in children {
-            self.substitute_in_node(arena, child)?;
+            self.substitute_in_node_closed(arena, child)?;
         }
         let span = arena[node_id].span;
         self.substitute_in_node_types(arena, node_id)
@@ -305,6 +310,11 @@ impl UnifiedTypeInference {
             }
             FunctionApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
+                // A call through a value passes each argument as its callee takes it, which is
+                // known now that types are solved.
+                for (argument, arg_ty) in app.arguments.iter_mut().zip(&app.ty.fn_ty.args) {
+                    argument.passing = arg_convention_for_arg(arg_ty);
+                }
             }
             StaticApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
@@ -541,7 +551,7 @@ impl TypeSubstituer for SubstituteTypes<'_> {
     }
 
     fn substitute_mut_type(&mut self, mut_ty: MutType) -> MutType {
-        self.ty_inf.substitute_mut_lookup(mut_ty, false)
+        self.ty_inf.substitute_mut_lookup(mut_ty)
     }
 
     fn affects_type(&mut self, ty: Type) -> bool {
@@ -569,7 +579,7 @@ impl TypeSubstituer for NormalizeTypes<'_> {
     }
 
     fn substitute_mut_type(&mut self, mut_ty: MutType) -> MutType {
-        self.0.substitute_mut_lookup(mut_ty, true)
+        self.0.substitute_mut_lookup(mut_ty)
     }
 
     fn substitute_effect_type(&mut self, eff_ty: &EffType) -> EffType {

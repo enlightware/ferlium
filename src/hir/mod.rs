@@ -326,7 +326,8 @@ pub(crate) fn node_is_stable_storage_place_reference(arena: &NodeArena, node_id:
         && !matches!(arena[node_id].kind, NodeKind::GetTraitMethod(_))
 }
 
-/// Resolve a deferred let-binding storage decision once mutability inference is complete.
+/// Resolve a deferred let-binding storage decision once the mutability of the binding and of
+/// its initializer are known, and return whether the local then owns its storage.
 pub(crate) fn resolve_deferred_local_storage_shape(
     arena: &NodeArena,
     local: &mut LocalDecl<Unelaborated>,
@@ -334,6 +335,10 @@ pub(crate) fn resolve_deferred_local_storage_shape(
     let LocalStorage::Deferred(deferred) = local.storage.clone() else {
         return false;
     };
+    // A mode that is still open can change the decision, which is taken once it is known.
+    if deferred.initializer_mut_ty.is_variable() || deferred.binding_mut_ty.is_variable() {
+        return false;
+    }
 
     let initializer_is_known_immutable = deferred
         .initializer_mut_ty

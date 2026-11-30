@@ -127,6 +127,10 @@ impl ADTAccessType {
     }
 }
 
+/// What to tell when a mutability error comes from a mode that is by value only by default.
+pub const MUTABILITY_BY_DEFAULT_HINT: &str =
+    "nothing else decides how the callable takes this argument: annotate its type to decide";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutabilityMustBeWhat {
     Mutable,
@@ -1292,6 +1296,9 @@ pub enum CompilationErrorImpl<S: Scope> {
         reason_span: Location,
         what: MutabilityMustBeWhat,
         ctx: MutabilityMustBeContext,
+        /// Whether the source takes a value only by default, as nothing decides how its callable
+        /// takes this argument: an annotation on the callable would.
+        by_default: bool,
     },
     TypeMismatch {
         current_ty: S::Type,
@@ -2063,6 +2070,7 @@ impl FormatWith<SourceTable> for CompilationError {
                 reason_span,
                 what,
                 ctx,
+                by_default,
             } => {
                 let subject = ctx.subject(&fmt_span(source_span));
                 let reason_name = fmt_span(reason_span);
@@ -2072,7 +2080,11 @@ impl FormatWith<SourceTable> for CompilationError {
                     Constant => "constant due to",
                     Equal => "of same mutability to",
                 };
-                write!(f, "{subject} must be {what} {reason_name}")
+                write!(f, "{subject} must be {what} {reason_name}")?;
+                if *by_default {
+                    write!(f, ": {MUTABILITY_BY_DEFAULT_HINT}")?;
+                }
+                Ok(())
             }
             TypeMismatch {
                 current_ty,
@@ -3120,11 +3132,13 @@ impl CompilationError {
                 reason_span,
                 what,
                 ctx,
+                by_default,
             } => compilation_error!(MutabilityMustBe {
                 source_span,
                 reason_span,
                 what,
-                ctx
+                ctx,
+                by_default
             }),
             TypeMismatch {
                 current_ty,

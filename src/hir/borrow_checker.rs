@@ -243,7 +243,7 @@ impl Path {
     }
 }
 
-fn call_arguments(kind: &NodeKind) -> Option<&[CallArgument]> {
+pub(crate) fn call_arguments(kind: &NodeKind) -> Option<&[CallArgument]> {
     match kind {
         NodeKind::FunctionApply(app) => Some(&app.arguments),
         NodeKind::SubscriptApply(app) => Some(&app.arguments),

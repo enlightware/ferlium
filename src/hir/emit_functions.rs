@@ -3684,7 +3684,7 @@ fn solve_types(
                 .get_mut(&function_id)
                 .expect("expected pending function body");
             ty_inf.resolve_local_storage_and_activate_value_constraints(
-                &descr.code.arena,
+                &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
                 value_trait_id,
@@ -3760,7 +3760,7 @@ where
                     .get_mut(&function_id)
                     .expect("pending function body");
                 ty_inf.resolve_local_storage_and_activate_value_constraints(
-                    &descr.code.arena,
+                    &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,
                     value_trait_id,
@@ -3778,6 +3778,7 @@ where
             &mut pending_functions,
         );
         elaborate_generated_functions(output, others, &mut pending_functions, generated)?;
+        ty_inf.close_modes();
 
         // A type variable of the methods that nothing determines defaults to `never`; the head
         // and the method types are protected.
@@ -4625,7 +4626,7 @@ fn determine_function_types(
                     .get_mut(&function_id)
                     .expect("pending function body");
                 ty_inf.resolve_local_storage_and_activate_value_constraints(
-                    &descr.code.arena,
+                    &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,
                     value_trait_id,
@@ -4657,6 +4658,7 @@ fn determine_function_types(
         );
         elaborate_generated_functions(output, others, pending_functions, generated)?;
     }
+    ty_inf.close_modes();
     for (id, explicit_root_tys) in local_fns.iter().zip(function_explicit_root_tys.iter()) {
         let descr = &output.functions[id.as_index()];
         let fn_ty = ty_inf.substitute_in_fn_type(&descr.definition.ty_scheme.ty)?;

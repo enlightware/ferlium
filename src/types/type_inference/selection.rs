@@ -161,6 +161,7 @@ impl UnifiedTypeInference {
     fn pending_output_variables(
         &mut self,
         structural_outputs: bool,
+        waiting_for_modes: bool,
         pending: &[PubTypeConstraint],
     ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
         use crate::types::type_scheme::PubTypeConstraint::*;
@@ -172,7 +173,12 @@ impl UnifiedTypeInference {
                     input_tys,
                     output_tys,
                     ..
-                } if !output_tys.is_empty() => {
+                } if !output_tys.is_empty()
+                    && (!waiting_for_modes
+                        || input_tys
+                            .iter()
+                            .any(|ty| !ty.summary().free_mut_vars.is_empty())) =>
+                {
                     let inputs: FxHashSet<_> =
                         input_tys.iter().flat_map(|ty| ty.inner_ty_vars()).collect();
                     outputs.extend(
@@ -204,22 +210,38 @@ impl UnifiedTypeInference {
         &mut self,
         structural_outputs: bool,
     ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
-        self.pending_dependency_variables(structural_outputs, false, &[])
+        self.pending_dependency_variables(structural_outputs, false, false, &[])
     }
 
     pub(super) fn pending_default_variables(
         &mut self,
     ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
-        self.pending_dependency_variables(false, true, &[])
+        self.pending_dependency_variables(false, true, false, &[])
+    }
+
+    /// The variables that publication leaves for now: those that an application waiting for
+    /// an open mode can still decide. Publication forces every other pending output, as nothing
+    /// more can come for it, but an open mode is decided between two publications, see
+    /// `finalize_type_bounds`.
+    fn variables_waiting_for_modes(
+        &mut self,
+        pending: &[PubTypeConstraint],
+    ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
+        if !self.has_open_modes() {
+            return Ok(FxHashSet::default());
+        }
+        self.pending_dependency_variables(false, false, true, pending)
     }
 
     fn pending_dependency_variables(
         &mut self,
         structural_outputs: bool,
         defaulting: bool,
+        waiting_for_modes: bool,
         pending: &[PubTypeConstraint],
     ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
-        let mut blocked = self.pending_output_variables(structural_outputs, pending)?;
+        let mut blocked =
+            self.pending_output_variables(structural_outputs, waiting_for_modes, pending)?;
         if blocked.is_empty() {
             return Ok(blocked);
         }
@@ -244,6 +266,21 @@ impl UnifiedTypeInference {
         // would close a constructor before those members are known.
         use crate::types::type_scheme::PubTypeConstraint::*;
         for constraint in self.remaining_ty_constraints.iter().chain(pending) {
+            // What decides an input of a pending application decides its outputs, through as
+            // many applications as follow each other.
+            if let HaveTrait {
+                input_tys,
+                output_tys,
+                ..
+            } = constraint
+            {
+                for input in input_tys.iter().flat_map(|ty| ty.inner_ty_vars()) {
+                    for output in output_tys.iter().flat_map(|ty| ty.inner_ty_vars()) {
+                        neighbors.entry(input).or_default().push(output);
+                    }
+                }
+                continue;
+            }
             let (subject, output) = match constraint {
                 TupleAtIndexIs {
                     tuple_ty,
@@ -356,9 +393,14 @@ impl UnifiedTypeInference {
         let inputs = self.input_variables()?;
         let publishing = phase != SelectionPhase::Inference;
         let pending_outputs = if phase == SelectionPhase::Publication {
-            FxHashSet::default()
+            self.variables_waiting_for_modes(pending)?
         } else {
-            self.pending_dependency_variables(phase == SelectionPhase::Inference, false, pending)?
+            self.pending_dependency_variables(
+                phase == SelectionPhase::Inference,
+                false,
+                false,
+                pending,
+            )?
         };
         for root in roots {
             if pending_outputs.contains(&root)
@@ -774,7 +816,7 @@ impl UnifiedTypeInference {
                 continue;
             }
             let blocked = if final_publication {
-                FxHashSet::default()
+                self.variables_waiting_for_modes(&[])?
             } else {
                 // Structural constraints describe the shape currently being
                 // reconciled; they are not outputs awaiting an implementation.
@@ -828,6 +870,9 @@ impl UnifiedTypeInference {
             }
             let mut lower_roots: Vec<_> = lowers.keys().copied().collect();
             lower_roots.sort_by_key(|v| v.name());
+            // A product that waits for a mode is not forced to one shape: the mode is decided
+            // first, see `finalize_type_bounds`, and the product is computed then.
+            let modes_are_open = self.has_open_modes();
             let mut strengthened = false;
             for root in lower_roots {
                 let lower = &lowers[&root];
@@ -846,7 +891,7 @@ impl UnifiedTypeInference {
                     }
                     continue;
                 }
-                if lower.len() < 2 {
+                if lower.len() < 2 || modes_are_open {
                     continue;
                 }
                 for bound in &lower[1..] {
@@ -881,7 +926,7 @@ impl UnifiedTypeInference {
                         upper[0].upper_span,
                     )?;
                     progress = true;
-                } else if upper.len() > 1 {
+                } else if upper.len() > 1 && !modes_are_open {
                     // Unknown leaves can prevent a shape-stable product. At
                     // publication, strengthen this entire group to equal type
                     // structure, then retry; no subtype bound escapes a scheme.
@@ -922,7 +967,7 @@ impl UnifiedTypeInference {
         }
         self.propagate_type_bounds()?;
         self.normalize_remaining_constraints()?;
-        if !final_publication {
+        if !final_publication || self.has_open_modes() {
             return Ok(());
         }
         // Never <: a is valid for every instantiation. All other residual

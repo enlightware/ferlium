@@ -7,6 +7,7 @@ pub mod effect_solver;
 mod evidence_uses;
 pub mod expr;
 mod ground_bounds;
+mod modes;
 mod selection;
 pub(crate) mod signature;
 pub(crate) mod speculation;

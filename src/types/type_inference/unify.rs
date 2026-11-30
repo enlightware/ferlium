@@ -81,7 +81,32 @@ enum GivenMatch {
     Absent,
 }
 
+/// An inequality between two mutability variables that are both unknown: `current` is at least
+/// `target`.
+#[derive(Debug, Clone)]
+struct MutInequality {
+    current: MutVar,
+    current_span: Location,
+    target: MutVar,
+    target_span: Location,
+    ctx: MutabilityMustBeContext,
+}
+
+/// The reverse type relation of an argument that its callee writes back, waiting for the mode
+/// of the parameter to be known: it holds only if the mode is mutable.
+#[derive(Debug, Clone)]
+struct WriteBack {
+    mode: MutVar,
+    current: Type,
+    current_span: Location,
+    expected: Type,
+    expected_span: Location,
+    sub_or_same: SubOrSameType,
+}
+
 pub(crate) struct UnifiedTypeInferenceSnapshot {
+    mut_inequalities: Vec<MutInequality>,
+    write_backs: Vec<WriteBack>,
     bounds: TypeBounds,
     bottom_sources: FxHashMap<Type, Location>,
     evidence_uses: EvidenceUses,
@@ -121,6 +146,15 @@ pub struct UnifiedTypeInference {
     /// for defaulting.
     pub(super) derived_value_applications: Vec<(TraitId, Type)>,
     pub(super) mut_unification_table: RevisionedTable<MutVarKey>,
+    /// The inequalities between mutability variables that are still both unknown.
+    mut_inequalities: Vec<MutInequality>,
+    /// See [`TypeInference::open_modes`].
+    open_modes: Vec<(MutVar, Location, usize)>,
+    /// The write-back relations whose mode is not known yet.
+    write_backs: Vec<WriteBack>,
+    /// The arguments, by their call and index, whose mode is by value because nothing decided
+    /// it, for the error that they may take part in.
+    defaulted_arguments: FxHashSet<(Location, usize)>,
     pub(super) effects: EffectSolver,
     /// Constraints of the implementations that resolved trait applications, still to solve.
     obligations: Vec<PubTypeConstraint>,
@@ -390,6 +424,14 @@ impl UnifiedTypeInference {
         }
     }
 
+    /// Reserves the first `count` mutability variables, all unknown, for types that hold modes
+    /// that are still open.
+    pub(crate) fn add_mut_vars(&mut self, count: u32) {
+        for _ in self.mut_unification_table.len() as u32..count {
+            self.mut_unification_table.new_key(None);
+        }
+    }
+
     pub(crate) fn fresh_type_var_subst(&mut self, count: u32) -> TypeInstSubst {
         (0..count)
             .map(|old_var| (TypeVar::new(old_var), Type::variable(self.fresh_type_var())))
@@ -400,20 +442,251 @@ impl UnifiedTypeInference {
         self.effects.fresh_var()
     }
 
-    /// Whether `mut_ty` is mutable. Mutability is solved before types are related, so it is
-    /// known whenever a relation depends on it.
-    fn is_resolved_mutable(
-        &mut self,
-        mut_ty: MutType,
-        span: Location,
-    ) -> Result<bool, InternalCompilationError> {
-        match self.normalize_mut_type(mut_ty) {
-            MutType::Resolved(value) => Ok(value.is_mutable()),
-            MutType::Variable(_) => Err(internal_compilation_error!(Internal {
-                span,
-                error: "unresolved mutability when relating types".into(),
-            })),
+    /// Ends the solving of the explicit mutability constraints: carries the known mutabilities
+    /// along the inequalities, then makes constant every variable that solving types cannot
+    /// decide. Those are all but the open modes and the variables that are at least one of them.
+    fn settle_explicit_mutability(&mut self) -> Result<(), InternalCompilationError> {
+        let carried = self.propagate_mut_inequalities();
+        let mut open = FxHashSet::default();
+        for (mode, _, _) in self.open_modes.clone() {
+            if let MutType::Variable(root) = self.normalize_mut_type(MutType::Variable(mode)) {
+                open.insert(root);
+            }
         }
+        let mut grown = !open.is_empty();
+        while grown {
+            grown = false;
+            for index in 0..self.mut_inequalities.len() {
+                let (current, target) = {
+                    let inequality = &self.mut_inequalities[index];
+                    (inequality.current, inequality.target)
+                };
+                let current = self.mut_unification_table.find(current);
+                let target = self.mut_unification_table.find(target);
+                if open.contains(&target) && open.insert(current) {
+                    grown = true;
+                }
+            }
+        }
+        for var in 0..self.mut_unification_table.len() {
+            let var = MutVarKey::new(var as u32);
+            if self.mut_unification_table.probe_value(var).is_none()
+                && !open.contains(&self.mut_unification_table.find(var))
+            {
+                self.mut_unification_table
+                    .unify_var_value(var, Some(MutVal::constant()))
+                    .expect("Cannot unify free mutability variable");
+            }
+        }
+        if open.is_empty() {
+            self.open_modes.clear();
+        }
+        carried.and(self.propagate_mut_inequalities())
+    }
+
+    /// Carries the known mutabilities along the inequalities, to a fixed point: what is at least
+    /// a mutable is mutable, and a constant is at least constants only. An inequality with a
+    /// known side then holds whatever comes, and is forgotten.
+    pub(super) fn propagate_mut_inequalities(&mut self) -> Result<(), InternalCompilationError> {
+        let mut first_error = None;
+        loop {
+            if self.mut_inequalities.is_empty() {
+                break;
+            }
+            let mut progress = false;
+            let mut kept = Vec::new();
+            for inequality in mem::take(&mut self.mut_inequalities) {
+                let current = self.mut_unification_table.probe_value(inequality.current);
+                let target = self.mut_unification_table.probe_value(inequality.target);
+                match (current, target) {
+                    (None, None) => {
+                        if self.mut_unification_table.find(inequality.current)
+                            != self.mut_unification_table.find(inequality.target)
+                        {
+                            kept.push(inequality);
+                        }
+                    }
+                    (Some(current), Some(target)) => {
+                        if current < target {
+                            let by_default =
+                                self.is_by_default(inequality.current_span, inequality.ctx);
+                            first_error.get_or_insert(internal_compilation_error!(
+                                MutabilityMustBe {
+                                    source_span: inequality.current_span,
+                                    reason_span: inequality.target_span,
+                                    what: MutabilityMustBeWhat::Mutable,
+                                    ctx: inequality.ctx,
+                                    by_default,
+                                }
+                            ));
+                        }
+                    }
+                    (None, Some(target)) => {
+                        if target.is_mutable() {
+                            self.mut_unification_table
+                                .unify_var_value(inequality.current, Some(MutVal::mutable()))
+                                .expect("an unknown mutability takes any value");
+                            progress = true;
+                        }
+                    }
+                    (Some(current), None) => {
+                        if !current.is_mutable() {
+                            self.mut_unification_table
+                                .unify_var_value(inequality.target, Some(MutVal::constant()))
+                                .expect("an unknown mutability takes any value");
+                            progress = true;
+                        }
+                    }
+                }
+            }
+            self.mut_inequalities = kept;
+            if !progress {
+                break;
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether some modes may still be open.
+    pub(super) fn has_open_modes(&self) -> bool {
+        !self.open_modes.is_empty()
+    }
+
+    /// Makes `mode`, which nothing decided, by value.
+    pub(super) fn default_mode(&mut self, mode: MutVar) {
+        for (open, call_span, argument) in self.open_modes.clone() {
+            if self.mut_unification_table.find(open) == mode {
+                self.defaulted_arguments.insert((call_span, argument));
+            }
+        }
+        self.mut_unification_table
+            .unify_var_value(mode, Some(MutVal::constant()))
+            .expect("an unknown mutability takes any value");
+    }
+
+    /// Whether the argument that `ctx` tells of the call at `span` takes a value only because
+    /// nothing decided its mode.
+    fn is_by_default(&self, span: Location, ctx: MutabilityMustBeContext) -> bool {
+        match ctx {
+            MutabilityMustBeContext::FnTypeArg(argument) => {
+                self.defaulted_arguments.contains(&(span, argument))
+            }
+            MutabilityMustBeContext::Value => false,
+        }
+    }
+
+    /// Records that no mode is open any more.
+    pub(super) fn forget_open_modes(&mut self) {
+        self.open_modes.clear();
+    }
+
+    /// The kept inequalities, as the current roots of their greater and lesser sides.
+    pub(super) fn mut_inequality_roots(&mut self) -> Vec<(MutVar, MutVar)> {
+        let sides = self
+            .mut_inequalities
+            .iter()
+            .map(|inequality| (inequality.current, inequality.target))
+            .collect::<Vec<_>>();
+        sides
+            .into_iter()
+            .map(|(current, target)| {
+                (
+                    self.mut_unification_table.find(current),
+                    self.mut_unification_table.find(target),
+                )
+            })
+            .collect()
+    }
+
+    /// The write-backs that wait: their mode and the two types that they would relate.
+    pub(super) fn waiting_write_backs(&self) -> Vec<(MutVar, Type, Type)> {
+        self.write_backs
+            .iter()
+            .map(|write_back| (write_back.mode, write_back.current, write_back.expected))
+            .collect()
+    }
+
+    /// Ends the solving of modes: nothing is left that can decide those still open, which are
+    /// by value. No inequality can fail then, and no write-back holds.
+    pub(crate) fn close_modes(&mut self) {
+        if self.open_modes.is_empty() {
+            return;
+        }
+        for var in 0..self.mut_unification_table.len() {
+            let var = MutVarKey::new(var as u32);
+            if self.mut_unification_table.probe_value(var).is_none() {
+                self.mut_unification_table
+                    .unify_var_value(var, Some(MutVal::constant()))
+                    .expect("Cannot unify free mutability variable");
+            }
+        }
+        self.mut_inequalities.clear();
+        self.write_backs.clear();
+        self.open_modes.clear();
+    }
+
+    /// Relates back the type of an argument that its callee can write: only a callee that can
+    /// write needs it. While the mode of the parameter is not known, the relation waits.
+    #[allow(clippy::too_many_arguments)]
+    fn relate_write_back(
+        &mut self,
+        mode: MutType,
+        current: Type,
+        current_span: Location,
+        expected: Type,
+        expected_span: Location,
+        sub_or_same: SubOrSameType,
+        active: &mut FxHashSet<(Type, Type, SubOrSameType)>,
+    ) -> Result<(), InternalCompilationError> {
+        match self.normalize_mut_type(mode) {
+            MutType::Resolved(value) if value.is_mutable() => self.unify_sub_or_same_type(
+                current,
+                current_span,
+                expected,
+                expected_span,
+                sub_or_same,
+                active,
+            ),
+            MutType::Resolved(_) => Ok(()),
+            MutType::Variable(mode) => {
+                self.write_backs.push(WriteBack {
+                    mode,
+                    current,
+                    current_span,
+                    expected,
+                    expected_span,
+                    sub_or_same,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Applies the write-back relations whose mode became known, and returns whether any did.
+    pub(super) fn release_write_backs(&mut self) -> Result<bool, InternalCompilationError> {
+        if self.write_backs.is_empty() {
+            return Ok(false);
+        }
+        let mut released = false;
+        for write_back in mem::take(&mut self.write_backs) {
+            match self.normalize_mut_type(MutType::Variable(write_back.mode)) {
+                MutType::Variable(_) => self.write_backs.push(write_back),
+                MutType::Resolved(value) => {
+                    released = true;
+                    if value.is_mutable() {
+                        self.unify_sub_or_same_type(
+                            write_back.current,
+                            write_back.current_span,
+                            write_back.expected,
+                            write_back.expected_span,
+                            write_back.sub_or_same,
+                            &mut FxHashSet::default(),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(released)
     }
 
     /// A fresh effect variable that solving may not constrain, standing for one fixed elsewhere.
@@ -486,6 +759,8 @@ impl UnifiedTypeInference {
 
     pub(crate) fn snapshot(&mut self) -> UnifiedTypeInferenceSnapshot {
         UnifiedTypeInferenceSnapshot {
+            mut_inequalities: self.mut_inequalities.clone(),
+            write_backs: self.write_backs.clone(),
             bounds: self.bounds.clone(),
             bottom_sources: self.bottom_sources.clone(),
             evidence_uses: self.evidence_uses.clone(),
@@ -501,6 +776,8 @@ impl UnifiedTypeInference {
     }
 
     pub(crate) fn rollback_to(&mut self, snapshot: UnifiedTypeInferenceSnapshot) {
+        self.mut_inequalities = snapshot.mut_inequalities;
+        self.write_backs = snapshot.write_backs;
         self.bounds = snapshot.bounds;
         self.bottom_sources = snapshot.bottom_sources;
         self.evidence_uses = snapshot.evidence_uses;
@@ -555,6 +832,7 @@ impl UnifiedTypeInference {
             mut effects,
             applications_per_function,
             group_subscripts,
+            open_modes,
             ..
         } = ty_inf;
         let effect_constraints = effects.drain_constraints();
@@ -575,6 +853,10 @@ impl UnifiedTypeInference {
             remaining_ty_constraints: RevisionedConstraints::default(),
             derived_value_applications: Vec::new(),
             mut_unification_table: mut_unification_table.into(),
+            mut_inequalities: vec![],
+            open_modes,
+            write_backs: vec![],
+            defaulted_arguments: FxHashSet::default(),
             effects,
             obligations: vec![],
             expanded_value_applications: vec![],
@@ -662,25 +944,13 @@ impl UnifiedTypeInference {
                 mutability_error.get_or_insert(error);
             }
         }
+        if let Err(error) = unified_ty_inf.settle_explicit_mutability() {
+            mutability_error.get_or_insert(error);
+        }
 
         // Then, solve the types. If that succeeds or reports a mutability error, the saved one
         // takes precedence; any other error is reported.
         let solved = (|| -> Result<Vec<PubTypeConstraint>, InternalCompilationError> {
-            // Make the remaining mutability variables constant.
-            for var in 0..unified_ty_inf.mut_unification_table.len() {
-                let var = MutVarKey::new(var as u32);
-                if unified_ty_inf
-                    .mut_unification_table
-                    .probe_value(var)
-                    .is_none()
-                {
-                    unified_ty_inf
-                        .mut_unification_table
-                        .unify_var_value(var, Some(MutVal::constant()))
-                        .expect("Cannot unify free mutability variable");
-                }
-            }
-
             // Equality and directional constraints share generation, but unknown
             // subtype endpoints remain in the bounds graph until selection.
             for constraint in ty_constraints {
@@ -699,6 +969,7 @@ impl UnifiedTypeInference {
                     constraint => unified_ty_inf.unify_type_relation(constraint)?,
                 }
             }
+            while unified_ty_inf.release_write_backs()? {}
             unified_ty_inf.propagate_type_bounds()?;
 
             // Then, solve all effect equalities.
@@ -1147,10 +1418,9 @@ impl UnifiedTypeInference {
                     // Only a callee that can write needs the reverse check. A read-only
                     // implementation stays contravariant even when the expected contract
                     // permits writes; making that case invariant would break transitivity.
-                    if sub_or_same != SameType
-                        && self.is_resolved_mutable(cur_arg.mut_ty, current_span)?
-                    {
-                        self.unify_sub_or_same_type(
+                    if sub_or_same != SameType {
+                        self.relate_write_back(
+                            cur_arg.mut_ty,
                             cur_arg.ty,
                             current_span,
                             exp_arg.ty,
@@ -1220,10 +1490,9 @@ impl UnifiedTypeInference {
                     )?;
                     // As for functions, write-back depends on the actual callee's access,
                     // not on the expected contract permitting mutable access.
-                    if sub_or_same != SameType
-                        && self.is_resolved_mutable(cur_arg.mut_ty, current_span)?
-                    {
-                        self.unify_sub_or_same_type(
+                    if sub_or_same != SameType {
+                        self.relate_write_back(
+                            cur_arg.mut_ty,
                             cur_arg.ty,
                             current_span,
                             exp_arg.ty,
@@ -2842,6 +3111,8 @@ impl UnifiedTypeInference {
     ) -> Result<(), InternalCompilationError> {
         let current_mut = self.normalize_mut_type(current);
         let target_mut = self.normalize_mut_type(target);
+        // A mode that is by value because nothing decided it can be decided by an annotation.
+        let by_default = self.is_by_default(current_span, ctx);
         // Note: here is the truth table of the constant/mutable relationship between
         // current and target, when sub_or_same is SubType:
         //            | cur cst | cur mut
@@ -2853,8 +3124,20 @@ impl UnifiedTypeInference {
         use MutabilityMustBeWhat::*;
         match (current_mut, target_mut) {
             (Variable(current), Variable(target)) => {
-                // Do unification. Fuse both variable as it is acceptable
-                // due to the transitivity of the "must be at least mutability" relationship.
+                if sub_or_same == SubOrSameType::SubType {
+                    // An inequality keeps its direction: making the two one would give the
+                    // lesser the bounds of the greater.
+                    if current != target {
+                        self.mut_inequalities.push(MutInequality {
+                            current,
+                            current_span,
+                            target,
+                            target_span,
+                            ctx,
+                        });
+                    }
+                    return Ok(());
+                }
                 self.mut_unification_table
                     .unify_var_var(current, target)
                     .map_err(|_| {
@@ -2863,25 +3146,33 @@ impl UnifiedTypeInference {
                             reason_span: target_span,
                             what: Equal,
                             ctx,
+                            by_default: false,
                         })
-                    })
+                    })?;
+                self.propagate_mut_inequalities()
             }
-            (Variable(current), Resolved(target)) => self.unify_mut_current_variable(
-                current,
-                current_span,
-                target,
-                target_span,
-                ctx,
-                sub_or_same,
-            ),
-            (Resolved(current), Variable(target)) => self.unify_mut_target_variable(
-                current,
-                current_span,
-                target,
-                target_span,
-                ctx,
-                sub_or_same,
-            ),
+            (Variable(current), Resolved(target)) => {
+                self.unify_mut_current_variable(
+                    current,
+                    current_span,
+                    target,
+                    target_span,
+                    ctx,
+                    sub_or_same,
+                )?;
+                self.propagate_mut_inequalities()
+            }
+            (Resolved(current), Variable(target)) => {
+                self.unify_mut_target_variable(
+                    current,
+                    current_span,
+                    target,
+                    target_span,
+                    ctx,
+                    sub_or_same,
+                )?;
+                self.propagate_mut_inequalities()
+            }
             (Resolved(current), Resolved(target)) => {
                 use SubOrSameType::*;
                 if match sub_or_same {
@@ -2898,6 +3189,7 @@ impl UnifiedTypeInference {
                             SameTypeWithSubEffects | SameType => Equal,
                         },
                         ctx,
+                        by_default,
                     }))
                 } else {
                     Ok(())
@@ -2931,7 +3223,8 @@ impl UnifiedTypeInference {
                                 source_span,
                                 reason_span,
                                 what: Mutable,
-                                ctx
+                                ctx,
+                                by_default: false,
                             })
                         })
                 }
@@ -2944,7 +3237,8 @@ impl UnifiedTypeInference {
                         source_span,
                         reason_span,
                         what: Equal,
-                        ctx
+                        ctx,
+                        by_default: false,
                     })
                 }),
         }
@@ -2975,7 +3269,8 @@ impl UnifiedTypeInference {
                                 source_span,
                                 reason_span,
                                 what: Constant,
-                                ctx
+                                ctx,
+                                by_default: false,
                             })
                         })
                 }
@@ -2988,7 +3283,8 @@ impl UnifiedTypeInference {
                         source_span,
                         reason_span,
                         what: Equal,
-                        ctx
+                        ctx,
+                        by_default: false,
                     })
                 }),
         }
@@ -3796,7 +4092,6 @@ mod never_tests {
 mod callable_subtyping_tests {
     use super::*;
     use crate::{
-        compiler::error::CompilationErrorImpl,
         std::{logic::bool_type, math::int_type},
         types::effects::{PrimitiveEffect::Fallible, effect},
     };
@@ -3904,32 +4199,41 @@ mod callable_subtyping_tests {
     }
 
     #[test]
-    fn unresolved_callable_mutability_is_an_internal_error() {
+    fn a_write_back_waits_for_the_mode_of_its_callable() {
         for subscript in [false, true] {
-            let mut inference = UnifiedTypeInference::default();
-            let actual_mut = inference.mut_unification_table.new_key(None);
-            let expected_mut = inference.mut_unification_table.new_key(None);
-            let actual = accepting(
-                int_type(),
-                MutType::variable(actual_mut),
-                no_effects(),
-                subscript,
-            );
-            let expected = accepting(
-                Type::never(),
-                MutType::variable(expected_mut),
-                no_effects(),
-                subscript,
-            );
-            let span = Location::new_synthesized();
-            let error = inference
-                .unify_sub_type(actual, span, expected, span)
-                .unwrap_err();
-            assert!(matches!(
-                &*error,
-                CompilationErrorImpl::Internal { error, .. }
-                    if error == "unresolved mutability when relating types"
-            ));
+            for mutable in [false, true] {
+                let mut inference = UnifiedTypeInference::default();
+                let actual_mut = inference.mut_unification_table.new_key(None);
+                let expected_mut = inference.mut_unification_table.new_key(None);
+                let actual = accepting(
+                    int_type(),
+                    MutType::variable(actual_mut),
+                    no_effects(),
+                    subscript,
+                );
+                let expected = accepting(
+                    Type::never(),
+                    MutType::variable(expected_mut),
+                    no_effects(),
+                    subscript,
+                );
+                let span = Location::new_synthesized();
+                // Reading widens `never` to `int`; writing `int` back to `never` does not hold,
+                // which matters only once the callable is known to write.
+                inference
+                    .unify_sub_type(actual, span, expected, span)
+                    .unwrap();
+                let mode = if mutable {
+                    MutVal::mutable()
+                } else {
+                    MutVal::constant()
+                };
+                inference
+                    .mut_unification_table
+                    .unify_var_value(actual_mut, Some(mode))
+                    .unwrap();
+                assert_eq!(inference.release_write_backs().is_err(), mutable);
+            }
         }
     }
 

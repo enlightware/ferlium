@@ -264,11 +264,11 @@ impl<'a> TraitSolver<'a> {
             return Ok(false);
         }
 
-        let mut ty_inf = UnifiedTypeInference::new_with_ty_vars(Self::type_var_capacity_for_types(
+        let mut ty_inf = Self::scratch_inference(
             imp.output_tys
                 .iter()
                 .chain(requested_output_tys.unwrap_or_default()),
-        ));
+        );
         // The request's effect variables are renamed apart from the dictionary's. Those its caller
         // quantifies are rigid: the dictionary must serve every value they may take.
         let mut requested_vars = FxHashSet::default();
@@ -1399,11 +1399,11 @@ impl<'a> TraitSolver<'a> {
         let erased_input_tys = instantiate_types(input_tys, &mut EffectErasingMapper);
         let erased_output_tys =
             requested_output_tys.map(|tys| instantiate_types(tys, &mut EffectErasingMapper));
-        let mut ty_inf = UnifiedTypeInference::new_with_ty_vars(Self::type_var_capacity_for_types(
+        let mut ty_inf = Self::scratch_inference(
             erased_input_tys
                 .iter()
                 .chain(erased_output_tys.as_deref().unwrap_or_default()),
-        ));
+        );
         let snapshot = self.snapshot_derived_impl_state();
         let mut arena = NodeArena::default();
         self.selecting_by_structure = true;
@@ -1516,12 +1516,11 @@ impl<'a> TraitSolver<'a> {
                 // Keep the caller's visibility when solving the published requirements.
                 let accepted = (|| {
                     // Match the blanket implementation and resolve its constraints to a fixed point.
-                    let mut ty_inf =
-                        UnifiedTypeInference::new_with_ty_vars(Self::type_var_capacity_for_types(
-                            input_tys
-                                .iter()
-                                .chain(requested_output_tys.unwrap_or_default()),
-                        ));
+                    let mut ty_inf = Self::scratch_inference(
+                        input_tys
+                            .iter()
+                            .chain(requested_output_tys.unwrap_or_default()),
+                    );
                     // Reserve the application's effect variables, so that the implementation's
                     // fresh effect variables cannot alias them.
                     for _ in 0..Self::effect_var_capacity(

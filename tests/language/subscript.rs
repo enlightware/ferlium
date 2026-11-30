@@ -3754,7 +3754,7 @@ fn assignment_prepares_late_inferred_mutable_arguments_as_places() {
         subscript cell(slot: &mut int, log: &mut int) -> int {
             ref mut { log += 1; slot }
         }
-        fn update(accessor, log) {
+        fn update(accessor: subscript(&mut int, &mut int) -> int ref mut, log) {
             let mut slot = 0;
             slot->[accessor](log) = { log = 10; 5 };
             slot
@@ -3777,7 +3777,7 @@ fn assignment_prepares_late_inferred_indexed_mutable_arguments() {
             subscript cell(slot: &mut int, log: &mut int) -> int {{
                 ref mut {{ log += 1; slot }}
             }}
-            fn update(accessor, logs, index) {{
+            fn update(accessor: subscript(&mut int, &mut int) -> int ref mut, logs, index) {{
                 let mut slot = 0;
                 slot->[accessor](logs[index]) {operator} {{
                     index = 1;
@@ -3850,7 +3850,7 @@ fn assignment_checks_late_inferred_mutable_argument_overlap() {
         subscript cell(slot: &mut int, a: &mut int, b: &mut int) -> int {
             ref mut { a += 1; b += 1; slot }
         }
-        fn update(accessor, log) {
+        fn update(accessor: subscript(&mut int, &mut int, &mut int) -> int ref mut, log) {
             let mut slot = 0;
             slot->[accessor](log, log) = { log = 10; 5 };
         }
@@ -7049,7 +7049,7 @@ fn writing_a_field_of_a_member_needs_a_mutable_receiver() {
     ] {
         let source = format!("{declarations}fn f() -> int {{ {body} }}\nf()");
         let error = session.fail_compilation(&source);
-        let (source_span, _, what, _) = error.as_mutability_must_be().unwrap();
+        let (source_span, _, what, ..) = error.as_mutability_must_be().unwrap();
         assert_eq!(*what, MutabilityMustBeWhat::Mutable);
         assert_eq!(&source[source_span.as_range()], receiver);
     }

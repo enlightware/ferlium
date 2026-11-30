@@ -93,6 +93,26 @@ a
 
 This forwarding model is exactly what recursive in-place algorithms rely on: each recursive step receives mutable access to the same underlying structure (or a non-overlapping part of it).
 
+A function received as a parameter is different: its body is not known, so it takes its arguments by value.
+To let it change one, annotate the parameter:
+
+```ferlium
+fn set_1(a) {
+    a = 1
+}
+
+fn apply(f: (&mut int) -> (), a) {
+    f(a)
+}
+
+let mut a = 0;
+apply(set_1, a);
+a
+```
+
+Without the annotation, `apply(set_1, a)` is rejected, because `f` would take a value and `set_1` needs a mutable reference.
+A mutable binding that holds functions takes an argument as mutable if one of the functions written to it does.
+
 ## Quicksort example
 
 Here is the canonical in-place quicksort algorithm, implemented in Ferlium using mutable references:
