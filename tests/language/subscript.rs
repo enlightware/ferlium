@@ -3023,15 +3023,94 @@ fn named_subscript_local_shadow_must_be_subscript_value() {
         "# })
         .into_inner()
     {
-        CompilationErrorImpl::InvalidSubscriptUse { name, kind, .. } => {
-            assert_eq!(name, ustr("cell"));
-            assert_eq!(
-                kind,
-                ferlium::compiler::error::InvalidSubscriptUseKind::ValueIsNotSubscript
-            );
+        // The use asks `cell` to be a subscript, which a number is not.
+        CompilationErrorImpl::TraitImplNotFound { trait_ref, .. } => {
+            assert_eq!(trait_ref, "Num");
         }
-        other => panic!("expected invalid subscript use error, got {other:?}"),
+        other => panic!("expected a missing `Num` impl, got {other:?}"),
     }
+}
+
+/// How a subscript in a mutable local gives its result is decided by the type that the local
+/// ends with: a place if everything written to it is an addressor, an access that yields else.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_subscript_in_a_mutable_local_is_used_as_what_its_writes_make_it() {
+    let subscripts = indoc! { r#"
+        subscript cell(v: &mut int) -> int { mut { v } }
+        subscript slow(v: &mut int) -> int {
+            mut { let mut local = v; yield local; v = local + 100 }
+        }
+        fn inc(a: &mut int, b: &mut int) { a = a + 1; b = b + 10 }
+    "# };
+    let run = |body: &str| experimental_session().run(&format!("{subscripts}{body}"));
+    let fails = |body: &str| {
+        experimental_session().fail_compilation(&format!("{subscripts}{body}"));
+    };
+    // An addressor only: the access is a place, which a member can return and which two
+    // arguments of a call can both be.
+    assert_val_eq!(
+        run(indoc! { r#"
+            subscript outer(v: &mut int) -> int { mut { let mut t = cell; v->[t] } }
+            let mut v = 1;
+            v->[outer] = 3;
+            v
+        "# }),
+        int(3)
+    );
+    assert_val_eq!(
+        run("let mut a = 1; let mut b = 2; let mut t = cell; inc(a->[t], b->[t]); (a, b)"),
+        tuple!(int(2), int(12))
+    );
+    // Possibly one that yields: the access runs what follows the yield.
+    let mixed = "let mut a = 1; let mut b = 2; let mut t = cell; if c { t = slow; };";
+    assert_val_eq!(
+        run(&format!(
+            "fn f(c: bool) -> (int, int) {{ {mixed} a->[t] = 5; inc(a->[t], b); (a, b) }} f(true)"
+        )),
+        tuple!(int(206), int(12))
+    );
+    // And it is neither a place to return, nor two arguments of a call.
+    fails(indoc! { r#"
+        subscript outer(v: &mut int, c: bool) -> int {
+            mut { let mut t = cell; if c { t = slow; }; v->[t] }
+        }
+        1
+    "# });
+    fails(&format!(
+        "fn f(c: bool) -> (int, int) {{ {mixed} inc(a->[t], b->[t]); (a, b) }} f(true)"
+    ));
+    // An argument that the subscript takes by value is read, whatever it could also give.
+    assert_val_eq!(
+        run(indoc! { r#"
+            struct P { a: int, b: int }
+            subscript P.number(self) -> int { ref { self.a } mut { self.b } }
+            subscript copy_slot(v: &mut int, n: int) -> int { mut { v = n; v } }
+            let mut x = 0;
+            let mut p = P { a: 3, b: 7 };
+            let mut t = copy_slot;
+            x->[t](p.number) += 1;
+            x
+        "# }),
+        int(4)
+    );
+    // A member is there if everything written to the local has it.
+    let members = indoc! { r#"
+        type Writer = subscript(&mut int) -> int mut;
+        subscript both(v: &mut int) -> int { ref mut { v } }
+        fn f(next: Writer) -> int { let mut v = 3; let mut t = both; t = next; BODY }
+        f(cell)
+    "# };
+    assert_val_eq!(run(&members.replace("BODY", "v->[t] = 5; v")), int(5));
+    assert!(matches!(
+        experimental_session()
+            .fail_compilation(&format!(
+                "{subscripts}{}",
+                members.replace("BODY", "v->[t]")
+            ))
+            .into_inner(),
+        CompilationErrorImpl::TypeMismatch { .. }
+    ));
 }
 
 #[test]
@@ -6959,10 +7038,14 @@ fn writing_a_field_of_a_member_needs_a_mutable_receiver() {
     let declarations = indoc! { r#"
         struct C { v: int }
         fn make() -> (C, int) { (C { v: 1 }, 2) }
+        fn id(x) { x }
     "# };
+    // The error names the receiver when its type is not known yet, and the whole place when it is.
     for (body, receiver) in [
-        ("let p = make(); p.0.v = 5; p.0.v", "p.0"),
-        ("make().0.v = 5; 0", "make().0"),
+        ("let p = id(make()); p.0.v = 5; p.0.v", "p.0"),
+        ("id(make()).0.v = 5; 0", "id(make()).0"),
+        ("let p = make(); p.0.v = 5; p.0.v", "p.0.v"),
+        ("make().0.v = 5; 0", "make().0.v"),
     ] {
         let source = format!("{declarations}fn f() -> int {{ {body} }}\nf()");
         let error = session.fail_compilation(&source);
@@ -7393,5 +7476,67 @@ fn a_subscript_value_of_a_recursive_group_keeps_the_effects_of_its_use() {
             main()
         "#});
         assert_eq!(error, SourceFailureKind::DivisionByZero, "{name}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_local_bound_to_a_subscript_typed_field_is_a_subscript() {
+    // The field of a known type has its declared type as soon as it is read, so the local that
+    // holds it can be used as a subscript without an annotation.
+    let prelude = indoc! {r#"
+        type Writer = subscript(&mut int) -> int mut;
+        subscript cell(value: &mut int) -> int { mut { value } }
+    "#};
+    for (name, definitions, params_ty, field, params) in [
+        (
+            "record struct",
+            "struct Params { target: Writer }",
+            "Params",
+            "params.target",
+            "Params { target: cell }",
+        ),
+        (
+            "tuple struct",
+            "struct Params(Writer)",
+            "Params",
+            "params.0",
+            "Params(cell)",
+        ),
+        (
+            "generic struct",
+            "struct Params<T> { target: T }",
+            "Params<Writer>",
+            "params.target",
+            "Params { target: cell }",
+        ),
+        (
+            "nested structs",
+            "struct Inner { target: Writer }\nstruct Params { inner: Inner }",
+            "Params",
+            "params.inner.target",
+            "Params { inner: Inner { target: cell } }",
+        ),
+        (
+            "record",
+            "",
+            "{ target: Writer }",
+            "params.target",
+            "{ target: cell }",
+        ),
+        ("tuple", "", "(Writer, int)", "params.0", "(cell, 1)"),
+    ] {
+        let source = formatdoc! {r#"
+            {prelude}
+            {definitions}
+            fn bump(value: &mut int, params: {params_ty}) {{
+                let target = {field};
+                value->[target] += 1
+            }}
+            let mut value = 0;
+            bump(value, {params});
+            value
+        "#};
+        assert_val_eq!(run_experimental_subscript_source(&source), int(1), "{name}");
     }
 }

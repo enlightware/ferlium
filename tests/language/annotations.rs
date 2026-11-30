@@ -676,3 +676,22 @@ fn trait_default_body_has_annotations_without_hidden_signature_hints() {
     );
     assert!(!annotation_hints(&mut compiler).contains("Self: Size"));
 }
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_show_the_type_a_mutable_local_ends_with() {
+    let src = indoc! { r#"
+        fn diverge() { loop {} }
+        fn run() -> int {
+            let mut f = diverge;
+            f = || 41;
+            f() + 1
+        }
+    "# };
+    let mut compiler = compile_source(src);
+    let annotated = annotated_ide_source(&mut compiler, src);
+    assert!(
+        annotated.contains("let mut f: () -> int = diverge;"),
+        "expected the widened type of `f`, got: {annotated}"
+    );
+}

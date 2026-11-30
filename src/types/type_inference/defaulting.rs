@@ -1281,9 +1281,7 @@ impl UnifiedTypeInference {
 
             self.resolve_remaining_constraints_to_fixed_point(trait_solver, arena)?;
             self.prepare_type_bounds()?;
-            if scope.expr_root_ty.is_some() {
-                while self.select_lower_bounds(true, SelectionPhase::Inference)? {}
-            }
+            while self.select_lower_bounds(true, SelectionPhase::Inference)? {}
             let unconstrained_progress = match scope.expr_root_ty {
                 Some(expr_root_ty) => {
                     self.default_unconstrained_expr_ty_vars(expr_root_ty, trait_solver, arena)?

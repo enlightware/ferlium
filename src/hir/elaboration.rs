@@ -2974,7 +2974,20 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             SubscriptApply(app) => {
                 let subscript = app.subscript;
                 let mut_member = app.mut_member;
-                let ty = app.ty.clone();
+                let mut ty = app.ty.clone();
+                // The call was built before the type of the subscript was known: the member
+                // of that type tells how it gives its result.
+                if let TypeKind::Subscript(subscript_ty) = &*src[subscript].ty.data() {
+                    let member = if mut_member {
+                        &subscript_ty.mut_member
+                    } else {
+                        &subscript_ty.ref_member
+                    };
+                    if let Some(member) = member {
+                        ty.result_convention =
+                            CallResultConvention::Subscript(member.result_convention);
+                    }
+                }
                 let arguments = self.elaborate_call_arguments(
                     src,
                     &app.arguments,

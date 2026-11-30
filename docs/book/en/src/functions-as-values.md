@@ -89,6 +89,22 @@ fn double_with_add(value) {
 double_with_add(21)
 ```
 
+## Function values in mutable bindings
+
+A mutable binding can hold functions with different [effects](./functions-and-type-inference.md#effects) over time.
+Its effects are those of all the functions written to it, in whatever order.
+
+```ferlium
+fn double(x: float) { x * 2.0 }
+fn inverse(x: float) { 1.0 / x }
+
+let mut f = double;
+f = inverse;
+f(4.0)
+```
+
+Here `f` is fallible, because one of the functions written to it is.
+
 ## Passing functions as arguments
 
 You can pass a function value to another function:

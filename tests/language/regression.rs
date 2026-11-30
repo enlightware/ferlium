@@ -19,33 +19,189 @@ use wasm_bindgen_test::*;
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn never_returning_callable_cannot_be_replaced_with_a_returning_callable() {
+fn a_never_returning_callable_local_widens_to_what_is_written() {
     let mut session = TestSession::new();
-    session
-        .fail_compilation(indoc! { "
+    let source = indoc! { "
         fn diverge() { loop {} }
         let mut f = diverge;
-        f = || true;
+        f = || 41;
         f() + 1
-    " })
-        .expect_type_mismatch("bool", "never");
+    " };
+    assert_val_eq!(session.run(source), int(42));
+    // Through a part of the local as well.
+    let source = indoc! { "
+        fn diverge() { loop {} }
+        let mut t = (diverge, 1);
+        t.0 = || 41;
+        t.0() + t.1
+    " };
+    assert_val_eq!(session.run(source), int(42));
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn mutable_callback_arguments_preserve_storage_type() {
+fn a_mutable_argument_gives_its_type_to_a_callable_local() {
     for call in ["replace(callback)", "let f = replace; f(callback)"] {
         let source = format!(
             "fn diverge() {{ loop {{}} }}
              fn answer() -> int {{ 42 }}
              fn replace(callback: &mut (() -> int)) {{ callback = answer; }}
              let mut callback = diverge;
-             {call}; callback()"
+             {call}; callback() + 1"
         );
+        assert_val_eq!(TestSession::new().run(&source), int(43));
+    }
+    // The local is then of that type for every use.
+    let source = "fn diverge() { loop {} }
+         fn replace(callback: &mut (() -> int)) { callback = || 42; }
+         let mut callback = diverge;
+         replace(callback);
+         let after: () -> bool = callback;
+         after()";
+    assert!(matches!(
+        TestSession::new().fail_compilation(source).into_inner(),
+        CompilationErrorImpl::TypeMismatch { .. }
+    ));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mutable_local_keeps_its_shape_and_widens_its_callables() {
+    let prelude = "fn pure_fn(x: int) -> int { x + 1 }
+         fn failing(x: int) -> int { idiv(10, x) }
+         fn swap(a: &mut int, b: &mut int) { let t = a; a = b; b = t }
+         fn bump(x: &mut int) -> int { x += 1; x + 1 }
+         struct P { x: int, y: int }";
+    for (body, expected) in [
+        // A callable of another effect is written to the whole local, or to a part of it.
+        ("let mut t = (pure_fn, 1); t = (failing, 2); t.0(2)", 5),
+        (
+            "let r = { pair: (pure_fn, 1) }; let mut t = r.pair; t = (failing, 2); t.0(2)",
+            5,
+        ),
+        (
+            "let mut t = { f: pure_fn, n: 1 }; t.n = 4; t.f = failing; t.f(t.n)",
+            2,
+        ),
+        (
+            "let mut fs = [pure_fn]; fs[0] = failing; array_append(fs, pure_fn); fs[0](5)",
+            2,
+        ),
+        // The local is read as the type that it ends with.
+        (
+            "let mut t = (pure_fn, 1); t = (failing, 2); let u: ((int) -> int, int) = t; u.0(5)",
+            2,
+        ),
+        // Whether an argument is mutable widens too, in whatever order.
+        (
+            "let mut x = 1; let mut f = pure_fn; f = bump; f(x) * 10 + x",
+            32,
+        ),
+        (
+            "let mut x = 1; let mut f = bump; f = pure_fn; f(x) * 10 + x",
+            21,
+        ),
+        // Its shape is known at once, so its parts are distinct places.
+        (
+            "let mut t = (pure_fn, 1, 2); swap(t.1, t.2); t.1 * 10 + t.2",
+            21,
+        ),
+        (
+            "let mut t = (pure_fn, P { x: 1, y: 2 }); swap(t.1.x, t.1.y); t.1.x * 10 + t.1.y",
+            21,
+        ),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // What is not callable does not widen, and functions with no common type do not fit.
+    for body in [
+        "let mut t = (pure_fn, 1); t = (failing, true); 0",
+        "let mut f = pure_fn; f = |x| true; 0",
+        "let mut f = pure_fn; f = || 1; 0",
+        "let x = 1; let mut f = pure_fn; f = bump; f(x)",
+    ] {
+        let source = format!("{prelude}\n{body}");
+        TestSession::new().fail_compilation(&source);
+    }
+    // A use that asks for less than what was written is rejected.
+    let source =
+        format!("{prelude}\nlet mut f = pure_fn; f = failing; let g: (int) -> int ! () = f; 0");
+    assert!(matches!(
+        TestSession::new().fail_compilation(&source).into_inner(),
+        CompilationErrorImpl::InvalidEffectInclusion { .. }
+    ));
+}
+
+/// A function value of known type tells how each argument is passed, as a function called by
+/// its name does.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_function_value_of_known_type_tells_how_its_arguments_are_passed() {
+    let prelude = "fn bump(c: &mut int) { c += 1 }
+         fn pair(a: int, b: int) -> int { a * 10 + b }
+         struct P { a: int, b: int }
+         subscript P.number(self) -> int { ref { self.a } mut { self.b } }";
+    for (body, expected) in [
+        // A part of a mutable place is a mutable argument.
+        ("let mut p = (0, 5); let g = bump; g(p.1); p.1", 6),
+        ("let mut xs = [1, 2]; let g = bump; g(xs[1]); xs[1]", 3),
+        // The member of a subscript is the one that the parameter asks for.
+        (
+            "let mut p = P { a: 3, b: 7 }; let g = bump; g(p.number); p.a * 10 + p.b",
+            38,
+        ),
+        (
+            "let mut p = P { a: 3, b: 7 }; let g = pair; g(p.number, p.number)",
+            33,
+        ),
+        // A mutable variable is read by a parameter that takes a value.
+        ("let mut q = 1; let g = pair; g(q, q)", 11),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // A literal is no mutable place, of whatever type it is.
+    for body in [
+        "let p = (0, 5); let g = bump; g(p.1)",
+        "let g = bump; g(1)",
+        "fn flip(c: &mut bool) { c = false } let g = flip; g(true)",
+        "fn flip(c: &mut bool) { c = false } flip(true)",
+    ] {
+        let source = format!("{prelude}\n{body}");
         assert!(matches!(
             TestSession::new().fail_compilation(&source).into_inner(),
-            CompilationErrorImpl::TypeMismatch { .. }
+            CompilationErrorImpl::MutabilityMustBe { .. }
         ));
+    }
+}
+
+/// The result of a call is known to be `never` only once the type of its callee is: discarding
+/// it then asks nothing of it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_found_to_diverge_late_can_be_discarded() {
+    for body in [
+        "let mut f = diverge; if b { f(); }; 42",
+        "let f = id(diverge); if b { f(); }; 42",
+        "let f = id(diverge); if b { let x = f(); }; 42",
+        "let fs = [diverge]; if b { fs[0](); }; 42",
+    ] {
+        let source = format!(
+            "fn diverge() {{ loop {{}} }}
+             fn id(x) {{ x }}
+             fn run(b: bool) -> int {{ {body} }}
+             run(false)"
+        );
+        assert_val_eq!(TestSession::new().run(&source), int(42));
+        // At the top level as well.
+        let source = format!(
+            "fn diverge() {{ loop {{}} }}
+             fn id(x) {{ x }}
+             let b = false;
+             {body}"
+        );
+        assert_val_eq!(TestSession::new().run(&source), int(42));
     }
 }
 

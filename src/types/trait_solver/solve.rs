@@ -839,6 +839,16 @@ impl<'a> TraitSolver<'a> {
             });
         }
 
+        // No value of `never` exists, so none of the methods of its `Value` taking one runs,
+        // and its layout is that of the unit type, whose implementation serves.
+        let unit_input = [Type::unit()];
+        let input_tys =
+            if input_tys == [Type::never()] && trait_id == self.std_trait_id(VALUE_TRAIT_NAME) {
+                &unit_input[..]
+            } else {
+                input_tys
+            };
+
         // If a concrete implementation is found, it serves the application.
         let key = ConcreteTraitImplKey::new(trait_id, input_tys.to_vec());
         if let Some(imp) = self.get_concrete_impl(&key) {

@@ -1307,23 +1307,23 @@ fn value_function_arity() {
     assert_val_eq!(session.run(&format!("{text} (a,).0()")), int(0));
     session
         .fail_compilation(&format!("{text} (b,).0()"))
-        .expect_type_mismatch("(B) -> B ! e₁", "() -> A ! e₀");
+        .expect_type_mismatch("(A) -> A", "() -> C ! e₀");
     session
         .fail_compilation(&format!("{text} (c,).0()"))
-        .expect_type_mismatch("(B, B) -> B ! e₁", "() -> A ! e₀");
+        .expect_type_mismatch("(A, A) -> A", "() -> C ! e₀");
     session
         .fail_compilation(&format!("{text} (a,).0(1)"))
-        .expect_type_mismatch("() -> C ! e₁", "(A) -> B ! e₀");
+        .expect_type_mismatch("() -> A", "(C) -> D ! e₀");
     assert_val_eq!(session.run(&format!("{text} (b,).0(1)")), int(2));
     session
         .fail_compilation(&format!("{text} (c,).0(1)"))
-        .expect_type_mismatch("(C, C) -> C ! e₁", "(A) -> B ! e₀");
+        .expect_type_mismatch("(A, A) -> A", "(C) -> D ! e₀");
     session
         .fail_compilation(&format!("{text} (a,).0(1, 2)"))
-        .expect_type_mismatch("() -> D ! e₁", "(A, B) -> C ! e₀");
+        .expect_type_mismatch("() -> A", "(C, D) -> E ! e₀");
     session
         .fail_compilation(&format!("{text} (b,).0(1, 2)"))
-        .expect_type_mismatch("(D) -> D ! e₁", "(A, B) -> C ! e₀");
+        .expect_type_mismatch("(A) -> A", "(C, D) -> E ! e₀");
     assert_val_eq!(session.run(&format!("{text} (c,).0(1, 2)")), int(3));
 }
 

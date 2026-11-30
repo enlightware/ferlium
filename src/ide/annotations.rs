@@ -567,7 +567,8 @@ fn node_variable_type_annotations<Env>(
             let local = &locals[node.id.as_index()];
             let (name, name_span) = local.name;
             if !name.starts_with("@") && !name_span.is_synthesized() {
-                let value_ty = arena[node.value].ty;
+                // The type of the local, which what is written to it later can widen.
+                let value_ty = local.ty;
                 if let Some((ty_span, ty_constant)) = local.ty_span {
                     if !ty_constant {
                         result.push((

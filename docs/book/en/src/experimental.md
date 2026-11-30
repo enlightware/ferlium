@@ -168,7 +168,7 @@ fn get(values: &mut [int], slot: subscript(&mut [int]) -> int ref) -> int {
 }
 
 fn bump(values: &mut [int], lens: Lens) {
-    let slot: subscript(&mut [int]) -> int ref mut ! fallible = lens.slot;
+    let slot = lens.slot;
     values->[slot] += 1
 }
 

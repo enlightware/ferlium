@@ -66,7 +66,7 @@ use crate::{
         r#trait::{FreshVariables, Trait, TraitMethodIndex},
         trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{
-            CallImplType, CallResultConvention, FnArgType, FnType, SubscriptMemberType,
+            CallImplType, CallResultConvention, FnArgType, FnType, NativeType, SubscriptMemberType,
             SubscriptResultConvention, SubscriptType, TyVarKey, Type, TypeInstSubst, TypeKind,
             TypeVar,
         },
@@ -1460,22 +1460,16 @@ impl TypeInference {
                 let owns_storage = node_ty != Type::never()
                     && !defer_storage
                     && (needs_clone || !initializer_is_borrow || initializer_is_known_trivial_copy);
-                // A mutable callable local joins the effects of its initializer with those of
-                // the callables later written to it.
-                let local_ty = if !mut_val.is_mutable() {
+                // A mutable local keeps the shape of its initializer, and each callable in it
+                // has the least type that fits everything written there.
+                let local_ty = if !mut_val.is_mutable() || data.ty_ascription.is_some() {
                     node_ty
-                } else if node_ty.data().is_function() {
-                    let local_ty = self
-                        .effects
-                        .generalize_effectful_callable_type(node_ty, true);
-                    self.add_sub_type_constraint(node_ty, sp(data.expr), local_ty, expr_span);
-                    local_ty
-                } else if node_ty.data().is_variable() {
-                    let local_ty = self.fresh_type_var_ty();
-                    self.add_sub_type_constraint(node_ty, sp(data.expr), local_ty, expr_span);
-                    local_ty
                 } else {
-                    node_ty
+                    let local_ty = self.open_callables(node_ty);
+                    if local_ty != node_ty {
+                        self.add_sub_type_constraint(node_ty, sp(data.expr), local_ty, expr_span);
+                    }
+                    local_ty
                 };
                 let mut local = LocalDecl::new(
                     name,
@@ -1730,9 +1724,26 @@ impl TypeInference {
                     let effects = self.make_dependent_effect([&func_effects]);
                     self.diverging_prefix_result(env, [func_node_id], effects)
                 } else {
-                    // Infer the type and mutability of the arguments and collect their code and constraints
-                    let (mut args_nodes, args_tys, args_effects, args_diverge) =
-                        self.infer_exprs_ret_arg_ty_until_never(env, &data.args)?;
+                    // A callee of known type tells how it takes each argument; else the
+                    // arguments are inferred on their own.
+                    let params = match &*env.ir_arena[func_node_id].ty.data() {
+                        TypeKind::Function(fn_ty) if fn_ty.args.len() == data.args.len() => {
+                            Some(fn_ty.args.clone())
+                        }
+                        _ => None,
+                    };
+                    let (mut args_nodes, args_tys, args_effects, args_diverge) = match params {
+                        Some(params) => {
+                            let (nodes, effects, diverge) = self.check_exprs_until_never(
+                                env,
+                                &data.args,
+                                &params,
+                                sp(data.func),
+                            )?;
+                            (nodes, params, effects, diverge)
+                        }
+                        None => self.infer_exprs_ret_arg_ty_until_never(env, &data.args)?,
+                    };
                     if args_diverge {
                         let nodes =
                             self.value_evaluation_prefix_nodes(env.ir_arena, func_node_id)
@@ -1756,23 +1767,6 @@ impl TypeInference {
                             }
                             _ => (false, None),
                         };
-                        // When the callee's parameters are already known, check each argument's
-                        // mutability at its own span, as for static calls. Function subtyping
-                        // implies these constraints but can only report the whole call.
-                        if let Some(params) = &abi_args
-                            && params.len() == args_tys.len()
-                        {
-                            for ((arg, arg_ty), param) in
-                                data.args.iter().zip(&args_tys).zip(params)
-                            {
-                                self.add_mut_be_at_least_constraint(
-                                    arg_ty.mut_ty,
-                                    sp(*arg),
-                                    param.mut_ty,
-                                    sp(data.func),
-                                );
-                            }
-                        }
                         let ret_ty = if returns_never {
                             Type::never()
                         } else {
@@ -3056,6 +3050,56 @@ impl TypeInference {
         }))
     }
 
+    /// Replaces by a fresh variable each part of `ty` that a value of another type can fit:
+    /// an unknown type, a function or a subscript, outside of a named type.
+    fn open_callables(&mut self, ty: Type) -> Type {
+        use TypeKind::*;
+        if ty.is_global_recursive() {
+            return ty;
+        }
+        // The parts are taken out first, as building types needs the type universe.
+        let kind = match &*ty.data() {
+            Variable(_) | Function(_) | Subscript(_) => None,
+            kind @ (Tuple(_) | Record(_) | Variant(_) | Native(_)) => Some(kind.clone()),
+            _ => return ty,
+        };
+        let Some(kind) = kind else {
+            return self.fresh_type_var_ty();
+        };
+        match kind {
+            Tuple(elements) => Type::tuple(
+                elements
+                    .into_iter()
+                    .map(|element| self.open_callables(element))
+                    .collect::<Vec<_>>(),
+            ),
+            Record(fields) => Type::record(
+                fields
+                    .into_iter()
+                    .map(|(name, field)| (name, self.open_callables(field)))
+                    .collect::<Vec<_>>(),
+            ),
+            Variant(alternatives) => Type::variant(
+                alternatives
+                    .into_iter()
+                    .map(|(tag, payload)| (tag, self.open_callables(payload)))
+                    .collect::<Vec<_>>(),
+            ),
+            Native(native) if !native.arguments.is_empty() => {
+                let arguments = native
+                    .arguments
+                    .iter()
+                    .map(|argument| self.open_callables(*argument))
+                    .collect();
+                Type::native_type(NativeType {
+                    bare_ty: native.bare_ty.clone(),
+                    arguments,
+                })
+            }
+            _ => ty,
+        }
+    }
+
     fn infer_subscript_value_accessor_call(
         &mut self,
         env: &mut TypingEnv,
@@ -3098,17 +3142,8 @@ impl TypeInference {
                 (subscript_ty, member_effects, result_convention, provenance)
             }
             TypeKind::Variable(_) => {
-                // A non-owning local here is an abstract capability parameter
-                // whose type can still be inferred as `SubscriptType`. An owned
-                // local, such as `let cell = 0`, must stay an ordinary value and
-                // produce the usual "value is not a subscript" diagnostic.
-                if local.may_own_storage() {
-                    return Err(internal_compilation_error!(InvalidSubscriptUse {
-                        name: data.name.0,
-                        kind: InvalidSubscriptUseKind::ValueIsNotSubscript,
-                        span: data.name.1,
-                    }));
-                }
+                // The type of the local is not known yet: the use asks it to be a subscript
+                // with this member, and takes it as one that yields.
                 let member_effects = self.fresh_effect_var_ty();
                 let subscript_ty = self.abstract_yielded_subscript_type(
                     env,
@@ -3706,7 +3741,14 @@ impl TypeInference {
                 }
             }
         };
-        let element_ty = self.fresh_type_var_ty();
+        // A field of a known record has the type that the record gives it.
+        let known_field_ty = field_receiver_ty.data().as_record().and_then(|fields| {
+            fields
+                .iter()
+                .find(|entry| entry.0 == field)
+                .map(|entry| entry.1)
+        });
+        let element_ty = known_field_ty.unwrap_or_else(|| self.fresh_type_var_ty());
         let uses_projection_evidence = matches!(&*field_receiver_ty.data(), TypeKind::Variable(_));
         let mut projection_effects = None;
         if uses_projection_evidence {
@@ -3804,7 +3846,25 @@ impl TypeInference {
             vec![],
             index_span,
         ));
-        let element_ty = self.fresh_type_var_ty();
+        // An element of a known tuple has the type that the tuple gives it. The constraints
+        // above still check the access, such as to a representation that is private.
+        let named = tuple_node_ty.data().as_named().cloned();
+        let known_tuple_ty = match named {
+            Some(named)
+                if named.def.module == env.current_module_id()
+                    || !env.module_env.type_def(named.def).has_private_repr() =>
+            {
+                env.module_env
+                    .type_def(named.def)
+                    .instantiated_shape_with_effects(&named.params, &named.effect_params)
+            }
+            _ => tuple_node_ty,
+        };
+        let known_element_ty = known_tuple_ty
+            .data()
+            .as_tuple()
+            .and_then(|elements| elements.get(index).copied());
+        let element_ty = known_element_ty.unwrap_or_else(|| self.fresh_type_var_ty());
         self.add_pub_constraint(PubTypeConstraint::new_tuple_at_index_is(
             tuple_ty, base_span, index, index_span, element_ty,
         ));
@@ -6586,7 +6646,8 @@ impl TypeInference {
         if let Literal(value, ty) = &expr.kind
             && *ty == expected_ty
         {
-            let (node, _mut_ty) = self.infer_literal_expr(env, value.clone(), *ty, expr_span)?;
+            let (node, actual_mut) = self.infer_literal_expr(env, value.clone(), *ty, expr_span)?;
+            self.add_mut_be_at_least_constraint(actual_mut, expr_span, expected_mut, expected_span);
             return Ok(node);
         }
 

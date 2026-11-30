@@ -207,11 +207,14 @@ pub(crate) fn node_may_be_place_reference(arena: &NodeArena, node_id: NodeId) ->
 
     match &arena[node_id].kind {
         WithYielded(with) => {
-            let FieldAccess(field) = &arena[with.accessor].kind else {
-                return false;
+            // What the accessor is, a place or an access that yields, is known once the
+            // type of its receiver or of its subscript is.
+            let receiver_may_be_place = match &arena[with.accessor].kind {
+                FieldAccess(field) => node_may_be_place_reference(arena, field.value),
+                SubscriptApply(app) => arena[app.subscript].ty.data().is_variable(),
+                _ => false,
             };
-            node_may_be_place_reference(arena, field.value)
-                && node_may_be_place_reference(arena, with.body)
+            receiver_may_be_place && node_may_be_place_reference(arena, with.body)
         }
         WithPlace(node) => node_may_be_place_reference(arena, node.body),
         Block(block) => block

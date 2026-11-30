@@ -285,6 +285,10 @@ nor a universal default.
 In particular, selection does not resolve incompatible upper bounds, such as `a <: int` and
 `a <: [b]` from `a[a]`, to their meet `Never` or to a type containing it: that is a type error.
 
+A call may be found to diverge only after its uses were typed, when the type of its callee is
+known late. Its result, bounded by `Never` alone, then becomes `Never`. No value of `Never`
+exists, so the `Value` of the unit type stands for its own.
+
 With `diverge: () -> Never` and `one: () -> int`, either contributor order in
 `if c { one } else { diverge }` infers a callable returning `int`. Callable joins may also infer
 `Never` arguments when that is the representable common contract. Such a callable value can be
@@ -297,8 +301,7 @@ yielding expression that diverges before producing a place needs no equality che
 its effects are still retained.
 
 A callable returning `Never` is itself an ordinary function value. Return covariance permits
-`() -> Never` to satisfy `() -> int`, subject to effect inclusion, but not the reverse. In
-particular, a mutable local storing `() -> Never` cannot receive a boolean-returning replacement.
+`() -> Never` to satisfy `() -> int`, subject to effect inclusion, but not the reverse.
 Containing `Never` does not bypass named-parameter invariance or mutable-argument checks, and a
 fallible diverging callable cannot satisfy a pure callable requirement.
 
@@ -321,6 +324,21 @@ by subtyping, while an exposed place preserves its referent type so writes remai
 `TypingEnv::return_requires_place()` exposes this semantic requirement to expression inference;
 callers do not inspect the result transport convention. A diverging expression supplies neither
 a value nor a place, but its effects and control-flow behavior must still be preserved.
+
+How an argument is passed is decided where its call is written, as mutability is solved before
+types. A callee of known type tells how it takes each argument. For a callee of a type not known
+yet, a mutable variable is passed as one, and any other argument is read.
+
+### Mutable locals
+
+Without an annotation, a mutable local keeps the shape of its initializer and has the least type
+of that shape that fits the initializer and every write, in whatever order. What widens is each
+function, each subscript and each part not known yet, outside of named types, whose arguments are
+invariant. An annotated local has its annotation as type, and only what the annotation leaves
+out, such as an effect, is inferred.
+
+Whether a use of a subscript held in such a local is a place or runs to a yield is settled with
+the type of the local, as for a field of a type not known yet.
 
 ## Effect inference
 
