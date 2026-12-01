@@ -341,8 +341,9 @@ depend on each other become by value together; what contradicts that is an ordin
 an annotation resolves.
 
 How a call through a value passes its arguments, and the `Value` that their snapshots need, are
-decided once modes are known. The member of a subscript on the way to an argument is still
-chosen where the call is written.
+decided once modes are known. So is the member of a subscript on the way to an argument: the
+requirement of the member waits for the mode, and the access is built as one that yields, around
+the call, which fits either member.
 
 ### Mutable locals
 

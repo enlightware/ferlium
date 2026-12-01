@@ -27,12 +27,12 @@ use crate::{
     FxHashMap, FxHashSet,
     compiler::error::{
         ADTAccessType, CompilationErrorImpl, FieldAccessSite, InfiniteTypeKind,
-        InternalCompilationError, InvalidRecordFieldContext, MutabilityMustBeContext,
-        MutabilityMustBeWhat,
+        InternalCompilationError, InvalidRecordFieldContext, InvalidSubscriptUseKind,
+        MutabilityMustBeContext, MutabilityMustBeWhat,
     },
     hir::{NodeArena, value::LiteralValue},
     internal_compilation_error,
-    module::{FunctionId, LocalFunctionId, SubscriptId, TraitId},
+    module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId},
     parser::location::Location,
     std::{
         core_traits_names::{FROM_ITERATOR_TRAIT_NAME, REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
@@ -104,9 +104,20 @@ struct WriteBack {
     sub_or_same: SubOrSameType,
 }
 
+/// A constraint that waits for the mode that tells which of its two forms holds, see
+/// [`TypeConstraint::ByMode`].
+#[derive(Debug, Clone)]
+struct ByMode {
+    mode: MutVar,
+    by_value: TypeConstraint,
+    mutable: TypeConstraint,
+}
+
 pub(crate) struct UnifiedTypeInferenceSnapshot {
     mut_inequalities: Vec<MutInequality>,
     write_backs: Vec<WriteBack>,
+    by_mode: Vec<ByMode>,
+    field_sites_len: usize,
     bounds: TypeBounds,
     bottom_sources: FxHashMap<Type, Location>,
     evidence_uses: EvidenceUses,
@@ -152,6 +163,8 @@ pub struct UnifiedTypeInference {
     open_modes: Vec<(MutVar, Location, usize)>,
     /// The write-back relations whose mode is not known yet.
     write_backs: Vec<WriteBack>,
+    /// The constraints whose mode is not known yet.
+    by_mode: Vec<ByMode>,
     /// The arguments, by their call and index, whose mode is by value because nothing decided
     /// it, for the error that they may take part in.
     defaulted_arguments: FxHashSet<(Location, usize)>,
@@ -609,6 +622,10 @@ impl UnifiedTypeInference {
     /// Ends the solving of modes: nothing is left that can decide those still open, which are
     /// by value. No inequality can fail then, and no write-back holds.
     pub(crate) fn close_modes(&mut self) {
+        debug_assert!(
+            self.by_mode.is_empty(),
+            "a constraint still waits for a mode when solving ends"
+        );
         if self.open_modes.is_empty() {
             return;
         }
@@ -761,6 +778,8 @@ impl UnifiedTypeInference {
         UnifiedTypeInferenceSnapshot {
             mut_inequalities: self.mut_inequalities.clone(),
             write_backs: self.write_backs.clone(),
+            by_mode: self.by_mode.clone(),
+            field_sites_len: self.field_sites.len(),
             bounds: self.bounds.clone(),
             bottom_sources: self.bottom_sources.clone(),
             evidence_uses: self.evidence_uses.clone(),
@@ -778,6 +797,8 @@ impl UnifiedTypeInference {
     pub(crate) fn rollback_to(&mut self, snapshot: UnifiedTypeInferenceSnapshot) {
         self.mut_inequalities = snapshot.mut_inequalities;
         self.write_backs = snapshot.write_backs;
+        self.by_mode = snapshot.by_mode;
+        self.field_sites.truncate(snapshot.field_sites_len);
         self.bounds = snapshot.bounds;
         self.bottom_sources = snapshot.bottom_sources;
         self.evidence_uses = snapshot.evidence_uses;
@@ -856,6 +877,7 @@ impl UnifiedTypeInference {
             mut_inequalities: vec![],
             open_modes,
             write_backs: vec![],
+            by_mode: vec![],
             defaulted_arguments: FxHashSet::default(),
             effects,
             obligations: vec![],
@@ -867,36 +889,6 @@ impl UnifiedTypeInference {
             field_references: vec![],
             field_uses: vec![],
         };
-        if !unified_ty_inf.group_subscripts.is_empty() {
-            // Before any requirement is merged with another: each has the function that made it.
-            unified_ty_inf.field_sites = ty_constraints
-                .iter()
-                .filter_map(|constraint| {
-                    let TypeConstraint::Pub(PubTypeConstraint::ProjectionSubscriptIs {
-                        origin,
-                        field_span,
-                        subscript_ty,
-                        ..
-                    }) = constraint
-                    else {
-                        return None;
-                    };
-                    origin.index()?;
-                    let owner = unified_ty_inf
-                        .evidence_uses
-                        .owners(*origin)
-                        .into_iter()
-                        .flatten()
-                        .next();
-                    Some(FieldSite {
-                        origin: *origin,
-                        owner,
-                        span: field_span.use_site,
-                        mutable: subscript_ty.mut_member.is_some(),
-                    })
-                })
-                .collect();
-        }
         // Keep source/inference order stable. Constraint equality deliberately ignores spans, so
         // iterating a hash set here made the diagnostic span and dictionary order depend on the
         // process-local identities assigned by the type interner.
@@ -946,6 +938,17 @@ impl UnifiedTypeInference {
         }
         if let Err(error) = unified_ty_inf.settle_explicit_mutability() {
             mutability_error.get_or_insert(error);
+        }
+        // A constraint that depends on a mode takes the form that the mode tells, or waits.
+        let ty_constraints = ty_constraints
+            .into_iter()
+            .filter_map(|constraint| unified_ty_inf.settle_by_mode(constraint))
+            .collect::<Vec<_>>();
+        // Before any requirement is merged with another: each has the function that made it.
+        for constraint in &ty_constraints {
+            if let TypeConstraint::Pub(constraint) = constraint {
+                unified_ty_inf.record_field_site(constraint);
+            }
         }
 
         // Then, solve the types. If that succeeds or reports a mutability error, the saved one
@@ -1107,7 +1110,162 @@ impl UnifiedTypeInference {
                 expected_span,
             } => self.unify_sub_type(current, current_span, expected, expected_span),
             Pub(_) => unreachable!("public constraints are solved later"),
+            ByMode { .. } => unreachable!("a constraint that depends on a mode is settled first"),
         }
+    }
+
+    /// The form of `constraint` that holds: itself, unless it depends on a mode. If that mode
+    /// is not known yet, the constraint waits for it and nothing is returned.
+    fn settle_by_mode(&mut self, constraint: TypeConstraint) -> Option<TypeConstraint> {
+        let TypeConstraint::ByMode {
+            mode,
+            by_value,
+            mutable,
+        } = constraint
+        else {
+            return Some(constraint);
+        };
+        match self.normalize_mut_type(mode) {
+            MutType::Resolved(value) if value.is_mutable() => self.settle_by_mode(*mutable),
+            MutType::Resolved(_) => self.settle_by_mode(*by_value),
+            MutType::Variable(mode) => {
+                self.by_mode.push(ByMode {
+                    mode,
+                    by_value: *by_value,
+                    mutable: *mutable,
+                });
+                None
+            }
+        }
+    }
+
+    /// Records the access that made `constraint`, if it is a requirement on a field and
+    /// subscripts of the group are being inferred.
+    fn record_field_site(&mut self, constraint: &PubTypeConstraint) {
+        if self.group_subscripts.is_empty() {
+            return;
+        }
+        let PubTypeConstraint::ProjectionSubscriptIs {
+            origin,
+            field_span,
+            subscript_ty,
+            ..
+        } = constraint
+        else {
+            return;
+        };
+        if origin.index().is_none() {
+            return;
+        }
+        let owner = self
+            .evidence_uses
+            .owners(*origin)
+            .into_iter()
+            .flatten()
+            .next();
+        self.field_sites.push(FieldSite {
+            origin: *origin,
+            owner,
+            span: field_span.use_site,
+            mutable: subscript_ty.mut_member.is_some(),
+        });
+    }
+
+    /// Applies the constraints whose mode became known, and returns whether any did.
+    pub(super) fn release_by_mode(&mut self) -> Result<bool, InternalCompilationError> {
+        if self.by_mode.is_empty() {
+            return Ok(false);
+        }
+        let mut released = false;
+        for waiting in mem::take(&mut self.by_mode) {
+            let constraint = TypeConstraint::ByMode {
+                mode: MutType::Variable(waiting.mode),
+                by_value: Box::new(waiting.by_value),
+                mutable: Box::new(waiting.mutable),
+            };
+            let Some(constraint) = self.settle_by_mode(constraint) else {
+                continue;
+            };
+            released = true;
+            match constraint {
+                TypeConstraint::Pub(constraint) => {
+                    self.record_field_site(&constraint);
+                    if let Some(existing) = self
+                        .remaining_ty_constraints
+                        .iter()
+                        .find(|existing| **existing == constraint)
+                    {
+                        self.evidence_uses
+                            .merge(existing.origin(), constraint.origin());
+                    } else {
+                        self.remaining_ty_constraints.push(constraint);
+                    }
+                }
+                constraint => self.unify_type_relation(constraint)?,
+            }
+        }
+        Ok(released)
+    }
+
+    /// The modes that constraints wait for, each with what its constraint relates once the
+    /// mode is known: types, and the requirements among its forms.
+    pub(super) fn constraints_waiting_for_modes(
+        &self,
+    ) -> Vec<(MutVar, Vec<Type>, Vec<PubTypeConstraint>)> {
+        fn collect(
+            constraint: &TypeConstraint,
+            tys: &mut Vec<Type>,
+            requirements: &mut Vec<PubTypeConstraint>,
+        ) {
+            use TypeConstraint::*;
+            match constraint {
+                SameType {
+                    current, expected, ..
+                }
+                | SameTypeWithSubEffects {
+                    current, expected, ..
+                }
+                | SubType {
+                    current, expected, ..
+                } => tys.extend([*current, *expected]),
+                Pub(constraint) => requirements.push(constraint.clone()),
+                ByMode {
+                    by_value, mutable, ..
+                } => {
+                    collect(by_value, tys, requirements);
+                    collect(mutable, tys, requirements);
+                }
+            }
+        }
+        self.by_mode
+            .iter()
+            .map(|waiting| {
+                let mut tys = Vec::new();
+                let mut requirements = Vec::new();
+                collect(&waiting.by_value, &mut tys, &mut requirements);
+                collect(&waiting.mutable, &mut tys, &mut requirements);
+                (waiting.mode, tys, requirements)
+            })
+            .collect()
+    }
+
+    /// The requirements that wait for a mode, each as the form that it takes if its mode is by
+    /// value: its other form relates the same types.
+    pub(super) fn requirements_waiting_for_modes(
+        &mut self,
+    ) -> Result<Vec<(MutVar, PubTypeConstraint)>, InternalCompilationError> {
+        let waiting = self
+            .by_mode
+            .iter()
+            .filter_map(|waiting| match &waiting.by_value {
+                TypeConstraint::Pub(constraint) => Some((waiting.mode, constraint.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        waiting
+            .into_iter()
+            .map(|(mode, constraint)| Ok((mode, self.substitute_in_constraint(&constraint)?)))
+            .collect()
     }
 
     pub fn unify_sub_type(
@@ -2922,6 +3080,28 @@ impl UnifiedTypeInference {
                     );
                 }
                 let actual = scheme.ty.map(&mut mapper);
+                // A member that the subscript lacks is told by its name, as for a use where
+                // the type of the receiver is known.
+                for (kind, required, declared) in [
+                    (
+                        SubscriptMemberKind::Ref,
+                        &subscript_ty.ref_member,
+                        &actual.ref_member,
+                    ),
+                    (
+                        SubscriptMemberKind::Mut,
+                        &subscript_ty.mut_member,
+                        &actual.mut_member,
+                    ),
+                ] {
+                    if required.is_some() && declared.is_none() {
+                        return Err(internal_compilation_error!(InvalidSubscriptUse {
+                            name: *field,
+                            kind: InvalidSubscriptUseKind::MissingMember(kind),
+                            span: field_span.use_site,
+                        }));
+                    }
+                }
                 // The use keeps this instance to elaboration, as a use by name does.
                 self.field_uses.push(DeclaredFieldUse {
                     field: *field,

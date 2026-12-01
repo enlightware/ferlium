@@ -192,6 +192,24 @@ impl SubscriptMemberKind {
         matches!(self, Self::Mut)
     }
 
+    /// The member that an access takes: the `mut` one if the access is mutable and the `ref`
+    /// one if it is by value. None while the access is not known.
+    pub fn for_access(access: MutType) -> Option<Self> {
+        match access {
+            MutType::Resolved(value) if value.is_mutable() => Some(Self::Mut),
+            MutType::Resolved(_) => Some(Self::Ref),
+            MutType::Variable(_) => None,
+        }
+    }
+
+    /// The access that takes this member.
+    pub fn access(self) -> MutType {
+        match self {
+            Self::Ref => MutType::constant(),
+            Self::Mut => MutType::mutable(),
+        }
+    }
+
     pub fn keyword(self) -> &'static str {
         match self {
             Self::Ref => "ref",

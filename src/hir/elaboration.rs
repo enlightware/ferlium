@@ -17,7 +17,7 @@ use crate::{
     },
     hir::{
         DrivenArgument,
-        borrow_checker::BorrowContext,
+        borrow_checker::{BorrowContext, evaluation_may_write_place},
         dictionary::{
             DictElaborationCtx, DictionaryReq, EvidenceBindingSource, ExtraParameters,
             LateFunctionInstData, StaticEvidence, instantiate_dictionary_requirements,
@@ -94,7 +94,8 @@ use crate::{
         self, ArgConvention, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node,
         NodeArena, NodeKind, Project as HirProject, StaticApplication, UNodeArena, UNodeId,
         Unelaborated, VariantPayloadStorageSource, elaborated_node_is_place_reference,
-        emit_value_impl::function_value_method, value::LiteralValue,
+        elaborated_place_names_storage, emit_value_impl::function_value_method,
+        value::LiteralValue,
     },
     std::value::{
         check_representation, dynamic_product_member_layouts, generated_value_evidence_types,
@@ -1644,6 +1645,8 @@ struct HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     locals: Vec<LocalDecl>,
     remap: FxHashMap<UNodeId, ENodeId>,
     place_aliases: FxHashMap<LocalDeclId, UNodeId>,
+    /// The bindings of places that only name storage, which stand for these places.
+    inlined_bindings: FxHashMap<LocalDeclId, ENodeId>,
     in_progress: FxHashSet<UNodeId>,
     warnings: &'w mut Vec<CompilationWarning>,
     /// The open projections whose slide may fail, innermost last.
@@ -1731,6 +1734,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             locals,
             remap: FxHashMap::default(),
             place_aliases: FxHashMap::default(),
+            inlined_bindings: FxHashMap::default(),
             in_progress: FxHashSet::default(),
             warnings,
             failing_projections: Vec::new(),
@@ -1751,7 +1755,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         if counted.iter().any(|other| other.index == argument.index) {
             return Ok(());
         }
-        if !counted.is_empty() && (argument.mutable || counted.iter().any(|other| other.mutable)) {
+        let mutable = |argument: &DrivenArgument| argument.mode.is_mutable();
+        if !counted.is_empty() && (mutable(&argument) || counted.iter().any(mutable)) {
             return Err(internal_compilation_error!(UnsupportedSubscriptFeature {
                 kind: UnsupportedSubscriptFeatureKind::MultipleMutableSubscriptArguments,
                 span: argument.span,
@@ -2710,6 +2715,45 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         NodeKind::Block(b(hir::Block::new(b(SVec2::from_vec(vec![call])), cleanup)))
     }
 
+    /// Makes the binding of `node` own a snapshot of its place, taken before its body runs.
+    fn snapshot_bound_place(
+        &mut self,
+        src: &UNodeArena,
+        node: &hir::WithPlace,
+        place: ENodeId,
+        span: Location,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        let place_node = &src[node.place];
+        let (ty, effects, place_span) =
+            (place_node.ty, place_node.effects.clone(), place_node.span);
+        let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, span)?;
+        let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, span)?;
+        self.locals[node.binding.as_index()].set_owned_storage(drop);
+        let value = self.alloc_elaborated_node(
+            NodeKind::CloneValue(hir::CloneValue {
+                source: place,
+                clone,
+            }),
+            ty,
+            effects.clone(),
+            place_span,
+        );
+        let store = self.alloc_elaborated_node(
+            NodeKind::StoreLocal(hir::StoreLocal {
+                value,
+                id: node.binding,
+            }),
+            Type::unit(),
+            effects,
+            place_span,
+        );
+        let body = self.elaborate_node(src, node.body)?;
+        Ok(NodeKind::Block(b(hir::Block::new(
+            b(SVec2::from_vec(vec![store, body])),
+            vec![node.binding],
+        ))))
+    }
+
     /// Argument cleanup is introduced during elaboration. Keep it outside the consumer of an
     /// addressor's pointer; otherwise a temporary receiver is destroyed before its member is read.
     fn with_place_scope(
@@ -3348,7 +3392,10 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     mode: mode.into_elaborated(),
                 })
             }
-            LoadLocal(load) => LoadLocal(*load),
+            LoadLocal(load) => match self.inlined_bindings.get(&load.id) {
+                Some(place) => self.dst[*place].kind.clone(),
+                None => LoadLocal(*load),
+            },
             GetDictionaryFunction(node) => {
                 let dictionary = node.dictionary;
                 let entry_index = node.entry_index;
@@ -3486,7 +3533,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     _ => None,
                 };
                 drop(ty_data);
-                let access_mode = field_access.access_mode;
+                let access_mode = SubscriptMemberKind::for_access(field_access.access_mode)
+                    .expect("the access asked of a field is known once types are solved");
                 let given = self.ctx.dicts.given_field(child_ty, &field_name);
                 if let (Some(var), None) = (open, given) {
                     panic!(
@@ -3709,6 +3757,32 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             }
             WithPlace(node) => {
                 let place = self.elaborate_node(src, node.place)?;
+                // A binding that is only read stands for the value that its place has where
+                // it opens. That is the place itself, unless the body may write it.
+                let binding = &self.locals[node.binding.as_index()];
+                if !binding.mut_ty.is_mutable()
+                    && evaluation_may_write_place(
+                        src,
+                        node.body,
+                        node.place,
+                        &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
+                    )
+                {
+                    return self.snapshot_bound_place(src, node, place, node_span);
+                }
+                if node.access == hir::PlaceAccess::Alias
+                    && elaborated_place_names_storage(self.dst, place)
+                {
+                    // Naming storage runs nothing: the binding is the place.
+                    self.inlined_bindings.insert(node.binding, place);
+                    let previous = self.place_aliases.insert(node.binding, node.place);
+                    let body = self.elaborate_node(src, node.body);
+                    match previous {
+                        Some(previous) => self.place_aliases.insert(node.binding, previous),
+                        None => self.place_aliases.remove(&node.binding),
+                    };
+                    return Ok(self.dst[body?].kind.clone());
+                }
                 let previous = self.place_aliases.insert(node.binding, node.place);
                 let body = self.elaborate_node(src, node.body);
                 if let Some(previous) = previous {

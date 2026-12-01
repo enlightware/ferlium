@@ -255,7 +255,8 @@ struct PreparedStaticCallTarget {
 struct DrivenAccessChainArg {
     index: usize,
     access_chain: AccessChain,
-    mode: SubscriptMemberKind,
+    /// The access that the parameter asks, which is not known yet if a variable.
+    mode: MutType,
 }
 
 #[derive(Clone, Copy)]
@@ -263,7 +264,10 @@ struct PreparedDrivenArg {
     index: usize,
     node: NodeId,
     ty: Type,
-    mode: SubscriptMemberKind,
+    mode: MutType,
+    /// Whether the argument was checked against its parameter already: one evaluated before
+    /// the accessors of a later argument, and not a place that the call is built within.
+    checked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -317,12 +321,60 @@ type WithYieldedBodyBuilder<'a> = Box<
         + 'a,
 >;
 
+/// A call that is built within the accessors of its access-chain arguments.
+#[derive(Clone, Copy)]
+struct DrivenCall<'a> {
+    /// Distinct from the other such calls of its function.
+    id: u32,
+    args: &'a [DExprId],
+    arg_tys: &'a [FnArgType],
+    callee_span: Location,
+    /// The access-chain arguments, in the order they are written.
+    drivers: &'a [DrivenAccessChainArg],
+    /// How many leading arguments are evaluated before the call is built.
+    evaluated_first: usize,
+    /// The argument that a returned place stays rooted in, if the call returns one: it names
+    /// storage, whatever the call reads of it.
+    rooted_base: Option<usize>,
+    expr_span: Location,
+}
+
+impl DrivenCall<'_> {
+    /// Whether the argument `index` is evaluated before the call is built.
+    fn evaluates_first(&self, index: usize) -> bool {
+        index < self.evaluated_first
+    }
+
+    /// How the binding of the place of the argument `index`, taken with `mode`, is used.
+    /// Storage that a returned place is rooted in is bound as that storage, never as its
+    /// value.
+    fn binding_mode(&self, index: usize, mode: MutType) -> MutType {
+        if self.rooted_base == Some(index) {
+            MutType::mutable()
+        } else {
+            mode
+        }
+    }
+}
+
+/// Builds a call once the access-chain arguments that it is built within are prepared.
+type DrivenCallBuilder<'a> = Box<
+    dyn FnOnce(
+            &mut TypeInference,
+            &mut TypingEnv,
+            Vec<PreparedDrivenArg>,
+        ) -> Result<(NodeId, MutType), InternalCompilationError>
+        + 'a,
+>;
+
 /// Inferred accessor call data for a named subscript projection.
 struct NamedSubscriptCall {
     node: NodeId,
     ty: Type,
     effects: EffType,
     provenance: YieldProvenance,
+    /// Whether what runs after the accessor yielded may fail, as far as is known here.
+    slide_may_fail: bool,
 }
 
 /// Prepared named subscript accessor, or the pre-yield divergence that prevents one.
@@ -708,6 +760,11 @@ impl TypeInference {
 
     pub(crate) fn own_constraints_since(&mut self, start: usize, owner: LocalFunctionId) {
         for constraint in &mut self.ty_constraints[start..] {
+            // The two requirements of an access whose mode is not known are one use.
+            let constraint = match constraint {
+                TypeConstraint::ByMode { by_value, .. } => &mut **by_value,
+                constraint => constraint,
+            };
             if let TypeConstraint::Pub(constraint) = constraint {
                 if constraint.origin().index().is_none() {
                     constraint.set_origin(self.evidence_uses.fresh_origin());
@@ -1711,138 +1768,7 @@ impl TypeInference {
                         return Ok((node_id, mut_ty));
                     }
                 }
-                // No, we emit code to evaluate the function value. An access-chain callee is a
-                // place consumer rather than an ordinary read: direct and addressor-place chains
-                // stay borrowed through the call, while a yielded-once chain materializes its
-                // function value before the suspended accessor resumes. In either case the
-                // complete function expression is evaluated before the arguments below.
-                let func_node_id = if Self::is_access_chain_expr(&env.ast_arena[data.func].kind) {
-                    let plan = self.access_chain_plan_for_expr(env, data.func);
-                    self.infer_access_chain_callee(env, plan.chain, sp(data.func))?
-                        .0
-                } else {
-                    self.infer_expr_drop_mut(env, data.func)?
-                };
-                let func_effects = env.ir_arena[func_node_id].effects.clone();
-                if env.ir_arena[func_node_id].ty == Type::never() {
-                    let effects = self.make_dependent_effect([&func_effects]);
-                    self.diverging_prefix_result(env, [func_node_id], effects)
-                } else {
-                    // A callee of known type tells how it takes each argument; else the
-                    // arguments are inferred on their own.
-                    let params = match &*env.ir_arena[func_node_id].ty.data() {
-                        TypeKind::Function(fn_ty) if fn_ty.args.len() == data.args.len() => {
-                            Some(fn_ty.args.clone())
-                        }
-                        _ => None,
-                    };
-                    let (mut args_nodes, args_tys, args_effects, args_diverge) = match params {
-                        Some(params) => {
-                            let (nodes, effects, diverge) = self.check_exprs_until_never(
-                                env,
-                                &data.args,
-                                &params,
-                                sp(data.func),
-                            )?;
-                            (nodes, params, effects, diverge)
-                        }
-                        None => self.infer_exprs_ret_arg_ty_until_never(
-                            env,
-                            &data.args,
-                            sp(data.func),
-                            expr_span,
-                        )?,
-                    };
-                    if args_diverge {
-                        let nodes =
-                            self.value_evaluation_prefix_nodes(env.ir_arena, func_node_id)
-                                .into_iter()
-                                .chain(self.value_evaluation_prefix_nodes_for_many(
-                                    env.ir_arena,
-                                    args_nodes,
-                                ))
-                                .collect::<Vec<_>>();
-                        let effects = self.make_dependent_effect([&func_effects, &args_effects]);
-                        self.diverging_prefix_result(env, nodes, effects)
-                    } else {
-                        // Preserve known divergence. A fresh supertype of Never
-                        // would leave an unconstrained result for a call that cannot
-                        // return. Other results keep their own inference variable,
-                        // including independent effects for returned callables.
-                        let (returns_never, abi_args) = match &*env.ir_arena[func_node_id].ty.data()
-                        {
-                            TypeKind::Function(fn_ty) => {
-                                (fn_ty.ret == Type::never(), Some(fn_ty.args.clone()))
-                            }
-                            _ => (false, None),
-                        };
-                        let ret_ty = if returns_never {
-                            Type::never()
-                        } else {
-                            self.fresh_type_var_ty()
-                        };
-                        let call_effects = self.fresh_effect_var_ty();
-                        // Build the function type
-                        let app_ty = FnType::new(args_tys.clone(), ret_ty, call_effects.clone());
-                        let func_ty = Type::function_type(app_ty.clone());
-                        self.add_sub_type_constraint(
-                            env.ir_arena[func_node_id].ty,
-                            sp(data.func),
-                            func_ty,
-                            expr_span,
-                        );
-                        // Unify effects
-                        let combined_effects = self.make_dependent_effect([
-                            &func_effects,
-                            &args_effects,
-                            &call_effects,
-                        ]);
-                        let temp_start_index = env.cur_locals.len();
-                        let mut temp_stores = Vec::new();
-                        let function = if node_is_place_reference(env.ir_arena, func_node_id) {
-                            let prepared =
-                                self.prepare_place_for_consumer(env, func_node_id, expr_span);
-                            temp_stores.extend(prepared.prefix);
-                            prepared.place
-                        } else {
-                            let (store, load) = self.store_owned_temp(
-                                env,
-                                func_node_id,
-                                env.ir_arena[func_node_id].ty,
-                                expr_span,
-                                ustr("$function"),
-                            );
-                            temp_stores.push(store);
-                            load
-                        };
-                        let abi_arg_tys = abi_args
-                            .as_deref()
-                            .filter(|abi_args| abi_args.len() == args_tys.len())
-                            .unwrap_or(&args_tys);
-                        let prepared_arguments = self.prepare_value_call_arguments(
-                            env,
-                            &mut args_nodes,
-                            &args_tys,
-                            abi_arg_tys,
-                            expr_span,
-                        );
-                        // Store and return the result
-                        let call = K::FunctionApply(b(hir::FunctionApplication {
-                            function,
-                            arguments: prepared_arguments,
-                            ty: CallImplType::value(app_ty),
-                        }));
-                        let call =
-                            hir::Node::new(call, ret_ty, combined_effects.clone(), expr_span);
-                        let node = self.wrap_call_with_prefix_and_temp_drops(
-                            env,
-                            temp_start_index,
-                            temp_stores,
-                            call,
-                        );
-                        (node, ret_ty, MutType::constant(), combined_effects)
-                    }
-                }
+                self.infer_value_apply(env, data.func, &data.args, expr_span)?
             }
             NamedSubscript(_) => {
                 unreachable!("named subscript reads are handled by access-chain interception")
@@ -1974,7 +1900,7 @@ impl TypeInference {
                             tuple_node_id,
                             ustr(&index.to_string()),
                             index_span,
-                            SubscriptMemberKind::Ref,
+                            MutType::constant(),
                             ProjectionRequirementKind::Structural,
                         ))
                     };
@@ -2430,11 +2356,12 @@ impl TypeInference {
         let expr_span = env.ast_arena[expr].span;
         if Self::is_access_chain_expr(&env.ast_arena[expr].kind) {
             let chain = self.access_chain_for_expr(env, expr);
-            let (mode, mut_ty) = if requires_mutable_place {
-                (SubscriptMemberKind::Mut, MutType::mutable())
+            let mut_ty = if requires_mutable_place {
+                MutType::mutable()
             } else {
-                (SubscriptMemberKind::Ref, MutType::constant())
+                MutType::constant()
             };
+            let mode = mut_ty;
             // In `Mut` mode, the chain requires each of its places to be mutable. The mutability
             // that it returns is not the place's when a field is read through projection
             // evidence, which wraps the place.
@@ -2820,6 +2747,20 @@ impl TypeInference {
         self.find_explicit_projection_subscript(env, key, true)
     }
 
+    /// Whether a member of `subscript` may fail, as far as its signature tells.
+    fn declared_subscript_may_fail(&self, env: &TypingEnv, subscript: SubscriptId) -> bool {
+        let owner = env.subscript_owner_module(subscript);
+        let scheme = owner
+            .get_subscript_by_id(subscript.subscript)
+            .and_then(|subscript| subscript.type_scheme(owner));
+        scheme.is_none_or(|scheme| {
+            [&scheme.ty.ref_member, &scheme.ty.mut_member]
+                .into_iter()
+                .flatten()
+                .any(|member| !member.effects.cannot_fail())
+        })
+    }
+
     fn is_access_chain_expr(expr: &ExprKind<Desugared>) -> bool {
         matches!(
             expr,
@@ -3052,6 +2993,7 @@ impl TypeInference {
         Ok(PreparedNamedSubscriptAccessor::Ready(NamedSubscriptCall {
             node,
             ty: ret_ty,
+            slide_may_fail: !combined_effects.cannot_fail(),
             effects: combined_effects,
             provenance: member.provenance,
         }))
@@ -3305,6 +3247,7 @@ impl TypeInference {
         NamedSubscriptCall {
             node,
             ty: ret_ty,
+            slide_may_fail: !combined_effects.cannot_fail(),
             effects: combined_effects,
             provenance,
         }
@@ -3422,6 +3365,7 @@ impl TypeInference {
         let call = NamedSubscriptCall {
             node,
             ty: ret_ty,
+            slide_may_fail: !combined_effects.cannot_fail(),
             effects: combined_effects,
             provenance,
         };
@@ -3582,7 +3526,7 @@ impl TypeInference {
         &mut self,
         env: &mut TypingEnv,
         accessor: NamedSubscriptCall,
-        mode: SubscriptMemberKind,
+        mode: MutType,
         access: hir::PlaceAccess,
         inside_yielded: bool,
         expr_span: Location,
@@ -3601,10 +3545,9 @@ impl TypeInference {
             let (body, result_ty) = result?;
             let body_effects = env.ir_arena[body].effects.clone();
             let effects = self.make_dependent_effect([&accessor.effects, &body_effects]);
-            let result_mut = if matches!(mode, SubscriptMemberKind::Mut)
-                && node_is_place_reference(env.ir_arena, body)
-            {
-                MutType::mutable()
+            // The place that the accessor returns is as mutable as the access asked of it.
+            let result_mut = if node_is_place_reference(env.ir_arena, body) {
+                mode
             } else {
                 MutType::constant()
             };
@@ -3628,7 +3571,7 @@ impl TypeInference {
         // fails. Effects are not final here, so this is a superset of the projections it holds:
         // deciding exactly would need a "slide may fail" fact settled after effect minimization.
         // The extra `Value` requirements are sound and, in std, never reach a published scheme.
-        let slide_may_fail = !accessor.effects.cannot_fail();
+        let slide_may_fail = accessor.slide_may_fail;
         env.failing_projections += usize::from(slide_may_fail);
         self.yielded_bindings.push(binding);
         let result = build_body(self, env, place, accessor.ty, true);
@@ -3687,7 +3630,7 @@ impl TypeInference {
         self.infer_prepared_accessor_with_body(
             env,
             accessor,
-            mode,
+            mode.access(),
             access,
             inside_yielded,
             expr_span,
@@ -3695,6 +3638,35 @@ impl TypeInference {
         )
     }
 
+    /// Adds the requirement that an access makes of the subscript that it goes through:
+    /// `by_value` if `mode` is by value and `mutable` if it is mutable. While `mode` is not
+    /// known, the requirement waits for it.
+    fn add_pub_constraint_by_mode(
+        &mut self,
+        mode: MutType,
+        mut by_value: PubTypeConstraint,
+        mut mutable: PubTypeConstraint,
+    ) {
+        match mode {
+            MutType::Resolved(value) if value.is_mutable() => self.add_pub_constraint(mutable),
+            MutType::Resolved(_) => self.add_pub_constraint(by_value),
+            MutType::Variable(_) => {
+                // The two are one use of evidence, whichever holds.
+                let origin = self.evidence_uses.fresh_origin();
+                by_value.set_origin(origin);
+                mutable.set_origin(origin);
+                self.ty_constraints.push(TypeConstraint::ByMode {
+                    mode,
+                    by_value: b(TypeConstraint::Pub(by_value)),
+                    mutable: b(TypeConstraint::Pub(mutable)),
+                });
+            }
+        }
+    }
+
+    /// Infers the access of field `name` of the record node. With `declared`, the type of the
+    /// record declares a subscript for the field, which the access asks for as a receiver of
+    /// unknown type does: the member that it takes is known only with `mode`.
     #[allow(clippy::too_many_arguments)]
     fn infer_field_from_record_node(
         &mut self,
@@ -3702,7 +3674,8 @@ impl TypeInference {
         record_node_id: NodeId,
         record_node_ty: Type,
         record_mut: MutType,
-        mode: SubscriptMemberKind,
+        mode: MutType,
+        declared: bool,
         base_span: Location,
         name: UstrSpan,
         expr_span: Location,
@@ -3715,7 +3688,9 @@ impl TypeInference {
         }
 
         let (field, field_span) = name;
-        let field_receiver_ty = {
+        let field_receiver_ty = if declared {
+            record_node_ty
+        } else {
             let record_data = record_node_ty.data();
             match &*record_data {
                 TypeKind::Variable(_) | TypeKind::Record(_) => record_node_ty,
@@ -3756,7 +3731,8 @@ impl TypeInference {
                 .map(|entry| entry.1)
         });
         let element_ty = known_field_ty.unwrap_or_else(|| self.fresh_type_var_ty());
-        let uses_projection_evidence = matches!(&*field_receiver_ty.data(), TypeKind::Variable(_));
+        let uses_projection_evidence =
+            declared || matches!(&*field_receiver_ty.data(), TypeKind::Variable(_));
         let mut projection_effects = None;
         if uses_projection_evidence {
             let member_effects = self.fresh_effect_var_ty();
@@ -3765,23 +3741,25 @@ impl TypeInference {
                 member_effects.clone(),
                 SubscriptResultConvention::YieldedOnce,
             );
-            let (ref_member, mut_member) = match mode {
-                SubscriptMemberKind::Ref => (Some(member), None),
-                SubscriptMemberKind::Mut => (None, Some(member)),
+            let requirement = |ref_member, mut_member| {
+                PubTypeConstraint::new_projection_subscript_is(
+                    ProjectionRequirementKind::All,
+                    base_span,
+                    field,
+                    field_span,
+                    SubscriptType::new(
+                        vec![FnArgType::new_by_val(field_receiver_ty)],
+                        element_ty,
+                        ref_member,
+                        mut_member,
+                    ),
+                )
             };
-            let subscript_ty = SubscriptType::new(
-                vec![FnArgType::new_by_val(field_receiver_ty)],
-                element_ty,
-                ref_member,
-                mut_member,
+            self.add_pub_constraint_by_mode(
+                mode,
+                requirement(Some(member.clone()), None),
+                requirement(None, Some(member)),
             );
-            self.add_pub_constraint(PubTypeConstraint::new_projection_subscript_is(
-                ProjectionRequirementKind::All,
-                base_span,
-                field,
-                field_span,
-                subscript_ty,
-            ));
         } else {
             self.add_pub_constraint(PubTypeConstraint::new_structural_projection_subscript_is(
                 field_receiver_ty,
@@ -3831,7 +3809,7 @@ impl TypeInference {
         env: &mut TypingEnv,
         tuple_node_id: NodeId,
         tuple_mut: MutType,
-        mode: SubscriptMemberKind,
+        mode: MutType,
         base_span: Location,
         index: (usize, Location),
         expr_span: Location,
@@ -3899,7 +3877,7 @@ impl TypeInference {
         &mut self,
         env: &mut TypingEnv,
         place: AccessChain,
-        mode: SubscriptMemberKind,
+        mode: MutType,
         expr_span: Location,
         build_body: impl FnOnce(
             &mut Self,
@@ -3923,7 +3901,7 @@ impl TypeInference {
         &mut self,
         env: &mut TypingEnv,
         place: AccessChain,
-        mode: SubscriptMemberKind,
+        mode: MutType,
         access: hir::PlaceAccess,
         expr_span: Location,
         build_body: impl FnOnce(
@@ -3960,18 +3938,21 @@ impl TypeInference {
         place_node: NodeId,
         place_ty: Type,
         place_mut: MutType,
-        mode: SubscriptMemberKind,
+        mode: MutType,
         access: hir::PlaceAccess,
         inside_yielded: bool,
         expr_span: Location,
         build_body: WithYieldedBodyBuilder<'a>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
+        // The member of a subscript on the way, where the access asked is known.
+        let member_kind = SubscriptMemberKind::for_access(mode);
         if step_index == steps.len() {
-            if matches!(mode, SubscriptMemberKind::Mut) && place_ty != Type::never() {
+            // The place supplies the access asked of it, whatever that turns out to be.
+            if mode != MutType::constant() && place_ty != Type::never() {
                 self.add_mut_be_at_least_constraint(
                     place_mut,
                     env.ir_arena[place_node].span,
-                    MutType::mutable(),
+                    mode,
                     expr_span,
                 );
             }
@@ -4020,12 +4001,14 @@ impl TypeInference {
                 } else {
                     place_node
                 };
-                let result = if let Some(subscript_id) = explicit_subscript {
+                let result = if let (Some(subscript_id), Some(member_kind)) =
+                    (explicit_subscript, member_kind)
+                {
                     self.infer_projection_subscript_with_yielded_body(
                         env,
                         subscript_id,
                         *name,
-                        mode,
+                        member_kind,
                         access,
                         inside_yielded,
                         expr_span,
@@ -4052,9 +4035,18 @@ impl TypeInference {
                         }),
                     )
                 } else {
+                    // A subscript that the type declares, of which the member to take is not
+                    // known here, is asked for as that of a receiver of unknown type is.
                     let (next_node, next_ty, next_mut, uses_projection_evidence) = self
                         .infer_field_from_record_node(
-                            env, place_node, place_ty, place_mut, mode, *base_span, *name,
+                            env,
+                            place_node,
+                            place_ty,
+                            place_mut,
+                            mode,
+                            explicit_subscript.is_some(),
+                            *base_span,
+                            *name,
                             *step_span,
                         )?;
                     if !uses_projection_evidence {
@@ -4074,21 +4066,32 @@ impl TypeInference {
                     } else {
                         // The accessor's mutable member needs a mutable receiver, as a
                         // structural field does.
-                        if matches!(mode, SubscriptMemberKind::Mut) {
+                        if mode != MutType::constant() {
                             self.add_mut_be_at_least_constraint(
                                 next_mut,
                                 receiver_span,
-                                MutType::mutable(),
+                                mode,
                                 expr_span,
                             );
                         }
+                        // The effects of a subscript that the type declares are known whatever
+                        // member the access takes; those of a receiver of unknown type are not.
+                        let effects = env.ir_arena[next_node].effects.clone();
+                        let slide_may_fail = match explicit_subscript {
+                            Some(subscript) => {
+                                !env.ir_arena[place_node].effects.cannot_fail()
+                                    || self.declared_subscript_may_fail(env, subscript)
+                            }
+                            None => !effects.cannot_fail(),
+                        };
                         self.infer_prepared_accessor_with_body(
                             env,
                             NamedSubscriptCall {
                                 node: next_node,
                                 ty: next_ty,
-                                effects: env.ir_arena[next_node].effects.clone(),
+                                effects,
                                 provenance: YieldProvenance::YieldedOnce,
+                                slide_may_fail,
                             },
                             mode,
                             access,
@@ -4183,10 +4186,21 @@ impl TypeInference {
                 )
             }
             AccessChainStep::NamedSubscript { data } => {
+                // The member of a named subscript is chosen here: an access of which the mode
+                // is not known reads, so the mode may not turn out to be mutable.
+                let member_kind = member_kind.unwrap_or_else(|| {
+                    self.add_mut_be_at_least_constraint(
+                        MutType::constant(),
+                        data.name.1,
+                        mode,
+                        expr_span,
+                    );
+                    SubscriptMemberKind::Ref
+                });
                 let accessor = match self.infer_named_subscript_accessor_call(
                     env,
                     data,
-                    mode,
+                    member_kind,
                     expr_span,
                     Some(NamedSubscriptReceiverOverride {
                         node: place_node,
@@ -4203,7 +4217,7 @@ impl TypeInference {
                 self.infer_prepared_accessor_with_body(
                     env,
                     accessor,
-                    mode,
+                    member_kind.access(),
                     access,
                     inside_yielded,
                     expr_span,
@@ -4240,7 +4254,7 @@ impl TypeInference {
         self.infer_access_chain_with_body(
             env,
             place,
-            SubscriptMemberKind::Ref,
+            MutType::constant(),
             expr_span,
             |this, env, place, place_ty, _inside_yielded| {
                 Ok((
@@ -4266,7 +4280,7 @@ impl TypeInference {
         self.infer_access_chain_with_body(
             env,
             place,
-            SubscriptMemberKind::Ref,
+            MutType::constant(),
             expr_span,
             |this, env, place, place_ty, inside_yielded| {
                 let callee = if inside_yielded {
@@ -4308,7 +4322,7 @@ impl TypeInference {
             self.infer_access_chain_with_body_access(
                 env,
                 chain,
-                SubscriptMemberKind::Mut,
+                MutType::mutable(),
                 hir::PlaceAccess::Exclusive,
                 span,
                 |_, _, place, ty, _| Ok((place, ty)),
@@ -4916,24 +4930,42 @@ impl TypeInference {
         env: &mut TypingEnv,
         args: &[DExprId],
         target: &PreparedStaticCallTarget,
-    ) -> Result<Vec<DrivenAccessChainArg>, InternalCompilationError> {
+    ) -> Vec<DrivenAccessChainArg> {
         let arg_passing = self.argument_passing_for_args(
             &target.inst_fn_ty.args,
             &target.abi_arg_tys,
             target.visible_arg_passing.as_deref(),
         );
+        // A function of the group being inferred may not know yet how it takes an argument.
+        let modes = arg_passing
+            .into_iter()
+            .zip(&target.inst_fn_ty.args)
+            .map(|(passing, arg_ty)| match passing {
+                ArgConvention::MutableRef => MutType::mutable(),
+                ArgConvention::Let if arg_ty.mut_ty.is_variable() => arg_ty.mut_ty,
+                ArgConvention::Let => MutType::constant(),
+            })
+            .collect::<Vec<_>>();
+        self.driven_access_chain_args(env, args, modes)
+    }
+
+    /// The access-chain arguments that their call is built within, each with the access that
+    /// its parameter asks: a call sits inside the accessors of such an argument, so that one
+    /// that yields can stay suspended around it.
+    fn driven_access_chain_args(
+        &mut self,
+        env: &mut TypingEnv,
+        args: &[DExprId],
+        modes: impl IntoIterator<Item = MutType>,
+    ) -> Vec<DrivenAccessChainArg> {
         let mut found: Vec<DrivenAccessChainArg> = Vec::new();
-        for (index, (arg, passing)) in args.iter().zip(arg_passing).enumerate() {
+        for (index, (arg, mode)) in args.iter().zip(modes).enumerate() {
             if !Self::is_access_chain_expr(&env.ast_arena[*arg].kind) {
                 continue;
             }
             let plan = self.access_chain_plan_for_expr(env, *arg);
             let needs_scoped_projection_driver =
                 Self::access_chain_plan_may_need_projection_driver(&plan);
-            let mode = match passing {
-                ArgConvention::MutableRef => SubscriptMemberKind::Mut,
-                ArgConvention::Let => SubscriptMemberKind::Ref,
-            };
             let place = plan.chain;
             if !needs_scoped_projection_driver
                 && !Self::access_chain_root_is_stable_place(env, &place)
@@ -4946,10 +4978,9 @@ impl TypeInference {
                 mode,
             });
         }
-        Ok(found)
+        found
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn infer_static_apply_with_driven_access_chain_args(
         &mut self,
         env: &mut TypingEnv,
@@ -4959,86 +4990,352 @@ impl TypeInference {
         path_span: Location,
         expr_span: Location,
     ) -> Result<(NodeKind, Type, MutType, EffType), InternalCompilationError> {
-        let call = self.next_driven_call;
-        self.next_driven_call += 1;
-        let result = self.infer_static_apply_with_driven_access_chain_args_at(
+        let arg_tys = target.inst_fn_ty.args.clone();
+        // A returned place stays rooted in the storage that the first argument names.
+        let rooted_base = target.result_convention.returns_place().then_some(0);
+        let (node_id, mut_ty) = self.infer_call_within_driven_args(
             env,
-            call,
-            target,
             args,
-            &drivers,
-            Vec::new(),
+            &arg_tys,
             path_span,
+            &drivers,
+            rooted_base,
+            0,
             expr_span,
-        );
-        let (node_id, mut_ty) = result?;
+            Box::new(move |this, env, prepared_drivers| {
+                this.infer_static_apply_with_prepared_driven_args(
+                    env,
+                    target,
+                    args,
+                    prepared_drivers,
+                    path_span,
+                    expr_span,
+                )
+            }),
+        )?;
         let node = env.ir_arena[node_id].clone();
         Ok((node.kind, node.ty, mut_ty, node.effects))
     }
 
+    /// Builds a call within the accessors of its access-chain arguments `drivers`, outermost
+    /// first: `build_call` makes the call itself, once the place of each is known.
+    ///
+    /// Arguments are evaluated in the order they are written. So before an accessor opens,
+    /// each argument written before it is evaluated: a value into a temporary, and a place by
+    /// binding it. `rooted_base` is the argument that a returned place stays rooted in, and
+    /// the arguments before `first` are those that the caller evaluated itself.
     #[allow(clippy::too_many_arguments)]
-    fn infer_static_apply_with_driven_access_chain_args_at(
+    fn infer_call_within_driven_args<'a>(
         &mut self,
         env: &mut TypingEnv,
-        call: u32,
-        target: PreparedStaticCallTarget,
-        args: &[DExprId],
-        drivers: &[DrivenAccessChainArg],
-        prepared_drivers: Vec<PreparedDrivenArg>,
-        path_span: Location,
+        args: &'a [DExprId],
+        arg_tys: &'a [FnArgType],
+        callee_span: Location,
+        drivers: &'a [DrivenAccessChainArg],
+        rooted_base: Option<usize>,
+        first: usize,
         expr_span: Location,
+        build_call: DrivenCallBuilder<'a>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        let Some((driver, remaining_drivers)) = drivers.split_first() else {
-            return self.infer_static_apply_with_prepared_driven_args(
-                env,
-                target,
-                args,
-                prepared_drivers,
-                path_span,
-                expr_span,
-            );
+        let id = self.next_driven_call;
+        self.next_driven_call += 1;
+        let evaluated_first = self.arguments_evaluated_before_accessors(env, drivers);
+        let call = DrivenCall {
+            id,
+            args,
+            arg_tys,
+            callee_span,
+            drivers,
+            evaluated_first,
+            rooted_base,
+            expr_span,
         };
-        let driver_index = driver.index;
+        self.infer_driven_call_from(env, call, first, Vec::new(), build_call)
+    }
+
+    /// The number of leading arguments that are evaluated before the call is built: those
+    /// written before the last access chain that may run code where it opens.
+    fn arguments_evaluated_before_accessors(
+        &mut self,
+        env: &mut TypingEnv,
+        drivers: &[DrivenAccessChainArg],
+    ) -> usize {
+        drivers
+            .iter()
+            .rev()
+            .find(|driver| self.access_chain_may_run_before_call(env, &driver.access_chain))
+            .map_or(0, |driver| driver.index)
+    }
+
+    /// Whether opening `chain` may run code before the call that is built within it: an
+    /// accessor, or what is held for one, as a receiver whose type is not known here. A chain
+    /// of stored fields, tuple elements and indexes of known types is only a place, read when
+    /// the call is made.
+    fn access_chain_may_run_before_call(
+        &mut self,
+        env: &mut TypingEnv,
+        chain: &AccessChain,
+    ) -> bool {
+        let ExprKind::Identifier(path) = &env.ast_arena[chain.root].kind else {
+            return true;
+        };
+        let [(name, _)] = &path.segments[..] else {
+            return true;
+        };
+        let Some(local) = env.get_variable_id(name) else {
+            return true;
+        };
+        // The type of the place so far, where it is known.
+        let mut place_ty = Some(env.all_locals[local.as_index()].ty);
+        // The type is copied out: giving the shape its arguments may make new types.
+        let shape = |env: &TypingEnv, ty: Type| {
+            let named = ty.data().as_named().cloned();
+            match named {
+                Some(named) => env
+                    .module_env
+                    .type_def(named.def)
+                    .instantiated_shape_with_effects(&named.params, &named.effect_params),
+                None => ty,
+            }
+        };
+        for step in &chain.steps {
+            place_ty = match step {
+                AccessChainStep::NamedSubscript { .. } => return true,
+                AccessChainStep::Index { .. } => None,
+                AccessChainStep::Project { index, .. } => place_ty.and_then(|ty| {
+                    shape(env, ty)
+                        .data()
+                        .as_tuple()
+                        .and_then(|elements| elements.get(index.0).copied())
+                }),
+                AccessChainStep::Field { name, .. } => {
+                    let Some(ty) = place_ty else {
+                        return true;
+                    };
+                    if self
+                        .explicit_projection_subscript(env, ty, name.0)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    let shape = shape(env, ty);
+                    let field = shape.data().as_record().and_then(|fields| {
+                        fields
+                            .iter()
+                            .find(|field| field.0 == name.0)
+                            .map(|field| field.1)
+                    });
+                    match field {
+                        Some(field) => Some(field),
+                        None => return true,
+                    }
+                }
+            };
+        }
+        false
+    }
+
+    /// Binds `place` for `build_body`, which gets a reference to the binding: the place is
+    /// evaluated here, and read or written through the binding later. `mode` is how the body
+    /// uses it. A binding that is only read stands for the value that the place has here:
+    /// elaboration makes it a snapshot if the body may write the place, and the `Value` that
+    /// this needs is asked for once modes are known, with that of the calls through values.
+    fn bind_place_before_call(
+        &mut self,
+        env: &mut TypingEnv,
+        place: NodeId,
+        mode: MutType,
+        span: Location,
+        build_body: impl FnOnce(
+            &mut Self,
+            &mut TypingEnv,
+            NodeId,
+        ) -> Result<(NodeId, MutType), InternalCompilationError>,
+    ) -> Result<(NodeId, MutType), InternalCompilationError> {
+        let ty = env.ir_arena[place].ty;
+        let place_span = env.ir_arena[place].span;
+        let env_size = env.cur_locals.len();
+        let mut local = LocalDecl::new((ustr("$bound"), place_span), mode, ty, None, span);
+        local.set_non_owning_storage();
+        let binding = env.push_local(local);
+        let load = self.yielded_binding_load(env, binding, ty, place_span);
+        let previous = env.place_aliases.insert(binding, place);
+        let result = build_body(self, env, load);
+        match previous {
+            Some(previous) => env.place_aliases.insert(binding, previous),
+            None => env.place_aliases.remove(&binding),
+        };
+        let (body, body_mut) = result?;
+        let body_ty = env.ir_arena[body].ty;
+        let place_effects = env.ir_arena[place].effects.clone();
+        let body_effects = env.ir_arena[body].effects.clone();
+        let effects = self.make_dependent_effect([&place_effects, &body_effects]);
+        Self::close_yielded_binding_scope(env, env_size, span);
+        let node = NodeKind::WithPlace(hir::WithPlace {
+            place,
+            binding,
+            body,
+            access: hir::PlaceAccess::Alias,
+        });
+        let node = env
+            .ir_arena
+            .alloc(hir::Node::new(node, body_ty, effects, span));
+        Ok((node, body_mut))
+    }
+
+    /// Builds what is left of `call` from the argument `index` on, see
+    /// `infer_call_within_driven_args`.
+    fn infer_driven_call_from<'a>(
+        &mut self,
+        env: &mut TypingEnv,
+        call: DrivenCall<'a>,
+        mut index: usize,
+        mut prepared: Vec<PreparedDrivenArg>,
+        build_call: DrivenCallBuilder<'a>,
+    ) -> Result<(NodeId, MutType), InternalCompilationError> {
+        // The arguments after the last accessor that runs code are evaluated by the call.
+        let driver = loop {
+            if index == call.args.len() {
+                return build_call(self, env, prepared);
+            }
+            let driver = call.drivers.iter().find(|driver| driver.index == index);
+            if driver.is_some() || call.evaluates_first(index) {
+                break driver;
+            }
+            index += 1;
+        };
+        let bound = call.evaluates_first(index);
+        let arg_ty = call.arg_tys[index];
+        let arg_span = env.ast_arena[call.args[index]].span;
+
+        let Some(driver) = driver else {
+            // An argument written before an accessor that runs code: it is evaluated here.
+            let node = self.check_expr(
+                env,
+                call.args[index],
+                arg_ty.ty,
+                arg_ty.mut_ty,
+                call.callee_span,
+            )?;
+            let ty = env.ir_arena[node].ty;
+            if ty == Type::never() {
+                // It diverges: what follows is never reached.
+                return Ok((node, MutType::constant()));
+            }
+            let mut argument = PreparedDrivenArg {
+                index,
+                node,
+                ty,
+                mode: arg_ty.mut_ty,
+                checked: true,
+            };
+            let is_place = node_is_place_reference(env.ir_arena, node)
+                && !matches!(env.ir_arena[node].kind, NodeKind::GetTraitMethod(_));
+            if matches!(env.ir_arena[node].kind, NodeKind::Immediate(_))
+                || !is_place && call.rooted_base == Some(index)
+            {
+                // Nothing to evaluate, or a value that the call roots its result in.
+                prepared.push(argument);
+                return self.infer_driven_call_from(env, call, index + 1, prepared, build_call);
+            }
+            if is_place {
+                return self.bind_place_before_call(
+                    env,
+                    node,
+                    call.binding_mode(index, arg_ty.mut_ty),
+                    arg_span,
+                    |this, env, load| {
+                        argument.node = load;
+                        prepared.push(argument);
+                        this.infer_driven_call_from(env, call, index + 1, prepared, build_call)
+                    },
+                );
+            }
+            let temp_start_index = env.cur_locals.len();
+            let value = self.materialize_owned_value(env, node, arg_span);
+            let (store, load) = self.store_owned_temp(env, value, ty, arg_span, ustr("$argument"));
+            argument.node = load;
+            prepared.push(argument);
+            let (rest, _) =
+                self.infer_driven_call_from(env, call, index + 1, prepared, build_call)?;
+            // The temporary lives through the call.
+            let rest = env.ir_arena[rest].clone();
+            let store_effects = env.ir_arena[store].effects.clone();
+            let effects = self.make_dependent_effect([&store_effects, &rest.effects]);
+            let rest_ty = rest.ty;
+            let rest = hir::Node::new(rest.kind, rest_ty, effects.clone(), call.expr_span);
+            let kind =
+                self.wrap_call_with_prefix_and_temp_drops(env, temp_start_index, vec![store], rest);
+            let node = env
+                .ir_arena
+                .alloc(hir::Node::new(kind, rest_ty, effects, call.expr_span));
+            return Ok((node, MutType::constant()));
+        };
+
         let driver_mode = driver.mode;
         let access_chain = driver.access_chain.clone();
-        let arg_span = env.ast_arena[args[driver_index]].span;
         let first_binding = self.yielded_bindings.len();
-        let (node, mut_ty) = self.infer_access_chain_with_body(
+        self.infer_access_chain_with_body(
             env,
             access_chain,
             driver_mode,
-            expr_span,
+            call.expr_span,
             Box::new(
                 move |this: &mut TypeInference,
                       env: &mut TypingEnv,
                       place: NodeId,
                       place_ty: Type,
                       _inside_yielded: bool| {
-                    let mut prepared_drivers = prepared_drivers;
-                    prepared_drivers.push(PreparedDrivenArg {
-                        index: driver_index,
+                    // An accessor that yields was opened only where one was expected.
+                    debug_assert!(
+                        this.yielded_bindings.len() == first_binding
+                            || index <= call.evaluated_first
+                    );
+                    let mut argument = PreparedDrivenArg {
+                        index,
                         node: place,
                         ty: place_ty,
                         mode: driver_mode,
-                    });
-                    let (node, _) = this.infer_static_apply_with_driven_access_chain_args_at(
-                        env,
-                        call,
-                        target,
-                        args,
-                        remaining_drivers,
-                        prepared_drivers,
-                        path_span,
-                        expr_span,
-                    )?;
+                        checked: false,
+                    };
+                    if place_ty == Type::never() {
+                        // The chain diverges: no later accessor opens, and the call is what
+                        // is written before it, which ends here.
+                        prepared.push(argument);
+                        let (node, _) = build_call(this, env, prepared)?;
+                        return Ok((node, env.ir_arena[node].ty));
+                    }
+                    let (node, _) = if bound && node_is_place_reference(env.ir_arena, place) {
+                        // A later accessor runs code: the place is evaluated before it.
+                        this.bind_place_before_call(
+                            env,
+                            place,
+                            call.binding_mode(index, driver_mode),
+                            arg_span,
+                            |this, env, load| {
+                                argument.node = load;
+                                prepared.push(argument);
+                                this.infer_driven_call_from(
+                                    env,
+                                    call,
+                                    index + 1,
+                                    prepared,
+                                    build_call,
+                                )
+                            },
+                        )?
+                    } else {
+                        prepared.push(argument);
+                        this.infer_driven_call_from(env, call, index + 1, prepared, build_call)?
+                    };
                     // The call is built here, within the accessors of this argument's chain.
                     // Whether one of the yielded ones stays suspended around it is known only
                     // once projections are resolved: mark their bindings for elaboration to
                     // decide. Yielded accessors of sub-expressions are done by now.
                     let argument = DrivenArgument {
-                        call,
-                        index: driver_index,
-                        mutable: driver_mode == SubscriptMemberKind::Mut,
+                        call: call.id,
+                        index,
+                        mode: driver_mode,
                         span: arg_span,
                     };
                     for binding in &this.yielded_bindings[first_binding..] {
@@ -5047,8 +5344,7 @@ impl TypeInference {
                     Ok((node, env.ir_arena[node].ty))
                 },
             ),
-        )?;
-        Ok((node, mut_ty))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5069,14 +5365,16 @@ impl TypeInference {
                 .iter()
                 .find(|prepared| prepared.index == index)
             {
-                self.add_argument_type_constraint(
-                    prepared.ty,
-                    expr_span,
-                    arg_ty.ty,
-                    arg_ty.mut_ty,
-                    path_span,
-                );
-                if prepared.mode == SubscriptMemberKind::Mut {
+                if !prepared.checked {
+                    self.add_argument_type_constraint(
+                        prepared.ty,
+                        expr_span,
+                        arg_ty.ty,
+                        arg_ty.mut_ty,
+                        path_span,
+                    );
+                }
+                if !prepared.checked && prepared.mode.is_mutable() {
                     self.add_mut_be_at_least_constraint(
                         MutType::mutable(),
                         expr_span,
@@ -6307,7 +6605,7 @@ impl TypeInference {
         self.infer_access_chain_with_body(
             env,
             chain,
-            SubscriptMemberKind::Mut,
+            MutType::mutable(),
             expr_span,
             |this, env, place, place_ty, _inside_yielded| {
                 Ok((
@@ -6318,6 +6616,273 @@ impl TypeInference {
                 ))
             },
         )
+    }
+
+    /// Infers a call through a function value.
+    ///
+    /// An access-chain callee is a place consumer rather than an ordinary read: direct and
+    /// addressor-place chains stay borrowed through the call, while a yielded-once chain
+    /// materializes its function value before the suspended accessor resumes. In either case
+    /// the complete function expression is evaluated before the arguments.
+    fn infer_value_apply(
+        &mut self,
+        env: &mut TypingEnv,
+        func: DExprId,
+        args: &[DExprId],
+        expr_span: Location,
+    ) -> Result<(NodeKind, Type, MutType, EffType), InternalCompilationError> {
+        let func_span = env.ast_arena[func].span;
+        let func_node_id = if Self::is_access_chain_expr(&env.ast_arena[func].kind) {
+            let plan = self.access_chain_plan_for_expr(env, func);
+            self.infer_access_chain_callee(env, plan.chain, func_span)?
+                .0
+        } else {
+            self.infer_expr_drop_mut(env, func)?
+        };
+        let func_effects = env.ir_arena[func_node_id].effects.clone();
+        let func_ty = env.ir_arena[func_node_id].ty;
+        if func_ty == Type::never() {
+            let effects = self.make_dependent_effect([&func_effects]);
+            return Ok(self.diverging_prefix_result(env, [func_node_id], effects));
+        }
+        // A callee of known type tells how it takes each argument. Else each parameter gets
+        // a type and a mode of its own, which solving types decides from what the callee
+        // turns out to be: an argument tells what it can supply, not how it is taken.
+        let known_params = match &*func_ty.data() {
+            TypeKind::Function(fn_ty) if fn_ty.args.len() == args.len() => Some(fn_ty.args.clone()),
+            _ => None,
+        };
+        let args_tys = known_params.unwrap_or_else(|| {
+            (0..args.len())
+                .map(|index| {
+                    let mode = self.fresh_mut_var();
+                    self.open_modes.push((mode, expr_span, index));
+                    FnArgType::new(self.fresh_type_var_ty(), MutType::variable(mode))
+                })
+                .collect()
+        });
+        let modes = args_tys
+            .iter()
+            .map(|arg_ty| arg_ty.mut_ty)
+            .collect::<Vec<_>>();
+        let drivers = self.driven_access_chain_args(env, args, modes);
+        if drivers.is_empty() {
+            let (args_nodes, args_effects, args_diverge) =
+                self.check_exprs_until_never(env, args, &args_tys, func_span)?;
+            if args_diverge {
+                let nodes = self
+                    .value_evaluation_prefix_nodes(env.ir_arena, func_node_id)
+                    .into_iter()
+                    .chain(self.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_nodes))
+                    .collect::<Vec<_>>();
+                let effects = self.make_dependent_effect([&func_effects, &args_effects]);
+                return Ok(self.diverging_prefix_result(env, nodes, effects));
+            }
+            let temp_start_index = env.cur_locals.len();
+            let (function, temp_stores) = self.prepare_function_value(env, func_node_id, expr_span);
+            let call = self.build_value_call(
+                env,
+                func_ty,
+                function,
+                &func_effects,
+                args_nodes,
+                args_tys,
+                func_span,
+                expr_span,
+            );
+            let (ty, effects) = (call.ty, call.effects.clone());
+            let node =
+                self.wrap_call_with_prefix_and_temp_drops(env, temp_start_index, temp_stores, call);
+            return Ok((node, ty, MutType::constant(), effects));
+        }
+
+        // The call is built within the accessors of its access-chain arguments, as a static
+        // call is. The function value is evaluated before them: where one of them runs code,
+        // a place is bound first, as an argument written before it is.
+        let arg_tys = args_tys.clone();
+        let call_id = self.next_driven_call;
+        self.next_driven_call += 1;
+        let call = DrivenCall {
+            id: call_id,
+            args,
+            arg_tys: &arg_tys,
+            callee_span: func_span,
+            drivers: &drivers,
+            evaluated_first: self.arguments_evaluated_before_accessors(env, &drivers),
+            rooted_base: None,
+            expr_span,
+        };
+        let runs_code = drivers
+            .iter()
+            .any(|driver| self.access_chain_may_run_before_call(env, &driver.access_chain));
+        let build_call = |function: NodeId| -> DrivenCallBuilder<'_> {
+            let func_effects = func_effects.clone();
+            Box::new(move |this, env, prepared_drivers| {
+                let mut args_nodes = Vec::with_capacity(args.len());
+                let mut diverges = false;
+                for (index, (arg, arg_ty)) in args.iter().zip(&args_tys).enumerate() {
+                    let node_id = if let Some(prepared) = prepared_drivers
+                        .iter()
+                        .find(|prepared| prepared.index == index)
+                    {
+                        if !prepared.checked {
+                            this.add_argument_type_constraint(
+                                prepared.ty,
+                                expr_span,
+                                arg_ty.ty,
+                                arg_ty.mut_ty,
+                                func_span,
+                            );
+                        }
+                        prepared.node
+                    } else {
+                        this.check_expr(env, *arg, arg_ty.ty, arg_ty.mut_ty, func_span)?
+                    };
+                    args_nodes.push(node_id);
+                    if env.ir_arena[node_id].ty == Type::never() {
+                        diverges = true;
+                        break;
+                    }
+                }
+                if diverges {
+                    let effects = this.make_dependent_effect(
+                        args_nodes
+                            .iter()
+                            .map(|node| env.ir_arena[*node].effects.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    let nodes =
+                        this.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_nodes);
+                    let node = this.alloc_diverging_prefix_node(env, nodes, effects, expr_span);
+                    return Ok((node, MutType::constant()));
+                }
+                let temp_start_index = env.cur_locals.len();
+                let call = this.build_value_call(
+                    env,
+                    func_ty,
+                    function,
+                    &func_effects,
+                    args_nodes,
+                    args_tys,
+                    func_span,
+                    expr_span,
+                );
+                let (ty, effects) = (call.ty, call.effects.clone());
+                let node = this.wrap_call_with_temp_drops(env, temp_start_index, call);
+                let node = env
+                    .ir_arena
+                    .alloc(hir::Node::new(node, ty, effects, expr_span));
+                Ok((node, MutType::constant()))
+            })
+        };
+        if runs_code && node_is_place_reference(env.ir_arena, func_node_id) {
+            let (node_id, _) = self.bind_place_before_call(
+                env,
+                func_node_id,
+                MutType::constant(),
+                func_span,
+                |this, env, function| {
+                    this.infer_driven_call_from(env, call, 0, Vec::new(), build_call(function))
+                },
+            )?;
+            let node = env.ir_arena[node_id].clone();
+            return Ok((node.kind, node.ty, MutType::constant(), node.effects));
+        }
+        let temp_start_index = env.cur_locals.len();
+        let (function, temp_stores) = self.prepare_function_value(env, func_node_id, expr_span);
+        let (node_id, _) =
+            self.infer_driven_call_from(env, call, 0, Vec::new(), build_call(function))?;
+        // The function value is evaluated whatever its arguments do.
+        let call = env.ir_arena[node_id].clone();
+        let ty = call.ty;
+        let effects = self.make_dependent_effect([&func_effects, &call.effects]);
+        let call = hir::Node::new(call.kind, ty, effects.clone(), expr_span);
+        let node =
+            self.wrap_call_with_prefix_and_temp_drops(env, temp_start_index, temp_stores, call);
+        Ok((node, ty, MutType::constant(), effects))
+    }
+
+    /// Makes the function value of a call usable through the call: a place stays one, and a
+    /// value is held in a temporary. What is returned beside it runs before the arguments.
+    fn prepare_function_value(
+        &mut self,
+        env: &mut TypingEnv,
+        func_node_id: NodeId,
+        span: Location,
+    ) -> (NodeId, Vec<NodeId>) {
+        if node_is_place_reference(env.ir_arena, func_node_id) {
+            let prepared = self.prepare_place_for_consumer(env, func_node_id, span);
+            (prepared.place, prepared.prefix)
+        } else {
+            let (store, load) = self.store_owned_temp(
+                env,
+                func_node_id,
+                env.ir_arena[func_node_id].ty,
+                span,
+                ustr("$function"),
+            );
+            (load, vec![store])
+        }
+    }
+
+    /// Builds the application of the function value `function`, of type `func_ty` and whose
+    /// evaluation has `func_effects`, to arguments checked against `args_tys`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_value_call(
+        &mut self,
+        env: &mut TypingEnv,
+        func_ty: Type,
+        function: NodeId,
+        func_effects: &EffType,
+        mut args_nodes: Vec<NodeId>,
+        args_tys: Vec<FnArgType>,
+        func_span: Location,
+        expr_span: Location,
+    ) -> hir::Node {
+        let args_effects = self.make_dependent_effect(
+            args_nodes
+                .iter()
+                .map(|node| env.ir_arena[*node].effects.clone())
+                .collect::<Vec<_>>(),
+        );
+        // Preserve known divergence. A fresh supertype of Never would leave an unconstrained
+        // result for a call that cannot return. Other results keep their own inference
+        // variable, including independent effects for returned callables.
+        let (returns_never, abi_args) = match &*func_ty.data() {
+            TypeKind::Function(fn_ty) => (fn_ty.ret == Type::never(), Some(fn_ty.args.clone())),
+            _ => (false, None),
+        };
+        let ret_ty = if returns_never {
+            Type::never()
+        } else {
+            self.fresh_type_var_ty()
+        };
+        let call_effects = self.fresh_effect_var_ty();
+        let app_ty = FnType::new(args_tys.clone(), ret_ty, call_effects.clone());
+        self.add_sub_type_constraint(
+            func_ty,
+            func_span,
+            Type::function_type(app_ty.clone()),
+            expr_span,
+        );
+        let effects = self.make_dependent_effect([func_effects, &args_effects, &call_effects]);
+        let abi_arg_tys = abi_args
+            .as_deref()
+            .filter(|abi_args| abi_args.len() == args_tys.len())
+            .unwrap_or(&args_tys);
+        let arguments = self.prepare_value_call_arguments(
+            env,
+            &mut args_nodes,
+            &args_tys,
+            abi_arg_tys,
+            expr_span,
+        );
+        let call = NodeKind::FunctionApply(b(hir::FunctionApplication {
+            function,
+            arguments,
+            ty: CallImplType::value(app_ty),
+        }));
+        hir::Node::new(call, ret_ty, effects, expr_span)
     }
 
     fn infer_static_apply(
@@ -6342,7 +6907,7 @@ impl TypeInference {
                 args_span(),
                 arguments_unnamed,
             )? {
-                let drivers = self.driven_access_chain_static_call_args(env, args, &target)?;
+                let drivers = self.driven_access_chain_static_call_args(env, args, &target);
                 if !drivers.is_empty() {
                     return self.infer_static_apply_with_driven_access_chain_args(
                         env, target, args, drivers, path_span, expr_span,
@@ -6595,40 +7160,6 @@ impl TypeInference {
     //     Ok((nodes_and_tys, combined_effects))
     // }
 
-    /// Checks the arguments of a callee whose type is not known here. Each parameter gets a
-    /// type and a mode of its own, which solving types decides from what the callee turns out
-    /// to be: the argument tells what it can supply, not how it is taken.
-    fn infer_exprs_ret_arg_ty_until_never(
-        &mut self,
-        env: &mut TypingEnv,
-        exprs: &[DExprId],
-        callee_span: Location,
-        call_span: Location,
-    ) -> Result<(Vec<NodeId>, Vec<FnArgType>, EffType, bool), InternalCompilationError> {
-        let mut node_ids = Vec::with_capacity(exprs.len());
-        let mut tys = Vec::with_capacity(exprs.len());
-        let mut effects = Vec::with_capacity(exprs.len());
-        let mut diverges = false;
-        for (index, expr) in exprs.iter().enumerate() {
-            let ty = self.fresh_type_var_ty();
-            let mode = self.fresh_mut_var();
-            self.open_modes.push((mode, call_span, index));
-            let mode = MutType::variable(mode);
-            let node_id = self.check_expr(env, *expr, ty, mode, callee_span)?;
-            let expr_effects = env.ir_arena[node_id].effects.clone();
-            let diverging = env.ir_arena[node_id].ty == Type::never();
-            node_ids.push(node_id);
-            tys.push(FnArgType::new(ty, mode));
-            effects.push(expr_effects);
-            if diverging {
-                diverges = true;
-                break;
-            }
-        }
-        let combined_effects = self.make_dependent_effect(&effects);
-        Ok((node_ids, tys, combined_effects, diverges))
-    }
-
     fn check_and_sort_record_fields(
         fields: &RecordFields<Desugared>,
         constructor_span: Location,
@@ -6725,15 +7256,10 @@ impl TypeInference {
 
         if Self::is_access_chain_expr(&expr.kind) {
             let chain = self.access_chain_for_expr(env, expr_id);
-            let mode = if expected_mut.is_mutable() {
-                SubscriptMemberKind::Mut
-            } else {
-                SubscriptMemberKind::Ref
-            };
             let (node_id, actual_mut) = self.infer_access_chain_with_body(
                 env,
                 chain,
-                mode,
+                expected_mut,
                 expr_span,
                 |_, _, place, place_ty, _inside_yielded| Ok((place, place_ty)),
             )?;

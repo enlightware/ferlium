@@ -8,8 +8,8 @@ use crate::{
     hir::hir_syn::store_new_local,
     internal_compilation_error,
     module::{
-        LocalDecl, LocalDeclId, LocalFrameSlot, ProjectionIndex, SubscriptMemberKind, TypeDefId,
-        TypeDefLookupResult, id::Id,
+        LocalDecl, LocalDeclId, LocalFrameSlot, ProjectionIndex, TypeDefId, TypeDefLookupResult,
+        id::Id,
     },
     std::core_traits_names::REPR_TRAIT_NAME,
     types::mutability::MutVal,
@@ -532,7 +532,7 @@ impl TypeInference {
                                         project_variant_inner_id,
                                         bind_var_names[i].0,
                                         bind_var_names[i].1,
-                                        SubscriptMemberKind::Ref,
+                                        MutType::constant(),
                                         ProjectionRequirementKind::Structural,
                                     ))
                                 };

@@ -167,7 +167,18 @@ impl UnifiedTypeInference {
         use crate::types::type_scheme::PubTypeConstraint::*;
         self.normalize_remaining_constraints()?;
         let mut outputs = FxHashSet::default();
-        for constraint in self.remaining_ty_constraints.iter().chain(pending) {
+        // A requirement that waits for a mode is pending as one that waits for a type is.
+        let waiting = self
+            .requirements_waiting_for_modes()?
+            .into_iter()
+            .map(|(_, constraint)| constraint)
+            .collect::<Vec<_>>();
+        for constraint in self
+            .remaining_ty_constraints
+            .iter()
+            .chain(pending)
+            .chain(&waiting)
+        {
             match constraint {
                 HaveTrait {
                     input_tys,
@@ -242,6 +253,18 @@ impl UnifiedTypeInference {
     ) -> Result<FxHashSet<TypeVar>, InternalCompilationError> {
         let mut blocked =
             self.pending_output_variables(structural_outputs, waiting_for_modes, pending)?;
+        if defaulting {
+            // What a constraint waiting for a mode relates is not known before the mode is:
+            // no default may come first.
+            for (_, tys, requirements) in self.constraints_waiting_for_modes() {
+                for ty in tys {
+                    blocked.extend(self.substitute_in_type(ty)?.inner_ty_vars());
+                }
+                for requirement in requirements {
+                    blocked.extend(self.substitute_in_constraint(&requirement)?.inner_ty_vars());
+                }
+            }
+        }
         if blocked.is_empty() {
             return Ok(blocked);
         }
@@ -265,7 +288,17 @@ impl UnifiedTypeInference {
         // existing shape may preserve unknown members, but defaulting its shape
         // would close a constructor before those members are known.
         use crate::types::type_scheme::PubTypeConstraint::*;
-        for constraint in self.remaining_ty_constraints.iter().chain(pending) {
+        let waiting = self
+            .requirements_waiting_for_modes()?
+            .into_iter()
+            .map(|(_, constraint)| constraint)
+            .collect::<Vec<_>>();
+        for constraint in self
+            .remaining_ty_constraints
+            .iter()
+            .chain(pending)
+            .chain(&waiting)
+        {
             // What decides an input of a pending application decides its outputs, through as
             // many applications as follow each other.
             if let HaveTrait {

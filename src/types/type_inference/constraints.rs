@@ -39,6 +39,13 @@ pub enum TypeConstraint {
     },
     /// A public constraint that may be solved later or retained in the inferred type scheme.
     Pub(PubTypeConstraint),
+    /// A constraint that depends on how an argument is taken: `by_value` holds if `mode` is by
+    /// value and `mutable` if it is mutable. It waits until `mode` is known.
+    ByMode {
+        mode: MutType,
+        by_value: Box<TypeConstraint>,
+        mutable: Box<TypeConstraint>,
+    },
 }
 
 impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
@@ -69,6 +76,18 @@ impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
                 )
             }
             Pub(constraint) => constraint.fmt_with(f, env),
+            ByMode {
+                mode,
+                by_value,
+                mutable,
+            } => {
+                write!(
+                    f,
+                    "{mode}: {} | {}",
+                    by_value.format_with(env),
+                    mutable.format_with(env)
+                )
+            }
         }
     }
 }

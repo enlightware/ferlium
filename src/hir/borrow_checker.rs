@@ -342,6 +342,20 @@ fn evaluation_may_write_path(
         .any(|child| evaluation_may_write_path(arena, child, observed, context))
 }
 
+/// Whether evaluating `node_id` may write the place `place`, where that is caller storage.
+///
+/// A place bound for a body that only reads it stands for the value it has where the binding
+/// opens. If the body may write it, that value needs a snapshot at that point.
+pub(crate) fn evaluation_may_write_place(
+    arena: &NodeArena,
+    node_id: NodeId,
+    place: NodeId,
+    context: &BorrowContext<'_>,
+) -> bool {
+    Path::try_from_node(arena, place, context)
+        .is_some_and(|observed| evaluation_may_write_path(arena, node_id, &observed, context))
+}
+
 /// Return each `Let` place whose observed value may be changed while a later argument is
 /// evaluated.
 ///

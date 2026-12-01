@@ -12,8 +12,8 @@ use crate::{
     hir::{
         self, NodeArena, NodeId, NodeKind,
         borrow_checker::{
-            BorrowContext, call_arguments, let_arguments_overlapping_later_argument_writes,
-            let_arguments_overlapping_mutable,
+            BorrowContext, call_arguments, evaluation_may_write_place,
+            let_arguments_overlapping_later_argument_writes, let_arguments_overlapping_mutable,
         },
         function::ArgConvention,
     },
@@ -27,6 +27,7 @@ use crate::{
         },
     },
     types::{
+        mutability::MutType,
         trait_solver::TraitSolver,
         r#type::{Type, TypeVar},
         type_like::TypeLike,
@@ -437,7 +438,7 @@ impl UnifiedTypeInference {
         self.activate_take_local_value_constraints(arena, root, locals, value_trait_id, env)?;
         self.activate_assignment_value_constraints(arena, root, locals, value_trait_id, env)?;
         self.activate_product_layout_constraints(arena, root, value_trait_id, env)?;
-        self.activate_call_argument_value_constraints(arena, root, value_trait_id, env)?;
+        self.activate_call_argument_value_constraints(arena, root, locals, value_trait_id, env)?;
         Ok(())
     }
 
@@ -449,14 +450,15 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &mut NodeArena,
         root: NodeId,
+        locals: &[LocalDecl],
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
         // First how every call passes its arguments: what one argument writes while it is
         // evaluated depends on the calls within it.
         let mut calls = Vec::new();
-        self.set_value_call_passing(arena, root, &mut calls);
-        if calls.is_empty() {
+        let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls);
+        if calls.is_empty() && !binds_values {
             return Ok(());
         }
         let calls = calls.into_iter().collect::<FxHashSet<_>>();
@@ -464,6 +466,7 @@ impl UnifiedTypeInference {
         self.add_call_argument_value_constraints(
             arena,
             root,
+            locals,
             &calls,
             &mut aliases,
             value_trait_id,
@@ -473,18 +476,26 @@ impl UnifiedTypeInference {
     }
 
     /// Sets the passing of the calls through a value under `node` whose modes are all known,
-    /// and collects these calls.
+    /// and collects these calls. Returns whether a place is bound under `node` for a body
+    /// that only reads it.
     fn set_value_call_passing(
         &mut self,
         arena: &mut NodeArena,
         node: NodeId,
+        locals: &[LocalDecl],
         calls: &mut Vec<NodeId>,
-    ) {
+    ) -> bool {
+        let mut binds_values = false;
         for child in arena[node].kind.child_node_ids() {
-            self.set_value_call_passing(arena, child, calls);
+            binds_values |= self.set_value_call_passing(arena, child, locals, calls);
         }
-        let NodeKind::FunctionApply(app) = &mut arena[node].kind else {
-            return;
+        let app = match &mut arena[node].kind {
+            NodeKind::FunctionApply(app) => app,
+            NodeKind::WithPlace(with) => {
+                return binds_values
+                    || locals[with.binding.as_index()].mut_ty == MutType::constant();
+            }
+            _ => return binds_values,
         };
         let modes = app
             .ty
@@ -494,7 +505,7 @@ impl UnifiedTypeInference {
             .map(|arg| self.substitute_in_mut_type(arg.mut_ty))
             .collect::<Vec<_>>();
         if modes.iter().any(|mode| mode.is_variable()) {
-            return;
+            return binds_values;
         }
         for (argument, mode) in app.arguments.iter_mut().zip(modes) {
             argument.passing = if mode.is_mutable() {
@@ -504,6 +515,7 @@ impl UnifiedTypeInference {
             };
         }
         calls.push(node);
+        binds_values
     }
 
     /// Asks for the `Value` of the arguments under `node` that need a snapshot or a temporary,
@@ -512,21 +524,38 @@ impl UnifiedTypeInference {
     /// Such a call gets all its requirements here. A call of another kind had its own at the
     /// walk, but for what an argument writes while it is evaluated, which a call within that
     /// argument can now do.
+    #[allow(clippy::too_many_arguments)]
     fn add_call_argument_value_constraints(
         &mut self,
         arena: &NodeArena,
         node: NodeId,
+        locals: &[LocalDecl],
         calls: &FxHashSet<NodeId>,
         aliases: &mut FxHashMap<LocalDeclId, NodeId>,
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<bool, InternalCompilationError> {
         // A binding of an accessor stands for the place that the accessor gives, within its body.
-        let binding = match &arena[node].kind {
+        let mut binding = match &arena[node].kind {
             NodeKind::WithYielded(with) => Some((with.binding, with.accessor, with.body)),
             NodeKind::WithPlace(with) => Some((with.binding, with.place, with.body)),
             _ => None,
         };
+        // A place bound for a body that only reads it is a snapshot if that body may write it,
+        // as elaboration will decide.
+        if let NodeKind::WithPlace(with) = &arena[node].kind
+            && locals[with.binding.as_index()].mut_ty == MutType::constant()
+            && evaluation_may_write_place(
+                arena,
+                with.body,
+                with.place,
+                &BorrowContext::new(env.modules, aliases),
+            )
+        {
+            let ty = arena[with.place].ty;
+            self.add_activated_value_constraint(value_trait_id, ty, arena[node].span, env)?;
+            binding = None;
+        }
         let mut holds_call = false;
         for child in arena[node].kind.child_node_ids() {
             let scoped = binding.filter(|(_, _, body)| *body == child);
@@ -534,6 +563,7 @@ impl UnifiedTypeInference {
             holds_call |= self.add_call_argument_value_constraints(
                 arena,
                 child,
+                locals,
                 calls,
                 aliases,
                 value_trait_id,
@@ -844,6 +874,7 @@ impl UnifiedTypeInference {
             // Normalize and deduplicate once against the pass's final bindings.
             self.normalize_remaining_constraints()?;
             let bounds_progress = self.release_write_backs()?
+                | self.release_by_mode()?
                 | self.propagate_type_bounds()?
                 | self.select_lower_bounds(false, SelectionPhase::Inference)?;
             let new_remaining_constraints = self

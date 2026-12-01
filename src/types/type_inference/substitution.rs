@@ -188,6 +188,9 @@ impl UnifiedTypeInference {
         .map_err(too_large)?;
         for local in locals {
             local.mut_ty = self.substitute_in_mut_type(local.mut_ty);
+            if let Some(argument) = &mut local.driven_argument {
+                argument.mode = self.substitute_in_mut_type(argument.mode);
+            }
             if let LocalStorage::Deferred(deferred) = &mut local.storage {
                 deferred.initializer_mut_ty =
                     self.substitute_in_mut_type(deferred.initializer_mut_ty);
@@ -307,6 +310,9 @@ impl UnifiedTypeInference {
             }
             SubscriptApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
+            }
+            FieldAccess(access) => {
+                access.access_mode = self.substitute_in_mut_type(access.access_mode);
             }
             FunctionApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;

@@ -4,7 +4,8 @@
 use ustr::ustr;
 
 use ferlium::compiler::error::{
-    CompilationErrorImpl, MutabilityMustBeContext, MutabilityMustBeWhat, SourceFailureKind,
+    CompilationErrorImpl, InvalidSubscriptUseKind, MutabilityMustBeContext, MutabilityMustBeWhat,
+    SourceFailureKind,
 };
 use ferlium::hir::value::Value;
 use ferlium::{Compiler, Path, hir::interpreter::eval_function};
@@ -439,6 +440,417 @@ fn a_mode_known_late_decides_the_value_that_others_need() {
          }";
     let signature = signature(&mut TestSession::new(), source, "demo");
     assert!(!signature.contains("Value"), "{signature}");
+}
+
+/// The member of a subscript on the way to an argument is the one that the callee's parameter
+/// asks for, also when how the callee takes the argument is known only once types are solved.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_subscript_member_follows_a_mode_known_late() {
+    // `number` reads `a` and updates `b`; `value` tells both.
+    let prelude = "fn bump(c: &mut int) { c += 1 }
+         fn show(v: int) -> int { v }
+         fn both(a: int, b: &mut int) -> int { b += 1; a }
+         struct P { a: int, b: int }
+         subscript P.number(self) -> int { ref { self.a } mut { self.b } }
+         subscript P.only_mut(self) -> int { mut { self.b } }
+         subscript P.only_ref(self) -> int { ref { self.a } }
+         fn value(p: P) -> int { p.a * 10 + p.b }";
+    for (body, expected) in [
+        // The body of a lambda decides.
+        (
+            "let mut p = P { a: 3, b: 7 }; let g = |c| { c += 1 }; g(p.number); value(p)",
+            38,
+        ),
+        (
+            "let mut p = P { a: 3, b: 7 }; let g = |c| c + 1; g(p.number) * 100 + value(p)",
+            437,
+        ),
+        // What is written to a mutable local decides, before the call or after it.
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = bump; g(p.number); value(p)",
+            38,
+        ),
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = show; g(p.number) * 100 + value(p)",
+            337,
+        ),
+        // A later write makes `g` take a mutable place: the `mut` member is taken, which
+        // `show` reads.
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = show; let n = g(p.only_mut);
+             g = |c| { c += 1; c }; n * 100 + value(p)",
+            737,
+        ),
+        // A parameter that nothing requires to mutate takes a value.
+        (
+            "fn apply(g, p) { g(p.number) } apply(show, P { a: 3, b: 7 })",
+            3,
+        ),
+        // Each argument has its own member, and a read is done before a later one writes.
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = both; g(p.number, p.number) * 100 + value(p)",
+            338,
+        ),
+        // A function of the group being inferred, whose body tells how it takes `x`.
+        (
+            "fn step(x, n: int) -> int {
+                 if n == 0 {
+                     x += 1;
+                     x
+                 } else {
+                     let mut p = P { a: 3, b: 7 };
+                     step(p.only_mut, n - 1)
+                 }
+             }
+             let mut z = 0;
+             step(z, 1)",
+            8,
+        ),
+        // A member that mutates makes its receiver mutable: the caller's value is updated.
+        (
+            "fn observe(p: P) { () }
+             fn adapt(p) -> int { observe(p); let mut g = |c| { c += 1; c }; g(p.number) }
+             let mut p = P { a: 3, b: 7 };
+             adapt(p) * 100 + value(p)",
+            838,
+        ),
+        // The fields of what a member gives follow the same mode.
+        (
+            "struct Out { inner: P }
+             subscript Out.part(self) -> P { ref { self.inner } mut { self.inner } }
+             let mut o = Out { inner: P { a: 3, b: 7 } };
+             let mut g = bump;
+             g(o.part.number);
+             value(o.inner)",
+            38,
+        ),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // The member that the mode asks for must exist, and no other is asked for.
+    for (body, member) in [
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = bump; g(p.only_ref)",
+            "mut",
+        ),
+        (
+            "let mut p = P { a: 3, b: 7 }; let mut g = show; g(p.only_mut)",
+            "ref",
+        ),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        match TestSession::new().fail_compilation(&source).into_inner() {
+            CompilationErrorImpl::InvalidSubscriptUse {
+                kind: InvalidSubscriptUseKind::MissingMember(kind),
+                ..
+            } => assert_eq!(kind.keyword(), member),
+            error => panic!("expected a missing member, got {error:?}"),
+        }
+    }
+    // A member that mutates needs a mutable receiver.
+    for body in [
+        "let p = P { a: 3, b: 7 }; let mut g = bump; g(p.number)",
+        "fn apply(g, p) { g(p.number) } let mut p = P { a: 3, b: 7 }; apply(bump, p)",
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert!(matches!(
+            TestSession::new().fail_compilation(&source).into_inner(),
+            CompilationErrorImpl::MutabilityMustBe { .. }
+        ));
+    }
+    // A receiver is taken as the member needs it.
+    let source = format!(
+        "{prelude}
+         fn observe(p: P) {{ () }}
+         fn reads(p) -> int {{ observe(p); let mut g = show; g(p.number) }}
+         fn writes(p) -> int {{ observe(p); let mut g = |c| {{ c += 1; c }}; g(p.number) }}"
+    );
+    let mut session = TestSession::new();
+    assert!(signature(&mut session, &source, "reads").contains("(p: P)"));
+    assert!(signature(&mut session, &source, "writes").contains("(p: &mut P)"));
+}
+
+/// Only the effects of the member that is taken count: a method without effects may take the
+/// `mut` member of a subscript whose `ref` member can fail.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn only_the_member_taken_gives_its_effects() {
+    let source = "struct P { a: int, b: int }
+         subscript P.slot(self) -> int {
+             ref { let n = idiv(12, self.a); yield n }
+             mut { self.b }
+         }
+         fn wr(x: &mut int) -> int { x += 1; x }
+         trait T<Self> { fn val(x: Self) -> int; }
+         impl T for <Self = int> {
+             fn val(x: int) -> int {
+                 let mut p = P { a: 3, b: 7 };
+                 let mut f = wr;
+                 f(p.slot)
+             }
+         }
+         val(2)";
+    assert_val_eq!(TestSession::new().run(source), int(8));
+}
+
+/// A call through a function value is built within the accessors of its arguments, as a call
+/// by name is: a `mut` member that yields stays suspended around the call, and the place that
+/// it yields is the argument.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_through_a_value_takes_a_yielded_place() {
+    let prelude = "struct Q { a: int, b: int }
+         subscript Q.slot(self) -> int {
+             ref { let n = self.a; yield n }
+             mut { let mut t = self.b; yield t; self.b = t }
+         }
+         fn wr(x: &mut int) -> int { x += 10; x }
+         fn rd(x: int) -> int { x }
+         fn two(a: &mut int, b: &mut int) { a += 1; b += 1 }";
+    for (body, expected) in [
+        // By name, the control.
+        (
+            "let mut q = Q { a: 1, b: 2 }; wr(q.slot) * 100 + q.a * 10 + q.b",
+            1222,
+        ),
+        // Through a value whose type tells the mode.
+        (
+            "let mut q = Q { a: 1, b: 2 }; let f: (&mut int) -> int = wr;
+             f(q.slot) * 100 + q.a * 10 + q.b",
+            1222,
+        ),
+        // Through a value whose mode is known late.
+        (
+            "let mut q = Q { a: 1, b: 2 }; let mut f = wr; f(q.slot) * 100 + q.a * 10 + q.b",
+            1222,
+        ),
+        (
+            "let mut q = Q { a: 1, b: 2 }; let mut f = rd; f(q.slot) * 100 + q.a * 10 + q.b",
+            112,
+        ),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert_val_eq!(TestSession::new().run(&source), int(expected));
+    }
+    // Only one accessor can stay suspended around a call that mutates through it, whether
+    // the modes are known where the call is written or not.
+    for body in [
+        "let mut q = Q { a: 1, b: 2 }; let mut r = Q { a: 1, b: 2 }; two(q.slot, r.slot)",
+        "let mut q = Q { a: 1, b: 2 }; let mut r = Q { a: 1, b: 2 };
+         let mut g = two; g(q.slot, r.slot)",
+    ] {
+        let source = format!("{prelude}\n{body}");
+        assert!(matches!(
+            TestSession::new().fail_compilation(&source).into_inner(),
+            CompilationErrorImpl::UnsupportedSubscriptFeature { .. }
+        ));
+    }
+    // A mutable argument does not need a mutable root: the member takes its receiver by
+    // value and yields a place of its own.
+    let source = "fn wr(x: &mut int) -> int { x += 1; x }
+         subscript scratch(seed: int) -> int { mut { let mut t = seed; yield t } }
+         let seed = 3;
+         let g: (&mut int) -> int = wr;
+         g(seed->[scratch])";
+    let mut session = TestSession::new();
+    session.allow_experimental();
+    assert_val_eq!(session.run(source), int(4));
+    // The member of a subscript used by name is chosen where the call is written, as the
+    // `ref` one while the mode is not known: a callee that turns out to mutate is rejected,
+    // and does not write through that member.
+    let source = "struct P { a: int, b: int }
+         subscript num(p: &mut P) -> int { ref { p.a } mut { p.b } }
+         fn wr(x: &mut int) -> int { x += 1; x }
+         let mut p = P { a: 3, b: 7 };
+         let mut g = wr;
+         g(p->[num])";
+    let mut session = TestSession::new();
+    session.allow_experimental();
+    assert!(matches!(
+        session.fail_compilation(source).into_inner(),
+        CompilationErrorImpl::MutabilityMustBe { .. }
+    ));
+}
+
+/// A type that is known only through a requirement waiting for a mode gets no default before
+/// the mode is known: the requirement gives it then.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn no_type_default_comes_before_a_requirement_that_waits_for_a_mode() {
+    let prelude = "struct G { v: float, w: float }
+         subscript G.item(self) -> float { ref { self.v } mut { self.w } }
+         subscript fcell(value: &mut float) -> float { ref { value } mut { value } }";
+    for body in [
+        // The type of the argument is the one of the member.
+        "let mut g = G { v: 1.5, w: 2.5 }; let mut f = |x| x; f(g.item)",
+        // The same for a field of an element, whose type is not known where it is written.
+        "let mut gs = [G { v: 1.5, w: 2.5 }]; let mut f = |x| x; f(gs[0].v)",
+        // A number is not an `int` by default while its type waits.
+        "let mut g = G { v: 0.5, w: 2.5 }; let mut f = |x| x + 1; f(g.item)",
+        // Through a subscript held in a mutable local.
+        "let mut x = 1.5; let mut t = fcell; let mut f = |v| v; f(x->[t])",
+    ] {
+        let source = format!("{prelude}\n{body}");
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&source), float(1.5));
+    }
+}
+
+/// A call reads its function, then evaluates its arguments in the order they are written, also
+/// when it is built within the access chain of a later argument, which runs what it holds
+/// where it opens: an index, an accessor.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_built_within_an_access_chain_keeps_the_order_of_evaluation() {
+    let prelude = "struct P { a: int }
+         subscript P.slot(self) -> int { ref { let n = self.a; yield n } }
+         subscript at(xs: &mut [int], i: int) -> int { ref { let n = xs[i]; yield n } }
+         fn show(v: int) -> int { v }
+         fn add(v: int) -> int { v + 100 }
+         fn pair(a: int, b: int) -> int { a * 10 + b }
+         fn trio(a: int, b: int, c: int) -> int { a * 100 + b * 10 + c }
+         fn set(x: &mut int) -> int { x = 2; 0 }
+         fn add_to(x: &mut int, y: int) -> int { x += y; x }";
+    for (body, expected) in [
+        // The function is read before an argument writes it.
+        (
+            "let mut ps = [P { a: 3 }]; let mut g = show; g(ps[{ g = add; 0 }].a)",
+            3,
+        ),
+        // An earlier argument is evaluated before the chain of a later one, through a value
+        // and by name.
+        (
+            "let mut ps = [P { a: 3 }, P { a: 4 }]; let mut q = 0; let g = pair;
+             g({ q = 1; 7 }, ps[q].a)",
+            74,
+        ),
+        (
+            "let mut ps = [P { a: 3 }, P { a: 4 }]; let mut q = 0; pair({ q = 1; 7 }, ps[q].a)",
+            74,
+        ),
+        (
+            "let mut p = P { a: 1 }; let mut g = pair; g({ p.a = 9; 4 }, p.slot)",
+            49,
+        ),
+        ("let mut p = P { a: 1 }; pair({ p.a = 9; 4 }, p.slot)", 49),
+        // An earlier argument that is a place has the value it had before a later chain
+        // wrote it: a variable, a field, the element of an index.
+        (
+            "let mut x = 1; let ps = [P { a: 3 }]; pair(x, ps[set(x)].a)",
+            13,
+        ),
+        (
+            "let mut x = 1; let ps = [P { a: 3 }]; let mut g = pair; g(x, ps[set(x)].a)",
+            13,
+        ),
+        (
+            "let mut p = P { a: 1 }; let ps = [P { a: 3 }]; pair(p.a, ps[set(p.a)].a)",
+            13,
+        ),
+        (
+            "let mut xs = [1, 2]; let mut ys = [5, 6]; let mut i = 0;
+             pair(ys[i], xs->[at]({ i = 1; 0 }))",
+            51,
+        ),
+        // One taken as a mutable place is the place that it named then.
+        (
+            "let mut xs = [1, 2]; let mut ys = [5, 6]; let mut i = 0;
+             add_to(ys[i], xs->[at]({ i = 1; 0 })); ys[0] * 10 + ys[1]",
+            66,
+        ),
+        // An argument that leaves ends the evaluation: what is written before it has run,
+        // and what is written after it has not.
+        (
+            "fn demo() -> int { let ps = [P { a: 3 }]; pair({ return 42 }, ps[2].a) } demo()",
+            42,
+        ),
+        (
+            "fn demo() -> int { let ps = [P { a: 3 }]; let g = pair; g({ return 42 }, ps[2].a) }
+             demo()",
+            42,
+        ),
+        (
+            "fn demo(q: &mut int) -> int {
+                 let ps = [P { a: 3 }];
+                 let g = trio;
+                 g({ q = 9; 1 }, { let n = ps[0].a; return 42 }, ps[1].a)
+             }
+             let mut q = 1; let r = demo(q); r * 10 + q",
+            429,
+        ),
+        // So does an access chain that leaves, as from its index.
+        (
+            "fn demo() -> int { let a = [1]; let ps = [P { a: 3 }]; let g = pair;
+                 g(a[{ return 42 }], ps[2].a) }
+             demo()",
+            42,
+        ),
+        (
+            "fn demo() -> int { let a = [1]; let ps = [P { a: 3 }];
+                 pair(a[{ return 42 }], ps[2].a) }
+             demo()",
+            42,
+        ),
+        // What is written before that chain has run, where the chain only names a place.
+        (
+            "fn demo(x: &mut int) -> int { let a = [1]; let g = pair;
+                 g({ x = 9; 1 }, a[{ return 42 }]) }
+             let mut x = 1; let n = demo(x); n * 10 + x",
+            429,
+        ),
+        (
+            "fn demo(x: &mut int) -> int { let a = [1];
+                 pair({ x = 9; 1 }, a[{ return 42 }]) }
+             let mut x = 1; let n = demo(x); n * 10 + x",
+            429,
+        ),
+        (
+            "fn demo() -> int { let a = [1]; let g = pair; g({ return 9 }, a[{ return 42 }]) }
+             demo()",
+            9,
+        ),
+    ] {
+        let source = format!("{prelude}\n{body}");
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&source), int(expected), "{body}");
+    }
+
+    // The snapshot of an earlier argument asks for its `Value`, by name and through a value.
+    for call in ["pair(x, ps[change(x)].a)", "g(x, ps[change(x)].a)"] {
+        let source = format!(
+            "pub struct P {{ a: int }}
+             fn pair<T>(a: T, b: int) -> int {{ b }}
+             pub fn demo<T>(g: (T, int) -> int, x: &mut T, change: (&mut T) -> int, ps: [P]) -> int {{
+                 {call}
+             }}"
+        );
+        let signature = signature(&mut TestSession::new(), &source, "demo");
+        assert!(signature.contains("T: Value"), "{signature}");
+    }
+    // Nothing writes it: the argument is the place, and asks for nothing.
+    let source = "pub struct P { a: int }
+         fn pair<T>(a: T, b: int) -> int { b }
+         pub fn demo<T>(x: &mut T, ps: [P], i: int) -> int { pair(x, ps[i].a) }";
+    let signature = signature(&mut TestSession::new(), source, "demo");
+    assert!(!signature.contains("Value"), "{signature}");
+
+    // The effects of the function value are those of the call, whatever its arguments do.
+    let source = "struct P { a: int }
+         fn pair(a: int, b: int) -> int { a * 10 + b }
+         fn make(x: int) -> (int, int) -> int { if x == 0 { panic(\"factory\") }; pair }
+         trait Pure<Self> { fn go(x: Self) -> int; }
+         impl Pure for <Self = int> {
+             fn go(x: int) -> int { let p = P { a: 3 }; make(x)({ return 42 }, p.a) }
+         }
+         go(1)";
+    assert!(matches!(
+        TestSession::new().fail_compilation(source).into_inner(),
+        CompilationErrorImpl::TraitMethodEffectMismatch { .. }
+    ));
 }
 
 /// The result of a call is known to be `never` only once the type of its callee is: discarding

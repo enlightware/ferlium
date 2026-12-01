@@ -52,11 +52,12 @@ use crate::{
         DeferredLocalStorage, EvidenceBindingId, FunctionId, LocalCloneMetadata, LocalDecl,
         LocalDeclId, LocalStorage, ModuleEnv, PendingLocalClone, PendingLocalDrop,
         PendingTakeLocalValueMode, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
-        ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TakeLocalValueModeMetadata,
-        TraitId, TraitImplId, id::Id,
+        ResolvedTakeLocalValueMode, SubscriptId, TakeLocalValueModeMetadata, TraitId, TraitImplId,
+        id::Id,
     },
     types::{
         effects::EffType,
+        mutability::MutType,
         never::Never,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
         r#type::{CallImplType, FnArgType, Type, TypeVar},
@@ -242,6 +243,16 @@ pub(crate) fn elaborated_node_is_place_reference(arena: &ENodeArena, node_id: EN
         | NodeKind::GetTraitAssociatedConst(never)
         | NodeKind::GetTraitDictionary(never)
         | NodeKind::GetVariantPayloadStorage(never) => match *never {},
+        _ => false,
+    }
+}
+
+/// Whether an elaborated place only names storage: a local, or a part of one that its type
+/// gives. Evaluating it runs nothing, so it can stand wherever a binding of it would.
+pub(crate) fn elaborated_place_names_storage(arena: &ENodeArena, node_id: ENodeId) -> bool {
+    match &arena[node_id].kind {
+        NodeKind::LoadLocal(_) => true,
+        NodeKind::Project(project) => elaborated_place_names_storage(arena, project.value),
         _ => false,
     }
 }
@@ -550,7 +561,9 @@ pub struct FieldAccess<P: HirPhase = Unelaborated> {
     pub field: Ustr,
     /// Where the field is named: the site of the requirement that the access makes.
     pub field_span: Location,
-    pub access_mode: SubscriptMemberKind,
+    /// The access asked of the field, which tells the member of a subscript to take. It is
+    /// known for sure only once types are solved.
+    pub access_mode: MutType,
     pub requirement: ProjectionRequirementKind,
 }
 
@@ -947,8 +960,8 @@ pub struct DrivenArgument {
     pub call: u32,
     /// The argument's position in the call.
     pub index: usize,
-    /// Whether the argument is passed mutably.
-    pub mutable: bool,
+    /// How the argument is passed, which is known for sure only once types are solved.
+    pub mode: MutType,
     pub span: Location,
 }
 

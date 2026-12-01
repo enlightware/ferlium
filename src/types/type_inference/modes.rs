@@ -179,6 +179,29 @@ impl UnifiedTypeInference {
             }
         }
 
+        // A requirement that waits for a mode relates what it holds once the mode is known.
+        for (mode, constraint) in self.requirements_waiting_for_modes()? {
+            let waiting = dependencies.waiting();
+            if let MutType::Variable(mode) = self.normalize_mut_type(MutType::Variable(mode)) {
+                dependencies.decides(Node::Mode(mode), waiting);
+            }
+            let mut ty_vars = FxHashSet::default();
+            let mut mut_vars = FxHashSet::default();
+            let mut effect_vars = FxHashSet::default();
+            constraint.visit(&mut AllVarsCollector {
+                ty_vars: &mut ty_vars,
+                mut_vars: &mut mut_vars,
+                effect_vars: &mut effect_vars,
+            });
+            for node in ty_vars
+                .into_iter()
+                .map(Node::Type)
+                .chain(mut_vars.into_iter().map(Node::Mode))
+            {
+                dependencies.tie(node, waiting);
+            }
+        }
+
         let open_set = open.iter().copied().collect::<FxHashSet<_>>();
         let reach = open
             .iter()

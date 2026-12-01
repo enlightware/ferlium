@@ -2931,14 +2931,14 @@ fn yielded_subscript_scalar_arguments_are_values() {
     %r5: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %r4)
     memcpy %r5 to %r2
     end_project %r5
-    %r6: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c1)
-    %r7: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %r6)
-    %r8: int = load %r0
-    %r9: int = load %r2
-    %r10: int = call std::Num<std::int>::add#impl:7665d3ee(%r8, %r9)
-    %r11: int = load %r7
-    %r12: int = call std::Num<std::int>::add#impl:7665d3ee(%r10, %r11)
-    end_project %r7
+    %r6: int = load %r0
+    %r7: int = load %r2
+    %r8: int = call std::Num<std::int>::add#impl:7665d3ee(%r6, %r7)
+    %r9: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c1)
+    %r10: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %r9)
+    %r11: int = load %r10
+    %r12: int = call std::Num<std::int>::add#impl:7665d3ee(%r8, %r11)
+    end_project %r10
     ret %r12
 
 fn shifted::ref_mut#subscript:80901f28(%p0: @arg &mut int, %p1: @arg value int, %p2: @ret int):
