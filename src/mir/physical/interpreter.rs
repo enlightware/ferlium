@@ -2689,7 +2689,7 @@ impl<'a, 'p> Interpreter<'a, 'p> {
             // Memory additionally checks alignment, receiver lifetime, and access permissions.
             let member = unsafe {
                 self.memory.native_member(
-                    addresses[root as usize]
+                    addresses[root.as_index()]
                         .ok_or_else(|| invalid("native addressor root is a scalar"))?,
                     member_pointer,
                     pointee.ty,

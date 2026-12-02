@@ -16,7 +16,7 @@ use crate::{
         },
     },
     hir::{
-        DrivenArgument,
+        DrivenArgument, DrivenCallId,
         borrow_checker::{BorrowContext, evaluation_may_write_place},
         dictionary::{
             DictElaborationCtx, DictionaryReq, EvidenceBindingSource, ExtraParameters,
@@ -93,9 +93,9 @@ use crate::{
     hir::{
         self, ArgConvention, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node,
         NodeArena, NodeKind, Project as HirProject, StaticApplication, UNodeArena, UNodeId,
-        Unelaborated, VariantPayloadStorageSource, elaborated_node_is_place_reference,
-        elaborated_place_names_storage, emit_value_impl::function_value_method,
-        value::LiteralValue,
+        Unelaborated, VariantPayloadStorageSource, elaborated_final_call,
+        elaborated_node_is_place_reference, elaborated_place_names_storage,
+        emit_value_impl::function_value_method, value::LiteralValue,
     },
     std::value::{
         check_representation, dynamic_product_member_layouts, generated_value_evidence_types,
@@ -1657,7 +1657,7 @@ struct HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     next_loop_id: LoopId,
     /// For each call built within the accessors of its arguments, those of its arguments found
     /// with a yielded accessor suspended around it.
-    suspended_arguments: FxHashMap<u32, Vec<DrivenArgument>>,
+    suspended_arguments: FxHashMap<DrivenCallId, Vec<DrivenArgument>>,
     /// The types of the nodes whose representation was checked.
     checked_types: FxHashSet<Type>,
 }
@@ -3017,21 +3017,10 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             }
             SubscriptApply(app) => {
                 let subscript = app.subscript;
-                let mut_member = app.mut_member;
-                let mut ty = app.ty.clone();
-                // The call was built before the type of the subscript was known: the member
-                // of that type tells how it gives its result.
-                if let TypeKind::Subscript(subscript_ty) = &*src[subscript].ty.data() {
-                    let member = if mut_member {
-                        &subscript_ty.mut_member
-                    } else {
-                        &subscript_ty.ref_member
-                    };
-                    if let Some(member) = member {
-                        ty.result_convention =
-                            CallResultConvention::Subscript(member.result_convention);
-                    }
-                }
+                let mut_member = SubscriptMemberKind::for_access(app.mut_member)
+                    .expect("the access asked of a subscript is known once types are solved")
+                    .mut_member();
+                let ty = app.ty.clone();
                 let arguments = self.elaborate_call_arguments(
                     src,
                     &app.arguments,
@@ -3473,6 +3462,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 })
             }
             PendingAssignment(_) => unreachable!("assignment preparation precedes HIR elaboration"),
+            PendingArgument(_) => unreachable!("arguments are placed once their modes are known"),
             Tuple(nodes) => {
                 self.ensure_product_layout_evidence(node_ty, node_span)?;
                 self.elaborate_construction(src, old, nodes, Tuple, ConstructionStorage::Inline)?
@@ -3695,9 +3685,14 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 {
                     self.count_suspended_argument(argument)?;
                 }
-                // The accessor's slide runs after the body. If it can fail, values leaving the
-                // body, as its result or through a transfer, stay owned until it has run.
-                let slide_may_fail = yields && !self.dst[accessor].effects.cannot_fail();
+                // The accessor's slide, the rest of its member, runs after the body. If it can
+                // fail, values leaving the body, as its result or through a transfer, stay owned
+                // until it has run.
+                let slide_may_fail = yields
+                    && !elaborated_final_call(self.dst, accessor)
+                        .expect("an accessor that yields is a call")
+                        .effects()
+                        .cannot_fail();
                 if slide_may_fail {
                     self.failing_projections.push(FailingProjection::default());
                 }

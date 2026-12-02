@@ -56,6 +56,22 @@ pub(crate) struct SubscriptMemberTypingContext {
     pub(crate) requires_mutable_place: bool,
 }
 
+/// What runs once an accessor open around what is being built ends: a value that leaves
+/// crosses it before it arrives.
+#[derive(Debug)]
+pub(crate) enum OpenSlide {
+    /// The slide of an accessor that may fail. A value that crosses it is held until it has
+    /// run, so that it can be dropped if it fails.
+    MayFail,
+    /// The slides of the access chain of the argument bound to `argument`, one of which may
+    /// fail, if that chain stays open, which is known with the mode of the argument. The
+    /// values that cross them are `held` until then.
+    Pending {
+        argument: LocalDeclId,
+        held: Vec<NodeId>,
+    },
+}
+
 #[derive(Debug, new)]
 pub struct LoopFrame {
     pub(crate) label: LoopId,
@@ -63,8 +79,8 @@ pub struct LoopFrame {
     pub(crate) result_ty: TypeVar,
     pub(crate) local_scope_start: usize,
     pub(crate) saw_break: bool,
-    /// The number of projections whose slide may fail open when the loop was entered.
-    pub(crate) failing_projections: usize,
+    /// The number of `TypingEnv::open_slides` when the loop was entered.
+    pub(crate) open_slides: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -149,9 +165,9 @@ pub struct TypingEnv<'m> {
     pub(crate) compilation_capabilities: CompilationCapabilities,
     #[new(default)]
     pub(crate) yield_context: Option<YieldTypingContext>,
-    /// The number of open projections whose slide may fail.
+    /// The slides open around what is being built, innermost last.
     #[new(default)]
-    pub(crate) failing_projections: usize,
+    pub(crate) open_slides: Vec<OpenSlide>,
 }
 
 impl<'m> TypingEnv<'m> {

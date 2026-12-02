@@ -9,8 +9,8 @@ use std::{env, fs};
 
 use ariadne::{Label, Source};
 use ferlium::compiler::error::{
-    CompilationError, CompilationErrorImpl, LocatedError, MUTABILITY_BY_DEFAULT_HINT,
-    MutabilityMustBeWhat,
+    CALLABLE_ARGUMENT_HINT, CompilationError, CompilationErrorImpl, LocatedError,
+    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat,
 };
 use ferlium::format::FormatWith;
 use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
@@ -155,7 +155,35 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
             let source_span = Span(*source_span);
             let reason_span = Span(*reason_span);
             use MutabilityMustBeWhat::*;
+            let callable_mismatch = ctx.callable_mismatch(
+                &source.fg(Color::Blue).to_string(),
+                &reason.fg(Color::Green).to_string(),
+                *by_default,
+            );
             match what {
+                Mutable if callable_mismatch.is_some() => Report::build(ReportKind::Error, span)
+                    .with_message(format!("{}.", callable_mismatch.unwrap()))
+                    .with_label(
+                        Label::new(source_span)
+                            .with_message(
+                                "A callable that takes this argument by value is expected here.",
+                            )
+                            .with_color(Color::Blue),
+                    )
+                    .with_label(
+                        Label::new(reason_span)
+                            .with_message("This one takes it as mutable.")
+                            .with_color(Color::Green)
+                            .with_order(1),
+                    )
+                    .with_help(if *by_default {
+                        MUTABILITY_BY_DEFAULT_HINT
+                    } else {
+                        CALLABLE_ARGUMENT_HINT
+                    })
+                    .finish()
+                    .eprint(&mut cache)
+                    .unwrap(),
                 Mutable => {
                     let mut report = Report::build(ReportKind::Error, span)
                         .with_message(format!("{subject} must be mutable."))

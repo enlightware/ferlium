@@ -9,13 +9,14 @@ use std::{
 use crate::{
     CompilationError, DiagnosticSeverity, Location, SourceId,
     compiler::error::{
-        CompilationErrorImpl, FieldAccessSite, ImportKind, InfiniteTypeKind,
-        InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeContext,
-        MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT,
-        WhatIsNotAProductType, WhichProductTypeIsNot, effect_arguments_message,
+        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, ImportKind,
+        InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
+        MutabilityMustBeContext, MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT,
+        PRIVATE_NAME_HINT, WhatIsNotAProductType, WhichProductTypeIsNot, effect_arguments_message,
         format_output_effect_mismatches, impl_effect_restriction_message, overlap_effects_hint,
         undeclared_requirement_message,
     },
+    module::id::Id,
     parser::location::SourceTable,
     types::effects::NamedEffectRow,
 };
@@ -331,14 +332,22 @@ pub(super) fn compilation_error_to_data(
         } => vec![error_data_from_location(source_span, {
             let subject = match ctx {
                 MutabilityMustBeContext::Value => "Expression".to_string(),
-                MutabilityMustBeContext::FnTypeArg(index) => format!("Argument {}", index + 1),
+                MutabilityMustBeContext::FnTypeArg(argument) => {
+                    format!("Argument {}", argument.as_index() + 1)
+                }
             };
             use MutabilityMustBeWhat::*;
+            let callable = format!("`{}`", fmt_span(reason_span));
+            let expecting = format!("`{}`", fmt_span(source_span));
             let message = match what {
-                Mutable => format!(
-                    "{subject} must be mutable due to `{}`",
-                    fmt_span(reason_span)
-                ),
+                Mutable => match ctx.callable_mismatch(&expecting, &callable, *by_default) {
+                    Some(message) if *by_default => message,
+                    Some(message) => format!("{message}: {CALLABLE_ARGUMENT_HINT}"),
+                    None => format!(
+                        "{subject} must be mutable due to `{}`",
+                        fmt_span(reason_span)
+                    ),
+                },
                 Constant => format!(
                     "{subject} must be constant due to `{}`",
                     fmt_span(reason_span)

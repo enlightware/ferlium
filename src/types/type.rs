@@ -34,7 +34,7 @@ use crate::{
     },
     graph::{self, find_strongly_connected_components, topological_sort_sccs},
     hir::value::LiteralValue,
-    module::{LocalDecl, ModuleEnv, QualifiedNameEnv, TypeDefId, id::Id},
+    module::{LocalDecl, ModuleEnv, QualifiedNameEnv, SubscriptMemberKind, TypeDefId, id::Id},
     std::array::array_type_def,
     sync::SyncPhantomData,
     types::{
@@ -456,6 +456,22 @@ impl TypeFormatEnv for TypeDisplayEnv<'_, '_> {
     }
 }
 
+define_id_type!(
+    /// A position among a function's **visible arguments**, as a caller writes them.
+    ///
+    /// Not a MIR parameter: MIR parameters count hidden evidence first and the `@ret` slot last,
+    /// while a type, a call and a native declaration count arguments. Keeping one vocabulary is
+    /// what lets a derived answer and a declared one be compared, stored and read across a module
+    /// boundary without a translation nobody remembers to apply.
+    #[derive(PartialOrd, Ord)]
+    ArgumentId
+);
+
+impl ArgumentId {
+    /// The first argument: the receiver of a method or of a subscript.
+    pub const RECEIVER: Self = Self::new(0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, new)]
 pub struct FnArgType {
     pub ty: Type,
@@ -728,6 +744,14 @@ impl SubscriptType {
 
     pub(crate) fn members(&self) -> impl Iterator<Item = &SubscriptMemberType> {
         self.ref_member.iter().chain(self.mut_member.iter())
+    }
+
+    /// The member `kind` of this type, if it has it.
+    pub fn member(&self, kind: SubscriptMemberKind) -> Option<&SubscriptMemberType> {
+        match kind {
+            SubscriptMemberKind::Ref => self.ref_member.as_ref(),
+            SubscriptMemberKind::Mut => self.mut_member.as_ref(),
+        }
     }
 
     fn local_cmp(&self, other: &Self) -> Ordering {

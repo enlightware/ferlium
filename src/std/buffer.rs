@@ -14,8 +14,8 @@ use crate::{
     types::{
         effects::no_effects,
         r#type::{
-            BareNativeType, BareNativeTypeB, CallResultConvention, FnArgType, FnType, NativeType,
-            Type, TypeKind,
+            ArgumentId, BareNativeType, BareNativeTypeB, CallResultConvention, FnArgType, FnType,
+            NativeType, Type, TypeKind,
         },
         type_scheme::{PubTypeConstraint, TypeScheme},
     },
@@ -125,7 +125,7 @@ fn buffer_slot_descr() -> ModuleFunction {
         )
         .with_result_convention(CallResultConvention::ADDRESSOR_PLACE)
         // The slot is inside the buffer: parameter 0.
-        .with_result_rooted_in(0)
+        .with_result_rooted_in(ArgumentId::RECEIVER)
         // Computing a slot neither mutates the buffer nor consults external state.
         .with_repeatable_addressor(),
         Box::new(BufferPrimitive::Slot),

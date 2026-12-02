@@ -331,19 +331,22 @@ A callee of known type tells how it takes each argument: by value, or as a mutab
 callee whose type is not known where it is called, such as a parameter or a mutable local, takes
 each argument by value unless a function written to it mutates it or an annotation says so; a
 lambda takes each parameter as its body uses it. The argument does not decide: a mutable variable
-passed to an unannotated function parameter is read.
+passed to an unannotated function parameter is read. A subscript value follows the same rule for
+each argument, its receiver too, so a parameter that receives a subscript whose receiver is
+`&mut` says so in its type.
 
-Such a mode is open while types are solved, and what reads it waits: the write-back check of
-callable subtyping, a join or a meet of two callables, and a trait selection whose choice of
-implementation depends on it. At publication, an open mode that nothing waiting can decide
-becomes by value, and what waited for it is solved before more is published. Modes that only
-depend on each other become by value together; what contradicts that is an ordinary error, which
-an annotation resolves.
+Such a mode is open while types are solved, and what reads it waits, relating nothing before the
+mode is known, so that it cannot decide that mode: the write-back check of callable subtyping, a
+join or a meet of two callables, a trait selection whose choice of implementation depends on it,
+and the member of a subscript on the way to an argument. At publication, an open mode that
+nothing waiting can decide becomes by value, and what waited for it is solved before more is
+published. Modes that only depend on each other become by value together; what contradicts that
+is an ordinary error, which an annotation resolves. Some open mode can always be decided this way,
+so no mode is open once types are published.
 
-How a call through a value passes its arguments, and the `Value` that their snapshots need, are
-decided once modes are known. So is the member of a subscript on the way to an argument: the
-requirement of the member waits for the mode, and the access is built as one that yields, around
-the call, which fits either member.
+How a call through a value passes its arguments, where the access chain of an argument of a
+subscript closes, and the `Value` that snapshots need, are decided once modes are known. An
+access whose member waits is built as one that yields, which fits either member.
 
 ### Mutable locals
 

@@ -65,9 +65,9 @@ use crate::{
         r#trait::{Trait, TraitDefaultMethod},
         trait_solver::application_key,
         r#type::{
-            BareNativeType, CallResultConvention, FnArgType, LocalTypeAliasId, NativeType,
-            SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type, TypeAliasEntry,
-            TypeAliases, TypeDef, TypeDefSlot, TypeDisplayEnv, TypeKind, TypeVar,
+            ArgumentId, BareNativeType, CallResultConvention, FnArgType, LocalTypeAliasId,
+            NativeType, SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type,
+            TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeDisplayEnv, TypeKind, TypeVar,
         },
         type_like::TypeLike,
         type_scheme::{PubTypeConstraint, TypeScheme, extra_parameters_from_constraints},
@@ -1016,7 +1016,7 @@ impl Module {
                     .validate(&function.definition)
                     .expect("invalid native member entry");
                 assert!(
-                    matches!(entry.signature().result, NativeResult::Addressor { root: 0, mutable: access, .. } if access == mutable),
+                    matches!(entry.signature().result, NativeResult::Addressor { root, mutable: access, .. } if root == ArgumentId::RECEIVER && access == mutable),
                     "native member access mismatch"
                 );
                 let ty = &function.definition.ty_scheme.ty;

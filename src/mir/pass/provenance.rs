@@ -22,25 +22,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::dataflow::{CallOperands, Root, call_operands};
 use crate::{
-    define_id_type,
     hir::function::ArgConvention,
     mir::{
         self, Function, Operation, OperationKind, ParameterId, ParameterKind, ValueId,
         const_eval::effects_allow_const_eval, terminator::TerminatorKind,
     },
     module::{FunctionId, LocalFunctionId, ModuleEnv, ModuleId, id::Id},
-    types::r#type::CallResultConvention,
+    types::r#type::{ArgumentId, CallResultConvention},
 };
-
-define_id_type!(
-    /// A position among a function's **visible arguments**, as a caller writes them.
-    ///
-    /// Not a [`ParameterId`]: MIR parameters count hidden evidence first and the `@ret` slot last,
-    /// while a native declares its result root in argument terms. Keeping one vocabulary is what
-    /// lets a derived answer and a declared one be compared, stored and read across a module
-    /// boundary without a translation nobody remembers to apply.
-    ArgumentId
-);
 
 /// Which of a function's parameters its returned place points into.
 ///
@@ -388,9 +377,7 @@ fn declared(id: LocalFunctionId, env: ModuleEnv<'_>) -> AddressorSummary {
         provenance: function
             .definition
             .result_rooted_in
-            .map_or(ResultProvenance::Unknown, |argument| {
-                ResultProvenance::Argument(ArgumentId::new(argument))
-            }),
+            .map_or(ResultProvenance::Unknown, ResultProvenance::Argument),
         repeatable: function.definition.repeatable_addressor,
     }
 }
@@ -939,7 +926,7 @@ mod tests {
         );
         assert_eq!(
             provenances.summary(id("first::ref_mut")).provenance,
-            ResultProvenance::Argument(ArgumentId::new(0)),
+            ResultProvenance::Argument(ArgumentId::RECEIVER),
             "the place is a field of parameter 0"
         );
     }
@@ -986,7 +973,7 @@ mod tests {
             provenances
                 .summary(named("buffer_slot::ref_mut"))
                 .provenance,
-            ResultProvenance::Argument(ArgumentId::new(0)),
+            ResultProvenance::Argument(ArgumentId::RECEIVER),
             "the native declares its root"
         );
         assert!(
@@ -999,7 +986,7 @@ mod tests {
             provenances
                 .summary(named("array_index::ref_mut"))
                 .provenance,
-            ResultProvenance::Argument(ArgumentId::new(0)),
+            ResultProvenance::Argument(ArgumentId::RECEIVER),
             "and the accessor above it derives the same root through it"
         );
         assert!(
@@ -1040,7 +1027,7 @@ mod tests {
             .expect("raw MIR must be prepared");
         assert_eq!(
             artifacts.addressor_summary(module_id, id).provenance,
-            ResultProvenance::Argument(ArgumentId::new(0)),
+            ResultProvenance::Argument(ArgumentId::RECEIVER),
             "the root must come through std's `array_index`, whose summary is stored"
         );
     }
@@ -1069,7 +1056,7 @@ mod tests {
         let summary = provenances.summary(id("chosen::ref_mut"));
         assert_eq!(
             summary.provenance,
-            ResultProvenance::Argument(ArgumentId::new(0))
+            ResultProvenance::Argument(ArgumentId::RECEIVER)
         );
         assert!(
             !summary.repeatable,
@@ -1183,7 +1170,7 @@ mod tests {
         let summary = summaries.summary(id("chosen::ref_mut"));
         assert_eq!(
             summary.provenance,
-            ResultProvenance::Argument(ArgumentId::new(0))
+            ResultProvenance::Argument(ArgumentId::RECEIVER)
         );
         assert!(
             !summary.repeatable,

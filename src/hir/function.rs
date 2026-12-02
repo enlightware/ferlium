@@ -23,14 +23,14 @@ use crate::{
         self, ENodeId, UNodeArena, UNodeId,
         value::{LiteralNativeValue, LiteralValue, Value, ValueRef},
     },
-    module::{ELocalDecl, ModuleEnv, ProjectionIndex, ULocalDecl},
+    module::{ELocalDecl, ModuleEnv, ProjectionIndex, ULocalDecl, id::Id},
     std::{
         math::{Float, RawFloat},
         string::StaticStr,
     },
     types::{
         r#type::{
-            CallImplType, CallResultConvention, FnArgType, FnType, Type,
+            ArgumentId, CallImplType, CallResultConvention, FnArgType, FnType, Type,
             fmt_call_impl_type_with_arg_names,
         },
         type_like::TypeLike,
@@ -74,7 +74,7 @@ pub struct CallableDefinition {
     /// (`mir::pass::provenance`), which is both cheaper to keep true and checkable; a native
     /// computes its address in Rust, so the fact has nowhere to be derived from and is asserted
     /// here. `None` means "not stated", which every consumer reads as unknown.
-    pub result_rooted_in: Option<u32>,
+    pub result_rooted_in: Option<ArgumentId>,
     /// Whether a native `AddressorPlace` call is a repeatable address computation.
     ///
     /// A repeatable addressor neither reads nor writes the external environment, does not mutate
@@ -229,14 +229,14 @@ impl CallableDefinition {
 
     /// Declares which visible argument the returned place points into, for a native whose address
     /// computation MIR cannot see.
-    pub fn with_result_rooted_in(mut self, argument: u32) -> Self {
+    pub fn with_result_rooted_in(mut self, argument: ArgumentId) -> Self {
         assert_eq!(
             self.result_convention,
             CallResultConvention::ADDRESSOR_PLACE,
             "only an AddressorPlace callable can return a caller-rooted place"
         );
         assert!(
-            (argument as usize) < self.arg_names.len(),
+            argument.as_index() < self.arg_names.len(),
             "addressor result root must name a visible argument"
         );
         self.result_rooted_in = Some(argument);

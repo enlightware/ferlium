@@ -59,10 +59,16 @@ It does not suspend an accessor and has no epilogue.
 Its access mode is `Alias` for an implementation alias or `Exclusive` for an opened mutable
 destination whose body must not access overlapping storage through another path.
 Suspended yielded accessors also retain exclusive access to their other mutable arguments.
-A call built within the accessors of its arguments may have only one argument whose accessor stays suspended around it when one of them is mutable; elaboration decides this once projections are resolved, so a field that resolves to a plain projection or an addressor does not count.
-A call by name and a call through a function value are both built this way.
-Arguments keep the order in which they are written: before an accessor opens, the function value and each argument written before it are evaluated, a value into a temporary that lives through the call and a place by binding it.
+A call by name, a call through a function value and an access through a subscript are built within the accessors of their arguments.
+When an argument is mutable, only one accessor may stay suspended around the call; elaboration decides this once projections are resolved, so a field that resolves to a plain projection or an addressor does not count.
+Evaluation follows the written order: the function value or the receiver, then the subscript if it is a value, then the arguments.
+Before an accessor opens, what is written before it is evaluated, a value into a temporary that lives through the call and a place by binding it.
 A place bound for a body that only reads it stands for the value that it has where the binding opens, so elaboration makes the binding a snapshot if that body may write the place.
+The receiver of a subscript stays the storage that it names when the member taken returns a place within it, and is otherwise bound as any argument; for a subscript value this is decided once the member is known.
+An argument after the receiver that the subscript takes by value is read where it is written, and what its access chain opened ends there; one taken as a mutable place keeps its chain open around the access.
+Where that mode is not known when the access is built, the chain is built apart from what uses the argument, as a `PendingArgument`, and the two are put together once the mode is known.
+In an assignment destination that read comes before the right-hand side.
+A call keeps what the chains of its arguments opened around it, however it takes them.
 Std `array_index` is a source subscript with `AddressorPlace` provenance, backed by the private native `buffer_slot` subscript; source array-index syntax resolves `array_index` and lowers through the addressor path.
 
 `LocalDecl` is the ownership metadata for a local:

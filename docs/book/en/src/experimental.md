@@ -131,7 +131,12 @@ subscript second(values: &mut [int]) -> int {
     }
 }
 
-fn bump_chosen(values: &mut [int], left, right, use_left) {
+fn bump_chosen(
+    values: &mut [int],
+    left: subscript(&mut [int]) -> int mut,
+    right: subscript(&mut [int]) -> int mut,
+    use_left,
+) {
     if use_left {
         values->[left] += 1
     } else {
@@ -145,6 +150,7 @@ values
 ```
 
 Here, `bump_chosen` receives two subscripts and chooses which one to use.
+The types of `left` and `right` say that each takes the array as `&mut` and can be written through; the next section describes them.
 The subscript value is still distinct from a function value: it describes place access, not an ordinary call that returns a value.
 
 ### Subscript types
@@ -179,6 +185,9 @@ get(values, first)
 
 A subscript type asks for the members it lists, and a subscript with more members is accepted: `get` only reads through `slot`, and takes `first`, which can also write.
 Writing through `slot` in `get` would be rejected, as its type has no `mut` member.
+
+A parameter that receives a subscript needs such a type when the subscript takes an argument as `&mut`, as `first` does.
+Without a type, the parameter is taken to be a subscript that takes each of its arguments by value.
 
 Each member can be followed by its effects, as a function type can: `ref ! (fallible) mut ! (read, write)` gives each member its own, and `ref mut ! fallible` gives the same to both.
 Effects that are not written are inferred in annotations, and absent in type definitions, as for function types.

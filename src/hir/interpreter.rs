@@ -721,7 +721,7 @@ fn eval_node_with_ctx(
             eval_block(arena, block, ctx, locals)
         }),
         Assign(assignment) => eval_assign(arena, node_id, assignment, ctx, locals),
-        PendingAssignment(never) => match *never {},
+        PendingAssignment(never) | PendingArgument(never) => match *never {},
         Tuple(nodes) | Record(nodes) => eval_tuple(arena, nodes, ctx, locals),
         Project(node) => eval_project(arena, node_id, node.value, node.index, ctx, locals),
         FieldAccess(_) => panic!("field access should not be executed after elaboration"),

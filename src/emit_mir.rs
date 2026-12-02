@@ -3977,7 +3977,8 @@ impl<'a> Emitter<'a> {
             | K::GetTraitAssociatedConst(never)
             | K::GetTraitDictionary(never)
             | K::GetVariantPayloadStorage(never)
-            | K::PendingAssignment(never) => match *never {},
+            | K::PendingAssignment(never)
+            | K::PendingArgument(never) => match *never {},
         }
     }
 

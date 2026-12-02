@@ -21,7 +21,7 @@ use crate::{
     module::{
         FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleId, function::CallableOrigin, id::Id,
     },
-    types::r#type::{BareNativeTypeB, TypeKind},
+    types::r#type::{ArgumentId, BareNativeTypeB, TypeKind},
 };
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -284,7 +284,7 @@ enum NativeResultTransport {
     Optional(Layout),
     Addressor {
         pointee: Layout,
-        root: u32,
+        root: ArgumentId,
         mutable: bool,
     },
 }

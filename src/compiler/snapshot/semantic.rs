@@ -14,8 +14,8 @@ use crate::{
     types::{
         effects::{EffType, Effect, EffectVar},
         r#type::{
-            CallResultConvention, FnArgType, FnType, SubscriptMemberType, SubscriptType, Type,
-            TypeVar,
+            ArgumentId, CallResultConvention, FnArgType, FnType, SubscriptMemberType,
+            SubscriptType, Type, TypeVar,
         },
         type_scheme::{ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
     },
@@ -93,7 +93,7 @@ pub(crate) struct SnapshotCallableDefinition {
     pub(crate) ty: SnapshotFnType,
     pub(crate) constraints: Vec<SnapshotConstraint>,
     pub(crate) result_convention: CallResultConvention,
-    pub(crate) result_rooted_in: Option<u32>,
+    pub(crate) result_rooted_in: Option<ArgumentId>,
     pub(crate) repeatable_addressor: bool,
     pub(crate) generic_params: Vec<(String, Location)>,
     pub(crate) generic_effect_params: Vec<(String, Location)>,

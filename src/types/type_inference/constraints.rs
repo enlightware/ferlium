@@ -4,6 +4,7 @@
 use std::fmt::{self, Display};
 
 use crate::{
+    compiler::error::InternalCompilationError,
     format::FormatWith,
     module::ModuleEnv,
     parser::location::Location,
@@ -46,6 +47,9 @@ pub enum TypeConstraint {
         by_value: Box<TypeConstraint>,
         mutable: Box<TypeConstraint>,
     },
+    /// What does not hold, with the error that tells why: the form of a constraint that
+    /// depends on a mode, for a mode that cannot be.
+    Fail(InternalCompilationError),
 }
 
 impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
@@ -88,6 +92,7 @@ impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
                     mutable.format_with(env)
                 )
             }
+            Fail(_) => write!(f, "⊥"),
         }
     }
 }

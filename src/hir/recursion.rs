@@ -187,6 +187,7 @@ impl Collector<'_> {
             | NodeKind::Continue(_) => {}
             NodeKind::FieldAccess(never)
             | NodeKind::PendingAssignment(never)
+            | NodeKind::PendingArgument(never)
             | NodeKind::TraitMethodApply(never)
             | NodeKind::GetTraitMethod(never)
             | NodeKind::GetTraitAssociatedConst(never)

@@ -1779,7 +1779,7 @@ impl<'a> Interpreter<'a> {
         visible_ops: &[mir::Value],
         span: Location,
     ) -> Result<Option<(usize, Place)>, RuntimeError> {
-        let Some(root) = f.definition.result_rooted_in.map(|root| root as usize) else {
+        let Some(root) = f.definition.result_rooted_in.map(Id::as_index) else {
             return Ok(None);
         };
         let Some(value) = Self::value_argument(slots, &visible_ops[root]) else {

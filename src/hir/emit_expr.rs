@@ -240,7 +240,7 @@ fn emit_expr_unsafe_inner(
         let descr = pending_functions
             .get_mut(lambda_id)
             .expect("expected pending function body");
-        ty_inf.resolve_local_storage_and_activate_value_constraints(
+        ty_inf.resolve_body_and_activate_value_constraints(
             &mut descr.code.arena,
             descr.code.entry_node_id,
             &mut descr.locals,
@@ -248,7 +248,7 @@ fn emit_expr_unsafe_inner(
             module_env,
         )?;
     }
-    ty_inf.resolve_local_storage_and_activate_value_constraints(
+    ty_inf.resolve_body_and_activate_value_constraints(
         expr_arena,
         node_id,
         &mut locals,
@@ -289,7 +289,7 @@ fn emit_expr_unsafe_inner(
             let descr = pending_functions
                 .get_mut(lambda_id)
                 .expect("pending lambda body");
-            ty_inf.resolve_local_storage_and_activate_value_constraints(
+            ty_inf.resolve_body_and_activate_value_constraints(
                 &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
@@ -297,7 +297,7 @@ fn emit_expr_unsafe_inner(
                 module_env,
             )?;
         }
-        ty_inf.resolve_local_storage_and_activate_value_constraints(
+        ty_inf.resolve_body_and_activate_value_constraints(
             expr_arena,
             node_id,
             &mut locals,

@@ -98,13 +98,13 @@ use crate::{
     compiler::error::SourceFailureKind,
     eval::{EvalCtx, EvalResult, RuntimeError, ValOrMut},
     hir::value::{NativeValue, Value},
-    module::{ELocalDecl, ModuleEnv, ModuleFunction},
+    module::{ELocalDecl, ModuleEnv, ModuleFunction, id::Id},
     std::math::{Float, RawFloat},
     types::{
         effects::{EffType, Effect, PrimitiveEffect},
         mutability::MutType,
         never::Never,
-        r#type::{CallResultConvention, FnType, Type},
+        r#type::{ArgumentId, CallResultConvention, FnType, Type},
         type_like::TypeLike,
         type_scheme::TypeScheme,
     },
@@ -260,7 +260,7 @@ pub enum NativeResult {
     /// Borrowed initialized Rust member; rooted in one visible receiver argument.
     Addressor {
         pointee: NativeLayout,
-        root: u32,
+        root: ArgumentId,
         mutable: bool,
     },
     Unit,
@@ -381,7 +381,7 @@ impl NativeSignature {
             return Err(NativeContractError::ResultConvention);
         }
         if let NativeResult::Addressor { root, mutable, .. } = self.result {
-            let receiver = self.parameters.get(root as usize);
+            let receiver = self.parameters.get(root.as_index());
             if definition.result_rooted_in != Some(root)
                 || !matches!(
                     (receiver, mutable),
@@ -400,7 +400,7 @@ impl NativeSignature {
             if entry.layout().ty != declared.ty || declared.mut_ty != MutType::from(mutable) {
                 return Err(NativeContractError::Argument { index });
             }
-            let rooted_receiver = matches!(self.result, NativeResult::Addressor { root, .. } if index == root as usize);
+            let rooted_receiver = matches!(self.result, NativeResult::Addressor { root, .. } if index == root.as_index());
             if !rooted_receiver
                 && matches!(entry, NativeParameter::Shared(layout) if layout.requires_direct_transport())
             {

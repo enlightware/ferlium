@@ -3692,7 +3692,10 @@ mod tests {
             ordering::ordering_type,
         },
         types::effects::no_effects,
-        types::{r#type::SubscriptType, type_like::TypeLike},
+        types::{
+            r#type::{ArgumentId, SubscriptType},
+            type_like::TypeLike,
+        },
     };
 
     use super::*;
@@ -3997,7 +4000,7 @@ mod tests {
             &mut session,
             r#"
             subscript first(values: &mut [int]) -> int { ref mut { values[0] } }
-            fn read(slot) -> int {
+            fn read(slot: subscript(&mut _) -> _ ref) -> int {
                 let mut values = [9];
                 values->[slot]
             }
@@ -4129,9 +4132,9 @@ mod tests {
                     signature.result,
                     NativeResult::Addressor {
                         mutable: false,
-                        root: 0,
+                        root,
                         ..
-                    }
+                    } if root == ArgumentId::RECEIVER
                 ))
         );
         assert!(
@@ -4142,9 +4145,9 @@ mod tests {
                     signature.result,
                     NativeResult::Addressor {
                         mutable: true,
-                        root: 0,
+                        root,
                         ..
-                    }
+                    } if root == ArgumentId::RECEIVER
                 ))
         );
         let (std, _) = lower(&mut session, STD_MODULE_ID).unwrap();

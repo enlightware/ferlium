@@ -562,6 +562,7 @@ impl SnapshotNodeKind {
             },
             NodeKind::FieldAccess(value) => match *value {},
             NodeKind::PendingAssignment(value) => match *value {},
+            NodeKind::PendingArgument(value) => match *value {},
             NodeKind::LoadLocal(value) => Self::LoadLocal(value.id),
             NodeKind::StoreLocal(value) => Self::StoreLocal {
                 value: node_id(value.value),

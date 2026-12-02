@@ -574,7 +574,8 @@ impl Path {
             | GetTraitMethod(never)
             | GetTraitAssociatedConst(never)
             | GetTraitDictionary(never)
-            | PendingAssignment(never) => match *never {},
+            | PendingAssignment(never)
+            | PendingArgument(never) => match *never {},
             _ => None,
         }
     }
@@ -1455,7 +1456,7 @@ fn elaborated_returned_place_origin(arena: &ENodeArena, node_id: ENodeId) -> Opt
         | GetTraitMethod(never)
         | GetTraitAssociatedConst(never)
         | GetTraitDictionary(never) => match *never {},
-        PendingAssignment(never) => match *never {},
+        PendingAssignment(never) | PendingArgument(never) => match *never {},
         _ => None,
     }
 }
@@ -1530,7 +1531,7 @@ pub(super) fn elaborated_child_node_ids(kind: &NodeKind<Elaborated>) -> SVec4<EN
             .collect(),
         Loop(r#loop) => smallvec![r#loop.body],
         Break(r#break) => smallvec![r#break.value],
-        PendingAssignment(never) => match *never {},
+        PendingAssignment(never) | PendingArgument(never) => match *never {},
         FieldAccess(never)
         | TraitMethodApply(never)
         | GetTraitMethod(never)

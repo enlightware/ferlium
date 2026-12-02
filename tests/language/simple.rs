@@ -105,7 +105,7 @@ fn black_box_preserves_its_argument() {
                     yield local
                 }
             }
-            fn read_with(accessor) -> int {
+            fn read_with(accessor: subscript(&mut _) -> _ ref) -> int {
                 let mut number = 42;
                 number->[accessor]
             }

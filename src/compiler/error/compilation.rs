@@ -18,13 +18,15 @@ use crate::{
     containers::iterable_to_string,
     format::{FormatWith, write_with_separator, write_with_separator_and_format_fn},
     module::{
-        ImplGenericNames, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId, TypeDefId, path::Path,
+        ImplGenericNames, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId, TypeDefId, id::Id,
+        path::Path,
     },
     parser::location::{Location, SourceTable},
     types::{
         effects::{EffType, EffectNames, EffectRow, EffectVar, NamedEffectRow},
         r#type::{
-            TYPE_HEIGHT_LIMIT, TYPE_SIZE_LIMIT, Type, TypeDisplayEnv, TypeLimitExceeded, TypeVar,
+            ArgumentId, TYPE_HEIGHT_LIMIT, TYPE_SIZE_LIMIT, Type, TypeDisplayEnv,
+            TypeLimitExceeded, TypeVar,
         },
         type_inference::unify::SubOrSameType,
         type_like::TypeLike,
@@ -131,6 +133,10 @@ impl ADTAccessType {
 pub const MUTABILITY_BY_DEFAULT_HINT: &str =
     "nothing else decides how the callable takes this argument: annotate its type to decide";
 
+/// What to tell when a callable that mutates an argument is given where one that takes that
+/// argument by value is expected.
+pub const CALLABLE_ARGUMENT_HINT: &str = "if an unannotated parameter receives the callable, annotate that parameter to accept one that mutates its argument";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutabilityMustBeWhat {
     Mutable,
@@ -143,7 +149,7 @@ pub enum MutabilityMustBeWhat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutabilityMustBeContext {
     Value,
-    FnTypeArg(usize),
+    FnTypeArg(ArgumentId),
 }
 
 impl MutabilityMustBeContext {
@@ -151,8 +157,34 @@ impl MutabilityMustBeContext {
     pub fn subject(self, source: &str) -> String {
         match self {
             Self::Value => format!("Expression {source}"),
-            Self::FnTypeArg(index) => format!("Argument {} of {source}", index + 1),
+            Self::FnTypeArg(argument) => {
+                format!("Argument {} of {source}", argument.as_index() + 1)
+            }
         }
+    }
+
+    /// If the error is about an argument of a callable that must be mutable, tells it as what
+    /// it is: `callable` takes that argument as mutable, where `expecting` asks for a
+    /// callable that takes it by value, `by_default` if nothing else decided so.
+    pub fn callable_mismatch(
+        self,
+        expecting: &str,
+        callable: &str,
+        by_default: bool,
+    ) -> Option<String> {
+        let Self::FnTypeArg(argument) = self else {
+            return None;
+        };
+        let argument = argument.as_index() + 1;
+        Some(if by_default {
+            format!(
+                "{callable} takes its argument {argument} as mutable, but is used as taking it by value"
+            )
+        } else {
+            format!(
+                "{callable} takes its argument {argument} as mutable, but {expecting} expects a callable that takes it by value"
+            )
+        })
     }
 }
 
@@ -2075,6 +2107,17 @@ impl FormatWith<SourceTable> for CompilationError {
                 let subject = ctx.subject(&fmt_span(source_span));
                 let reason_name = fmt_span(reason_span);
                 use MutabilityMustBeWhat::*;
+                if *what == Mutable
+                    && let Some(message) =
+                        ctx.callable_mismatch(&fmt_span(source_span), &reason_name, *by_default)
+                {
+                    let hint = if *by_default {
+                        MUTABILITY_BY_DEFAULT_HINT
+                    } else {
+                        CALLABLE_ARGUMENT_HINT
+                    };
+                    return write!(f, "{message}: {hint}");
+                }
                 let what = match what {
                     Mutable => "mutable due to",
                     Constant => "constant due to",

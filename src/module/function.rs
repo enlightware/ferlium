@@ -122,7 +122,8 @@ pub struct LocalDecl<P: HirPhase = Unelaborated> {
     /// Clone dispatch used when initializing owned mutable-binding storage.
     #[new(default)]
     pub clone: Option<P::LocalClone>,
-    /// For the binding of a yielded accessor, the argument whose call is built within it.
+    /// For the binding of a place that an argument opens, the argument: its call is built
+    /// within the binding.
     #[new(default)]
     pub driven_argument: P::DrivenArgument,
     /// For a local holding a value under another view of its type, such as a match's condition

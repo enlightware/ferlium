@@ -13,6 +13,7 @@ use crate::{
     eval::{EvalCtx, EvalResult, PlaceResult, RuntimeError, ValOrMut},
     hir::value::{NativeValue, Value},
     place::{NativeMember, Place},
+    types::r#type::ArgumentId,
 };
 
 fn receiver_place(arg: &ValOrMut, ctx: &EvalCtx) -> Result<Place, RuntimeError> {
@@ -72,7 +73,7 @@ macro_rules! addressor {
                         parameters: vec![NativeParameter::$parameter(NativeLayout::of::<T>())],
                         result: NativeResult::Addressor {
                             pointee: NativeLayout::of::<M>(),
-                            root: 0,
+                            root: ArgumentId::RECEIVER,
                             mutable: $mutable,
                         },
                     },
@@ -161,7 +162,7 @@ macro_rules! addressor {
                         parameters: vec![NativeParameter::$parameter(NativeLayout::of::<T>())],
                         result: NativeResult::Addressor {
                             pointee: NativeLayout::of::<M>(),
-                            root: 0,
+                            root: ArgumentId::RECEIVER,
                             mutable: $mutable,
                         },
                     },
@@ -220,6 +221,7 @@ mod tests {
         compiler::error::RuntimeErrorKind,
         eval::EvalCtx,
         hir::value::NativeValueType,
+        module::id::Id,
         types::{effects::no_effects, r#type::CallResultConvention},
     };
 
@@ -245,7 +247,7 @@ mod tests {
         let mut signature = signature.clone();
         signature.result = NativeResult::Addressor {
             pointee: NativeLayout::of::<isize>(),
-            root: 0,
+            root: ArgumentId::RECEIVER,
             mutable: true,
         };
         assert_eq!(
@@ -274,7 +276,8 @@ mod tests {
         signature
             .parameters
             .push(NativeParameter::Shared(NativeLayout::of::<isize>()));
-        for root in [0, 1] {
+        for root in [ArgumentId::new(0), ArgumentId::new(1)] {
+            let other = 1 - root.as_index();
             definition.result_rooted_in = Some(root);
             signature.result = NativeResult::Addressor {
                 pointee: NativeLayout::of::<isize>(),
@@ -283,15 +286,12 @@ mod tests {
             };
             assert_eq!(
                 signature.validate(&definition),
-                Err(NativeContractError::ArgumentTransport {
-                    index: 1 - root as usize
-                })
+                Err(NativeContractError::ArgumentTransport { index: other })
             );
-            signature.parameters[1 - root as usize] =
+            signature.parameters[other] =
                 NativeParameter::Scalar(NativeLayout::of::<isize>(), NativeScalar::Int);
             signature.validate(&definition).unwrap();
-            signature.parameters[1 - root as usize] =
-                NativeParameter::Shared(NativeLayout::of::<isize>());
+            signature.parameters[other] = NativeParameter::Shared(NativeLayout::of::<isize>());
         }
     }
 

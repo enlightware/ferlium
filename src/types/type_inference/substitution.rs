@@ -7,13 +7,13 @@ use crate::{
     compiler::error::InternalCompilationError,
     format::FormatWith,
     hir::{self, FnInstData, dictionary::DictionaryReq, function::arg_convention_for_arg},
-    module::{LocalDecl, LocalStorage, ModuleEnv, PendingModuleFunction},
+    module::{LocalDecl, LocalStorage, ModuleEnv, PendingModuleFunction, SubscriptMemberKind},
     types::{
         effects::{EffType, EffectVar, EffectsInstSubst},
         mutability::{MutType, MutVar},
         r#type::{
-            CallImplType, FnType, SubscriptType, Type, TypeInstSubst, TypeKind, TypeLimitExceeded,
-            TypeVar,
+            CallImplType, CallResultConvention, FnType, SubscriptType, Type, TypeInstSubst,
+            TypeKind, TypeLimitExceeded, TypeVar,
         },
         type_scheme::PubTypeConstraint,
         type_substitution::{
@@ -310,17 +310,19 @@ impl UnifiedTypeInference {
             }
             SubscriptApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
+                app.mut_member = self.substitute_in_mut_type(app.mut_member);
+                debug_assert_passing_follows_callee(&app.arguments, &app.ty);
+                debug_assert!(
+                    result_follows_member(arena, node_id),
+                    "an access through a value gives its result as the member it takes does"
+                );
             }
             FieldAccess(access) => {
                 access.access_mode = self.substitute_in_mut_type(access.access_mode);
             }
             FunctionApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
-                // A call through a value passes each argument as its callee takes it, which is
-                // known now that types are solved.
-                for (argument, arg_ty) in app.arguments.iter_mut().zip(&app.ty.fn_ty.args) {
-                    argument.passing = arg_convention_for_arg(arg_ty);
-                }
+                debug_assert_passing_follows_callee(&app.arguments, &app.ty);
             }
             StaticApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
@@ -595,6 +597,35 @@ impl TypeSubstituer for NormalizeTypes<'_> {
     fn affects_type(&mut self, ty: Type) -> bool {
         self.0.substitution_affects_type(ty)
     }
+}
+
+/// A call through a value passes each argument as its callee takes it, which is set once modes
+/// are known, before types are published (`resolve_body_and_activate_value_constraints`).
+fn debug_assert_passing_follows_callee(arguments: &[hir::CallArgument], ty: &CallImplType) {
+    debug_assert!(
+        arguments
+            .iter()
+            .zip(&ty.fn_ty.args)
+            .all(|(argument, arg_ty)| argument.passing == arg_convention_for_arg(arg_ty)),
+        "a call through a value passes its arguments as its callee takes them"
+    );
+}
+
+/// Whether the subscript application `node` gives its result as the member that it takes does,
+/// which is set with its passing.
+fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
+    let hir::NodeKind::SubscriptApply(app) = &arena[node].kind else {
+        return false;
+    };
+    let subscript_ty = arena[app.subscript].ty.data();
+    let TypeKind::Subscript(subscript) = &*subscript_ty else {
+        return true;
+    };
+    SubscriptMemberKind::for_access(app.mut_member)
+        .and_then(|member| subscript.member(member))
+        .is_none_or(|member| {
+            app.ty.result_convention == CallResultConvention::Subscript(member.result_convention)
+        })
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ pub(crate) fn lower_pending_assignments(
     };
     let plan = plan.clone();
     #[cfg(debug_assertions)]
-    let expected_captures = captured_inputs(arena, &plan, &mut |ty| ty)
+    let expected_captures = captured_inputs(arena, &plan, &mut |ty| ty, locals)
         .into_iter()
         .filter(|id| {
             capture_needs_storage(&arena[*id], arena[*id].ty, |id| {
@@ -121,6 +121,15 @@ struct AssignmentLowering<'a> {
     expected_captures: FxHashSet<NodeId>,
 }
 
+/// How `binding`, the binding of a place, is used: one that an argument opens is used as
+/// that argument is taken.
+fn binding_mode(binding: &LocalDecl) -> MutType {
+    match binding.driven_argument {
+        Some(argument) => argument.mode,
+        None => binding.mut_ty,
+    }
+}
+
 fn argument_is_place(index: usize, passing: ArgConvention, mut_ty: MutType) -> bool {
     index == 0 || passing == ArgConvention::MutableRef || mut_ty.is_mutable()
 }
@@ -157,15 +166,25 @@ impl AssignmentLowering<'_> {
                 NodeKind::FieldAccess(node)
             }
             NodeKind::WithPlace(mut node) => {
+                let holds_value = self.holds_value(node.binding, node.place);
                 node.place = self.prepare(node.place);
+                if holds_value {
+                    let value = materialize(self.arena, node.place);
+                    self.capture_into(node.binding, value);
+                    return self.prepare(node.body);
+                }
                 node.body = self.prepare(node.body);
-                node.access = hir::PlaceAccess::Exclusive;
+                if self.is_written(node.binding) {
+                    node.access = hir::PlaceAccess::Exclusive;
+                }
                 NodeKind::WithPlace(node)
             }
             NodeKind::WithYielded(mut node) => {
                 node.accessor = self.prepare(node.accessor);
                 node.body = self.prepare(node.body);
-                node.access = hir::PlaceAccess::Exclusive;
+                if self.is_written(node.binding) {
+                    node.access = hir::PlaceAccess::Exclusive;
+                }
                 NodeKind::WithYielded(node)
             }
             NodeKind::StaticApply(mut node) if node.ty.result_convention.returns_borrow() => {
@@ -195,6 +214,40 @@ impl AssignmentLowering<'_> {
             _ => return self.capture(place),
         };
         self.rebuild(place, kind)
+    }
+
+    /// Whether the destination may write through `binding`: one that is only read names a
+    /// value that is retained already, and excludes no other access.
+    fn is_written(&self, binding: LocalDeclId) -> bool {
+        binding_mode(&self.locals[binding.as_index()]) != MutType::constant()
+    }
+
+    /// Whether `binding`, which `source` opens, is to hold the value that it gives: it is
+    /// only read, as what a call or an access goes through is, and that value is not
+    /// retained already. A binding that an argument opens is not of these: it is a place,
+    /// as `argument::place_arguments` left it.
+    fn holds_value(&self, binding: LocalDeclId, source: NodeId) -> bool {
+        let local = &self.locals[binding.as_index()];
+        let holds_value = local.driven_argument.is_none()
+            && local.mut_ty == MutType::constant()
+            && capture_needs_storage(&self.arena[source], self.arena[source].ty, |id| {
+                self.locals[id.as_index()].mut_ty
+            });
+        // Check the parallel evidence walk, before rebuilding nodes.
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !holds_value || self.expected_captures.contains(&source),
+            "assignment capture missing from evidence planning: {source:?}"
+        );
+        holds_value
+    }
+
+    /// Makes `binding` own `value`, taken before the right-hand side runs: what the
+    /// destination reads through the binding is the value that its place had here.
+    fn capture_into(&mut self, binding: LocalDeclId, value: NodeId) {
+        self.cleanup.push(binding);
+        let store = store_owned(self.arena, self.locals, binding, value);
+        self.prefix.push(store);
     }
 
     fn arguments(&mut self, arguments: &mut [hir::CallArgument], types: &[FnArgType]) {
@@ -228,7 +281,7 @@ impl AssignmentLowering<'_> {
             self.expected_captures.contains(&value),
             "assignment capture missing from evidence planning: {value:?}"
         );
-        let value = self.materialize(value);
+        let value = materialize(self.arena, value);
         let node = self.arena[value].clone();
         let mut local = LocalDecl::new(
             (ustr("$destination"), Location::new_synthesized()),
@@ -252,33 +305,6 @@ impl AssignmentLowering<'_> {
             no_effects(),
             node.span,
         ))
-    }
-
-    fn materialize(&mut self, value: NodeId) -> NodeId {
-        let kind = match self.arena[value].kind.clone() {
-            NodeKind::WithYielded(mut node) => {
-                node.body = self.materialize(node.body);
-                NodeKind::WithYielded(node)
-            }
-            NodeKind::WithPlace(mut node) => {
-                node.body = self.materialize(node.body);
-                NodeKind::WithPlace(node)
-            }
-            NodeKind::Block(mut block) => {
-                if let Some(tail) = block.body.last_mut() {
-                    *tail = self.materialize(*tail);
-                }
-                NodeKind::Block(block)
-            }
-            _ if hir::node_is_place_reference(self.arena, value) => {
-                NodeKind::CloneValue(hir::CloneValue {
-                    source: value,
-                    clone: PendingLocalClone::Unknown,
-                })
-            }
-            _ => return value,
-        };
-        self.rebuild(value, kind)
     }
 
     fn open(&mut self, destination: NodeId, binding: LocalDeclId, body: NodeId) -> NodeId {
@@ -327,9 +353,51 @@ impl AssignmentLowering<'_> {
     }
 }
 
+/// Makes the binding of a place, `binding`, own `value` instead, and gives the store of
+/// `value` into it. What ends the scope of the binding drops it.
+pub(crate) fn store_owned(
+    arena: &mut NodeArena,
+    locals: &mut [LocalDecl],
+    binding: LocalDeclId,
+    value: NodeId,
+) -> NodeId {
+    let local = &mut locals[binding.as_index()];
+    local.mut_ty = MutType::constant();
+    local.driven_argument = None;
+    local.set_owned_storage(PendingLocalDrop::Unknown);
+    let node = &arena[value];
+    let store = Node::new(
+        NodeKind::StoreLocal(hir::StoreLocal { value, id: binding }),
+        Type::unit(),
+        node.effects.clone(),
+        node.span,
+    );
+    arena.alloc(store)
+}
+
+/// Makes `value` give a value of its own: a place that it ends with is cloned, within what
+/// opens on the way to it.
+pub(crate) fn materialize(arena: &mut NodeArena, value: NodeId) -> NodeId {
+    let mut kind = arena[value].kind.clone();
+    if let Some(tail) = hir::tail_slot(&mut kind) {
+        *tail = materialize(arena, *tail);
+    } else if hir::node_is_place_reference(arena, value) {
+        kind = NodeKind::CloneValue(hir::CloneValue {
+            source: value,
+            clone: PendingLocalClone::Unknown,
+        });
+    } else {
+        return value;
+    }
+    let mut node = arena[value].clone();
+    node.kind = kind;
+    arena.alloc(node)
+}
+
 fn is_place_recipe(arena: &NodeArena, node: NodeId) -> bool {
     match &arena[node].kind {
-        NodeKind::WithYielded(_) => true,
+        // What binds a place for a destination is within the temporaries that it reads.
+        NodeKind::WithYielded(_) | NodeKind::WithPlace(_) => true,
         NodeKind::StaticApply(call) => call.ty.result_convention.returns_borrow(),
         NodeKind::TraitMethodApply(call) => call.ty.result_convention.returns_borrow(),
         NodeKind::FunctionApply(call) => call.ty.result_convention.returns_borrow(),
@@ -347,27 +415,40 @@ pub(crate) fn captured_inputs(
     arena: &NodeArena,
     plan: &PendingAssignment,
     resolve_mut: &mut impl FnMut(MutType) -> MutType,
+    locals: &[LocalDecl],
 ) -> Vec<NodeId> {
     fn walk(
         arena: &NodeArena,
         node: NodeId,
         resolve: &mut impl FnMut(MutType) -> MutType,
+        locals: &[LocalDecl],
         out: &mut Vec<NodeId>,
     ) {
         let arguments = match &arena[node].kind {
             NodeKind::LoadLocal(_) => return,
-            NodeKind::Project(p) => return walk(arena, p.value, resolve, out),
-            NodeKind::FieldAccess(p) => return walk(arena, p.value, resolve, out),
-            NodeKind::WithPlace(p) => {
-                walk(arena, p.place, resolve, out);
-                return walk(arena, p.body, resolve, out);
+            NodeKind::Project(p) => return walk(arena, p.value, resolve, locals, out),
+            NodeKind::FieldAccess(p) => return walk(arena, p.value, resolve, locals, out),
+            NodeKind::WithPlace(with) => {
+                walk(arena, with.place, resolve, locals, out);
+                // What a call or an access goes through is only read.
+                let local = &locals[with.binding.as_index()];
+                if local.driven_argument.is_none() && resolve(local.mut_ty) == MutType::constant() {
+                    out.push(with.place);
+                }
+                return walk(arena, with.body, resolve, locals, out);
             }
-            NodeKind::WithYielded(p) => {
-                walk(arena, p.accessor, resolve, out);
-                return walk(arena, p.body, resolve, out);
+            NodeKind::WithYielded(with) => {
+                walk(arena, with.accessor, resolve, locals, out);
+                return walk(arena, with.body, resolve, locals, out);
+            }
+            // Its mode is not known yet: once it is, the argument is placed, and what it
+            // then reads is asked for there.
+            NodeKind::PendingArgument(argument) => {
+                walk(arena, argument.chain, resolve, locals, out);
+                return walk(arena, argument.body, resolve, locals, out);
             }
             NodeKind::Block(block) if is_place_recipe(arena, node) => {
-                return walk(arena, block.tail_node().unwrap(), resolve, out);
+                return walk(arena, block.tail_node().unwrap(), resolve, locals, out);
             }
             NodeKind::StaticApply(app) if app.ty.result_convention.returns_borrow() => {
                 (&app.arguments, &app.ty.fn_ty.args)
@@ -390,7 +471,7 @@ pub(crate) fn captured_inputs(
         };
         for (index, (argument, ty)) in arguments.0.iter().zip(arguments.1).enumerate() {
             if argument_is_place(index, argument.passing, resolve(ty.mut_ty)) {
-                walk(arena, argument.value, resolve, out);
+                walk(arena, argument.value, resolve, locals, out);
             } else {
                 out.push(argument.value);
             }
@@ -399,7 +480,7 @@ pub(crate) fn captured_inputs(
     let mut result = Vec::new();
     match plan {
         PendingAssignment::Update { destination, .. } => {
-            walk(arena, *destination, resolve_mut, &mut result)
+            walk(arena, *destination, resolve_mut, locals, &mut result)
         }
         PendingAssignment::DivergingInputs {
             callee,
@@ -409,7 +490,7 @@ pub(crate) fn captured_inputs(
             result.extend(callee);
             for (index, (argument, ty)) in arguments.iter().zip(argument_types).enumerate() {
                 if argument_is_place(index, ArgConvention::Let, resolve_mut(ty.mut_ty)) {
-                    walk(arena, *argument, resolve_mut, &mut result);
+                    walk(arena, *argument, resolve_mut, locals, &mut result);
                 } else {
                     result.push(*argument);
                 }

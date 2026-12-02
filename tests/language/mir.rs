@@ -1673,7 +1673,7 @@ fn symbolic_subscripts_render_fully_qualified_names() {
     let out = session.emit_mir(
         r#"
         subscript cell(slot: &mut int) -> int { ref mut { slot } }
-        fn use_named(accessor) { let mut slot = 1; slot->[accessor] }
+        fn use_named(accessor: subscript(&mut _) -> _ ref) { let mut slot = 1; slot->[accessor] }
         fn use_projection(value) { value.x }
         (use_named(cell), use_projection({ x: 1 }))
         "#,

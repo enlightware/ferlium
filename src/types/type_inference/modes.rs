@@ -52,12 +52,30 @@ impl Dependencies {
         self.decides(b, a);
     }
 
-    /// The modes that `from` can decide, through anything.
-    fn reach(&self, from: MutVar) -> FxHashSet<MutVar> {
-        let mut seen = FxHashSet::default();
+    /// A relation between `nodes`. One that waits for `mode` relates nothing before that mode is
+    /// known, so until then only that mode can decide what it holds.
+    fn relate(&mut self, mode: Option<MutVar>, nodes: Vec<Node>) {
+        let waiting = self.waiting();
+        match mode {
+            Some(mode) => {
+                self.decides(Node::Mode(mode), waiting);
+                for node in nodes {
+                    self.decides(waiting, node);
+                }
+            }
+            None => {
+                for node in nodes {
+                    self.tie(node, waiting);
+                }
+            }
+        }
+    }
+
+    /// The modes that `mode` can decide.
+    fn decided_by(&self, mode: MutVar) -> FxHashSet<MutVar> {
+        let mut seen = FxHashSet::from_iter([Node::Mode(mode)]);
+        let mut queue = VecDeque::from([Node::Mode(mode)]);
         let mut modes = FxHashSet::default();
-        let mut queue = VecDeque::from([Node::Mode(from)]);
-        seen.insert(Node::Mode(from));
         while let Some(node) = queue.pop_front() {
             for next in self.decides.get(&node).into_iter().flatten() {
                 if seen.insert(*next) {
@@ -72,7 +90,31 @@ impl Dependencies {
     }
 }
 
+/// The type and mode variables that `constraint` holds.
+fn constraint_nodes(constraint: &PubTypeConstraint) -> impl Iterator<Item = Node> {
+    let mut ty_vars = FxHashSet::default();
+    let mut mut_vars = FxHashSet::default();
+    let mut effect_vars = FxHashSet::default();
+    constraint.visit(&mut AllVarsCollector {
+        ty_vars: &mut ty_vars,
+        mut_vars: &mut mut_vars,
+        effect_vars: &mut effect_vars,
+    });
+    ty_vars
+        .into_iter()
+        .map(Node::Type)
+        .chain(mut_vars.into_iter().map(Node::Mode))
+}
+
 impl UnifiedTypeInference {
+    /// The mode variable that stands for `mode`, if it is open.
+    fn open_root(&mut self, mode: MutVar) -> Option<MutVar> {
+        match self.normalize_mut_type(MutType::Variable(mode)) {
+            MutType::Variable(mode) => Some(mode),
+            MutType::Resolved(_) => None,
+        }
+    }
+
     /// The variables of `tys` that are not known yet.
     fn unknowns(&mut self, tys: &[Type]) -> Result<Vec<Node>, InternalCompilationError> {
         let mut ty_vars = FxHashSet::default();
@@ -93,8 +135,21 @@ impl UnifiedTypeInference {
             .collect())
     }
 
+    /// What a relation between two types ties together: nothing once they are one type.
+    fn unknowns_between(
+        &mut self,
+        a: Type,
+        b: Type,
+    ) -> Result<Vec<Node>, InternalCompilationError> {
+        if self.normalize_type(a)? == self.normalize_type(b)? {
+            return Ok(Vec::new());
+        }
+        self.unknowns(&[a, b])
+    }
+
     /// Makes by value the open modes that nothing waiting can decide, and returns whether any
-    /// was. To call when solving has nothing left to do.
+    /// was: it returns false only once no mode is open. To call when solving has nothing left
+    /// to do.
     ///
     /// A mode waits for the modes that can decide it. Modes that can only decide each other are
     /// by value together.
@@ -126,22 +181,19 @@ impl UnifiedTypeInference {
             .map(|bound| (bound.lower, bound.upper))
             .collect::<Vec<_>>();
         for (lower, upper) in bounds {
-            let waiting = dependencies.waiting();
-            for node in self.unknowns(&[lower, upper])? {
-                dependencies.tie(node, waiting);
-            }
+            dependencies.relate(None, self.unknowns_between(lower, upper)?);
         }
         // The inputs of a trait application decide its outputs; any other requirement relates
         // all that it holds.
         self.normalize_remaining_constraints()?;
         for constraint in self.remaining_constraints().to_vec() {
-            let waiting = dependencies.waiting();
             match &constraint {
                 PubTypeConstraint::HaveTrait {
                     input_tys,
                     output_tys,
                     ..
                 } => {
+                    let waiting = dependencies.waiting();
                     for node in self.unknowns(input_tys)? {
                         dependencies.decides(node, waiting);
                     }
@@ -149,80 +201,42 @@ impl UnifiedTypeInference {
                         dependencies.decides(waiting, node);
                     }
                 }
-                _ => {
-                    let mut ty_vars = FxHashSet::default();
-                    let mut mut_vars = FxHashSet::default();
-                    let mut effect_vars = FxHashSet::default();
-                    constraint.visit(&mut AllVarsCollector {
-                        ty_vars: &mut ty_vars,
-                        mut_vars: &mut mut_vars,
-                        effect_vars: &mut effect_vars,
-                    });
-                    for node in ty_vars
-                        .into_iter()
-                        .map(Node::Type)
-                        .chain(mut_vars.into_iter().map(Node::Mode))
-                    {
-                        dependencies.tie(node, waiting);
-                    }
-                }
+                _ => dependencies.relate(None, constraint_nodes(&constraint).collect()),
             }
         }
         // A write-back relates two types once its mode is known.
         for (mode, current, expected) in self.waiting_write_backs() {
-            let waiting = dependencies.waiting();
-            if let MutType::Variable(mode) = self.normalize_mut_type(MutType::Variable(mode)) {
-                dependencies.decides(Node::Mode(mode), waiting);
-            }
-            for node in self.unknowns(&[current, expected])? {
-                dependencies.tie(node, waiting);
-            }
+            let mode = self.open_root(mode);
+            dependencies.relate(mode, self.unknowns_between(current, expected)?);
         }
 
-        // A requirement that waits for a mode relates what it holds once the mode is known.
-        for (mode, constraint) in self.requirements_waiting_for_modes()? {
-            let waiting = dependencies.waiting();
-            if let MutType::Variable(mode) = self.normalize_mut_type(MutType::Variable(mode)) {
-                dependencies.decides(Node::Mode(mode), waiting);
+        // A constraint that waits for a mode relates what it holds once the mode is known.
+        for (mode, tys, requirements) in self.constraints_waiting_for_modes() {
+            let mode = self.open_root(mode);
+            let mut nodes = self.unknowns(&tys)?;
+            for requirement in requirements {
+                nodes.extend(constraint_nodes(
+                    &self.substitute_in_constraint(&requirement)?,
+                ));
             }
-            let mut ty_vars = FxHashSet::default();
-            let mut mut_vars = FxHashSet::default();
-            let mut effect_vars = FxHashSet::default();
-            constraint.visit(&mut AllVarsCollector {
-                ty_vars: &mut ty_vars,
-                mut_vars: &mut mut_vars,
-                effect_vars: &mut effect_vars,
-            });
-            for node in ty_vars
-                .into_iter()
-                .map(Node::Type)
-                .chain(mut_vars.into_iter().map(Node::Mode))
-            {
-                dependencies.tie(node, waiting);
-            }
+            dependencies.relate(mode, nodes);
         }
 
-        let open_set = open.iter().copied().collect::<FxHashSet<_>>();
-        let reach = open
+        // A mode waits for those that can decide it, unless it can decide them too.
+        let decides = open
             .iter()
-            .map(|mode| {
-                let mut reached = dependencies.reach(*mode);
-                reached.retain(|other| open_set.contains(other));
-                (*mode, reached)
-            })
+            .map(|mode| (*mode, dependencies.decided_by(*mode)))
             .collect::<FxHashMap<_, _>>();
+        let waits_for = |mode: MutVar, other: MutVar| {
+            decides[&other].contains(&mode) && !decides[&mode].contains(&other)
+        };
         let eligible = open
             .iter()
             .copied()
-            .filter(|mode| {
-                open.iter().all(|other| {
-                    other == mode || !reach[other].contains(mode) || reach[mode].contains(other)
-                })
-            })
+            .filter(|mode| !open.iter().any(|other| waits_for(*mode, *other)))
             .collect::<Vec<_>>();
-        if eligible.is_empty() {
-            return Ok(false);
-        }
+        // Deciding is transitive, so waiting is too, and has no circle.
+        assert!(!eligible.is_empty(), "some open mode waits for no other");
         for mode in eligible {
             self.default_mode(mode);
         }

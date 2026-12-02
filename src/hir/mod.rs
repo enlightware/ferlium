@@ -1,6 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod argument;
 pub(crate) mod assignment;
 pub(crate) mod borrow_checker;
 pub(crate) mod dictionary;
@@ -60,7 +61,7 @@ use crate::{
         mutability::MutType,
         never::Never,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
-        r#type::{CallImplType, FnArgType, Type, TypeVar},
+        r#type::{ArgumentId, CallImplType, FnArgType, Type, TypeVar},
         type_like::{
             CastableToType, TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place,
         },
@@ -72,6 +73,7 @@ use crate::{
 /// A phase of HIR compilation.
 pub trait HirPhase: Sized + fmt::Debug + Clone {
     type PendingAssignment: HirPayload<Self>;
+    type PendingArgument: HirPayload<Self>;
     type FieldAccess: HirPayload<Self>;
     type TraitMethodApplication: HirPayload<Self>;
     type GetTraitMethod: HirPayload<Self>;
@@ -89,8 +91,11 @@ pub trait HirPhase: Sized + fmt::Debug + Clone {
     type CallArgConvention: fmt::Debug + Clone + Copy + CallArgConventionMetadata;
     /// Deferred local-storage payload carried by local declarations in this phase.
     type DeferredLocalStorage: fmt::Debug + Clone + Copy;
-    /// The argument whose call is built within a yielded binding's accessor, carried by local
-    /// declarations until elaboration knows whether that accessor yields.
+    /// Which member a subscript application takes: before elaboration, the access asked of
+    /// the subscript, which tells it once types are solved.
+    type SubscriptMember: fmt::Debug + Clone + Copy;
+    /// The argument that a binding of a place is opened for, carried by local declarations
+    /// until elaboration knows whether what opens the binding is an accessor that yields.
     type DrivenArgument: fmt::Debug + Clone + Copy + Default;
     /// The value that a local holds under another view of its type, carried by local declarations
     /// until elaboration has checked their representations.
@@ -107,6 +112,7 @@ pub struct Elaborated;
 
 impl HirPhase for Unelaborated {
     type PendingAssignment = B<PendingAssignment>;
+    type PendingArgument = B<PendingArgument>;
     type FieldAccess = FieldAccess<Self>;
     type TraitMethodApplication = B<TraitMethodApplication<Self>>;
     type GetTraitMethod = B<GetTraitMethod>;
@@ -118,12 +124,14 @@ impl HirPhase for Unelaborated {
     type TakeLocalValueMode = PendingTakeLocalValueMode;
     type CallArgConvention = ArgConvention;
     type DeferredLocalStorage = DeferredLocalStorage;
+    type SubscriptMember = MutType;
     type DrivenArgument = Option<DrivenArgument>;
     type ViewedValue = Option<UNodeId>;
 }
 
 impl HirPhase for Elaborated {
     type PendingAssignment = Never;
+    type PendingArgument = Never;
     type FieldAccess = Never;
     type TraitMethodApplication = Never;
     type GetTraitMethod = Never;
@@ -135,6 +143,7 @@ impl HirPhase for Elaborated {
     type TakeLocalValueMode = ResolvedTakeLocalValueMode;
     type CallArgConvention = ArgConvention;
     type DeferredLocalStorage = Never;
+    type SubscriptMember = bool;
     type DrivenArgument = ();
     type ViewedValue = ();
 }
@@ -145,6 +154,12 @@ pub type NodeId<P = Unelaborated> = Idx<Node<P>>;
 define_id_type!(
     /// A unique loop identifier within a function.
     LoopId
+);
+
+define_id_type!(
+    /// A unique identifier, within a function, of a call that is built within what binds the
+    /// places of its arguments.
+    DrivenCallId
 );
 
 /// A compact ordered list of HIR node IDs.
@@ -193,6 +208,13 @@ pub(crate) fn node_is_place_reference(arena: &NodeArena, node_id: NodeId) -> boo
         TraitMethodApply(app) => app.ty.returns_place(),
         CallDictionaryFunction(call) => call.ty.returns_place(),
         WithPlace(node) => node_is_place_reference(arena, node.body),
+        // As what it becomes if its chain stays open around its body.
+        PendingArgument(argument) => {
+            argument
+                .openers(arena)
+                .all(|opener| matches!(arena[opener].kind, WithPlace(_)))
+                && node_is_place_reference(arena, argument.body)
+        }
         Block(block) => block
             .tail_node()
             .is_some_and(|node| node_is_place_reference(arena, node)),
@@ -218,10 +240,28 @@ pub(crate) fn node_may_be_place_reference(arena: &NodeArena, node_id: NodeId) ->
             receiver_may_be_place && node_may_be_place_reference(arena, with.body)
         }
         WithPlace(node) => node_may_be_place_reference(arena, node.body),
+        // If it is taken by value, its chain closes before its body.
+        PendingArgument(argument) => node_may_be_place_reference(arena, argument.body),
         Block(block) => block
             .tail_node()
             .is_some_and(|node| node_may_be_place_reference(arena, node)),
         _ => node_is_place_reference(arena, node_id),
+    }
+}
+
+/// The type of the call that an elaborated node makes last, if it ends with one: that of the
+/// member which an accessor calls once it has evaluated its arguments.
+pub(crate) fn elaborated_final_call(arena: &ENodeArena, node_id: ENodeId) -> Option<&CallImplType> {
+    match &arena[node_id].kind {
+        NodeKind::FunctionApply(app) => Some(&app.ty),
+        NodeKind::SubscriptApply(app) => Some(&app.ty),
+        NodeKind::StaticApply(app) => Some(&app.ty),
+        NodeKind::CallDictionaryFunction(call) => Some(&call.ty),
+        NodeKind::WithPlace(node) => elaborated_final_call(arena, node.body),
+        NodeKind::Block(block) => block
+            .tail_node()
+            .and_then(|node| elaborated_final_call(arena, node)),
+        _ => None,
     }
 }
 
@@ -796,7 +836,9 @@ pub struct FunctionApplication<P: HirPhase = Unelaborated> {
 #[derive(Debug, Clone)]
 pub struct SubscriptApplication<P: HirPhase = Unelaborated> {
     pub subscript: NodeId<P>,
-    pub mut_member: bool,
+    /// Whether the `mut` member is applied: before elaboration, the access asked of the
+    /// subscript, which tells it once types are solved.
+    pub mut_member: P::SubscriptMember,
     pub arguments: Vec<CallArgument<P>>,
     pub ty: CallImplType,
 }
@@ -951,15 +993,15 @@ pub struct Case<P: HirPhase = Unelaborated> {
     pub default: NodeId<P>,
 }
 
-/// An argument of a call that is built within the accessors of that argument's access chain.
-/// A yielded one among them stays suspended around the call, which may hold only one such
-/// argument if one of them is mutable.
+/// An argument of a call that is built within what binds that argument's place: the
+/// accessors of its access chain, and its place where it is bound before the call. An
+/// accessor that yields among them stays suspended around the call, which may hold only one
+/// such argument if one of them is mutable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrivenArgument {
-    /// The call, distinct from the other calls of its function.
-    pub call: u32,
+    pub call: DrivenCallId,
     /// The argument's position in the call.
-    pub index: usize,
+    pub index: ArgumentId,
     /// How the argument is passed, which is known for sure only once types are solved.
     pub mode: MutType,
     pub span: Location,
@@ -991,6 +1033,86 @@ pub struct WithPlace<P: HirPhase = Unelaborated> {
     pub binding: LocalDeclId,
     pub body: NodeId<P>,
     pub access: PlaceAccess,
+}
+
+/// An argument of an access through a subscript whose mode is not known where the access is
+/// built. Its access chain is built apart from what uses it, and `argument::place_arguments`
+/// puts the two together once the mode is known: the chain stays open around `body` if the
+/// argument is taken as a mutable place, and ends with a read before `body` if it is taken
+/// by value.
+#[derive(Debug, Clone)]
+pub struct PendingArgument {
+    /// The access chain: what it opens, around `place`.
+    pub chain: UNodeId,
+    /// The place that the chain gives, innermost in `chain`.
+    pub place: UNodeId,
+    /// What `body` uses the argument through. Its mutability is the mode of the argument.
+    pub binding: LocalDeclId,
+    /// What is left of the access, and what uses it.
+    pub body: UNodeId,
+    /// The values that are held while a slide of the chain that may fail runs, if the chain
+    /// stays open around `body`: their `Value` is needed then, to drop them if it fails.
+    pub held: Vec<UNodeId>,
+    /// The same for the chains of other arguments, named by their bindings, that are open
+    /// where `place` is: values of `body` that are held while one of their slides runs, if
+    /// that chain and this one both stay open.
+    pub held_within: Vec<(LocalDeclId, UNodeId)>,
+}
+
+impl PendingArgument {
+    /// The nodes that bind a place on the way to the place of the argument, outermost first.
+    /// An argument that is still pending on that way, as one of an access that the chain
+    /// goes through, binds nothing yet.
+    pub(crate) fn openers<'a>(
+        &'a self,
+        arena: &'a UNodeArena,
+    ) -> impl Iterator<Item = UNodeId> + 'a {
+        std::iter::successors(Some(self.chain), |node| {
+            (*node != self.place).then(|| {
+                tail_child(arena, *node).expect("what an access chain opens is around its place")
+            })
+        })
+        .take_while(|node| *node != self.place)
+        .filter(|node| {
+            matches!(
+                arena[*node].kind,
+                NodeKind::WithPlace(_) | NodeKind::WithYielded(_)
+            )
+        })
+    }
+}
+
+/// The child of `node` whose result is the result of `node`, if there is one: the body of
+/// what binds a place for it, the tail of a block, or what uses an argument whose mode is not
+/// known yet.
+pub(crate) fn tail_child(arena: &UNodeArena, node: UNodeId) -> Option<UNodeId> {
+    match &arena[node].kind {
+        NodeKind::WithPlace(with) => Some(with.body),
+        NodeKind::WithYielded(with) => Some(with.body),
+        NodeKind::Block(block) => block.tail_node(),
+        NodeKind::PendingArgument(argument) => Some(argument.body),
+        _ => None,
+    }
+}
+
+/// Where `tail_child` is in `kind`, to replace it.
+pub(crate) fn tail_slot(kind: &mut NodeKind) -> Option<&mut UNodeId> {
+    match kind {
+        NodeKind::WithPlace(with) => Some(&mut with.body),
+        NodeKind::WithYielded(with) => Some(&mut with.body),
+        NodeKind::Block(block) => block.body.last_mut(),
+        NodeKind::PendingArgument(argument) => Some(&mut argument.body),
+        _ => None,
+    }
+}
+
+/// The node that gives the result of `node`, following `tail_child`.
+pub(crate) fn result_tail(arena: &UNodeArena, node: UNodeId) -> UNodeId {
+    let mut node = node;
+    while let Some(child) = tail_child(arena, node) {
+        node = child;
+    }
+    node
 }
 
 /// The kind-specific part of the expression-based execution tree
@@ -1033,6 +1155,8 @@ pub enum NodeKind<P: HirPhase = Unelaborated> {
     Assign(Assignment<P>),
     /// Defer assignment preparation until inference resolves accessor argument passing.
     PendingAssignment(P::PendingAssignment),
+    /// Defer where the access chain of an argument opens and closes until its mode is known.
+    PendingArgument(P::PendingArgument),
     /// Materialize a value as an owned result, using the cheapest valid copy mode.
     CloneValue(CloneValue<P>),
     /// Conditionally drop the value stored at `target`.
@@ -1184,6 +1308,7 @@ impl<P: HirPhase> NodeKind<P> {
             Tuple(nodes) | Record(nodes) | Array(nodes) => nodes.iter().copied().collect(),
             Assign(a) => smallvec![a.place, a.value],
             PendingAssignment(plan) => plan.child_node_ids(),
+            PendingArgument(argument) => argument.child_node_ids(),
             Project(node) => smallvec![node.value],
             FieldAccess(node) => node.child_node_ids(),
             Variant(node) => smallvec![node.payload],
@@ -1279,6 +1404,33 @@ impl HirPayload<Unelaborated> for B<PendingAssignment> {
         self.children()
             .into_iter()
             .find_map(|child| type_at(arena, child, pos))
+    }
+}
+
+impl HirPayload<Unelaborated> for B<PendingArgument> {
+    fn child_node_ids(&self) -> SVec4<UNodeId> {
+        smallvec::smallvec![self.chain, self.body]
+    }
+
+    fn format_ind(
+        &self,
+        arena: &UNodeArena,
+        f: &mut fmt::Formatter,
+        locals: &[LocalDecl],
+        env: &ModuleEnv<'_>,
+        spacing: usize,
+        indent: usize,
+        indent_str: &str,
+    ) -> fmt::Result {
+        writeln!(f, "{indent_str}pending argument")?;
+        format_ind(arena, self.chain, f, locals, env, spacing, indent + 1)?;
+        let name = locals[self.binding.as_index()].name.0;
+        writeln!(f, "{indent_str}as {name}#{} in", self.binding.as_index())?;
+        format_ind(arena, self.body, f, locals, env, spacing, indent + 1)
+    }
+
+    fn type_at(&self, arena: &UNodeArena, pos: usize) -> Option<Type> {
+        type_at(arena, self.chain, pos).or_else(|| type_at(arena, self.body, pos))
     }
 }
 
@@ -1850,6 +2002,9 @@ impl<P: HirPhase> Node<P> {
             PendingAssignment(plan) => {
                 plan.format_ind(arena, f, locals, env, spacing, indent, &indent_str)?
             }
+            PendingArgument(argument) => {
+                argument.format_ind(arena, f, locals, env, spacing, indent, &indent_str)?
+            }
             Tuple(nodes) => {
                 writeln!(f, "{indent_str}build tuple (")?;
                 for &node in nodes.iter() {
@@ -2133,6 +2288,11 @@ impl<P: HirPhase> Node<P> {
                     return Some(ty);
                 }
             }
+            PendingArgument(argument) => {
+                if let Some(ty) = argument.type_at(arena, pos) {
+                    return Some(ty);
+                }
+            }
             Variant(node) => {
                 if let Some(ty) = type_at(arena, node.payload, pos) {
                     return Some(ty);
@@ -2292,6 +2452,10 @@ impl Node {
                         self.unbound_ty_vars_in_ty(&arg.ty, result, ignore);
                     }
                 }
+            }
+            PendingArgument(argument) => {
+                unbound_ty_vars(arena, argument.chain, result, ignore);
+                unbound_ty_vars(arena, argument.body, result, ignore);
             }
             Tuple(nodes) => nodes
                 .iter()

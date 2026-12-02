@@ -3683,7 +3683,7 @@ fn solve_types(
             let descr = pending_functions
                 .get_mut(&function_id)
                 .expect("expected pending function body");
-            ty_inf.resolve_local_storage_and_activate_value_constraints(
+            ty_inf.resolve_body_and_activate_value_constraints(
                 &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
@@ -3750,8 +3750,8 @@ where
             &mut pending_functions,
         );
         elaborate_generated_functions(output, others, &mut pending_functions, generated)?;
-        // Publication can reveal product layouts that were unknown during
-        // the pre-defaulting ownership pass. Activate their evidence now.
+        // Publication decides the modes and can reveal product layouts that were unknown
+        // during the pre-defaulting pass: resolve the bodies and activate their evidence now.
         let module_env = ModuleEnv::new(output, others);
         for (id, owner) in local_fns.iter().zip(&owners) {
             let mut ty_inf = ty_inf.constraint_owner_scope(*owner);
@@ -3759,7 +3759,7 @@ where
                 let descr = pending_functions
                     .get_mut(&function_id)
                     .expect("pending function body");
-                ty_inf.resolve_local_storage_and_activate_value_constraints(
+                ty_inf.resolve_body_and_activate_value_constraints(
                     &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,
@@ -4616,8 +4616,8 @@ fn determine_function_types(
             pending_functions,
         );
         elaborate_generated_functions(output, others, pending_functions, generated)?;
-        // Publication can reveal product layouts that were unknown during
-        // the pre-defaulting ownership pass. Activate their evidence now.
+        // Publication decides the modes and can reveal product layouts that were unknown
+        // during the pre-defaulting pass: resolve the bodies and activate their evidence now.
         let module_env = ModuleEnv::new(output, others);
         for (id, owner) in local_fns.iter().zip(owners) {
             let mut ty_inf = ty_inf.constraint_owner_scope(*owner);
@@ -4625,7 +4625,7 @@ fn determine_function_types(
                 let descr = pending_functions
                     .get_mut(&function_id)
                     .expect("pending function body");
-                ty_inf.resolve_local_storage_and_activate_value_constraints(
+                ty_inf.resolve_body_and_activate_value_constraints(
                     &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,

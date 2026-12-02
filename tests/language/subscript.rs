@@ -2773,7 +2773,7 @@ fn first_class_addressor_subscript_parameter_is_inferred_and_adapted_to_yielded_
             }
         }
 
-        fn read(slot) -> int {
+        fn read(slot: subscript(&mut _) -> _ ref) -> int {
             let mut values = [9];
             values->[slot]
         }
@@ -2797,7 +2797,7 @@ fn first_class_yielded_subscript_parameter_is_inferred_and_runs_epilogue() {
             }
         }
 
-        fn bump(accessor) -> int {
+        fn bump(accessor: subscript(&mut _) -> _ mut) -> int {
             let mut slot = 5;
             slot->[accessor] += 7;
             slot
@@ -2825,7 +2825,7 @@ fn first_class_yielded_subscript_parameter_takes_a_scalar_argument() {
         }
 
         #[inline(never)]
-        fn bump(accessor, k: int) -> int {
+        fn bump(accessor: subscript(&mut _, _) -> _ mut, k: int) -> int {
             let mut values = [5, 6];
             values->[accessor](k) += 7;
             values->[accessor](k * 0) += 100;
@@ -2849,7 +2849,7 @@ fn first_class_addressor_subscript_parameter_assignment_is_inferred() {
             }
         }
 
-        fn set_first(slot) -> int {
+        fn set_first(slot: subscript(&mut _) -> _ mut) -> int {
             let mut values = [5];
             values->[slot] = 8;
             values[0]
@@ -2878,7 +2878,12 @@ fn first_class_subscript_parameters_can_be_chosen_before_mutation() {
             }
         }
 
-        fn bump_chosen(values: &mut [int], left, right, use_left) {
+        fn bump_chosen(
+            values: &mut [int],
+            left: subscript(&mut _) -> _ mut,
+            right: subscript(&mut _) -> _ mut,
+            use_left,
+        ) {
             if use_left {
                 values->[left] += 1
             } else {
@@ -2908,7 +2913,7 @@ fn first_class_yielded_subscript_parameter_assignment_is_inferred() {
             }
         }
 
-        fn set_cell(accessor, log: &mut int) -> int {
+        fn set_cell(accessor: subscript(&mut int, &mut int) -> int mut, log: &mut int) -> int {
             let mut slot = 5;
             slot->[accessor](log) = 8;
             slot + log
@@ -2936,7 +2941,7 @@ fn first_class_yielded_subscript_parameter_extra_mut_arg_is_inferred() {
             }
         }
 
-        fn bump(accessor, log: &mut int) -> int {
+        fn bump(accessor: subscript(&mut int, &mut int) -> int mut, log: &mut int) -> int {
             let mut slot = 5;
             slot->[accessor](log) += 7;
             slot + log
@@ -5827,7 +5832,7 @@ fn mutable_subscript_result_cannot_widen_stored_callback() {
                 slot = 1;
             }
         }
-        fn replace_with(accessor, slot: &mut int) {
+        fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut int) {
             slot->[accessor] = answer;
         }
         let mut slot = 0;
@@ -5852,7 +5857,7 @@ fn mutable_subscript_result_preserves_callback_effects() {
         subscript cell(slot: &mut Slot) -> Pure {
             ref mut { slot.0 }
         }
-        fn replace_with(accessor, slot: &mut Slot) {
+        fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut Slot) {
             slot->[accessor] = fail;
         }
         let mut slot = Slot(answer);
@@ -5877,7 +5882,7 @@ fn subscript_result_widening_can_discard_mutable_access() {
         subscript cell(slot: &mut Slot) -> Pure {
             ref mut { slot.0 }
         }
-        fn read_with(accessor, slot: &mut Slot) -> Fallible {
+        fn read_with(accessor: subscript(&mut _) -> _ ref, slot: &mut Slot) -> Fallible {
             slot->[accessor]
         }
         let mut slot = Slot(answer);
@@ -5894,7 +5899,7 @@ fn subscript_result_widening_can_discard_mutable_access() {
                 slot = 1;
             }
         }
-        fn read_with(accessor, slot: &mut int) -> () -> int {
+        fn read_with(accessor: subscript(&mut _) -> _ ref, slot: &mut int) -> () -> int {
             slot->[accessor]
         }
         let mut slot = 0;
@@ -5918,7 +5923,7 @@ fn mutable_subscript_result_replaces_matching_callback_types() {
                  fn answer() -> int {{ 42 }}
                  fn replacement() -> int {{ 43 }}
                  subscript cell(slot: &mut Slot) -> Pure {{ {body} }}
-                 fn replace_with(accessor, slot: &mut Slot) {{
+                 fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut Slot) {{
                      slot->[accessor] = replacement;
                  }}
                  let mut slot = Slot(answer);
@@ -5948,12 +5953,12 @@ fn first_class_subscript_value_passes_captured_hidden_evidence() {
                 }
             }
 
-            fn read_with(accessor) -> int {
+            fn read_with(accessor: subscript(&mut _) -> _ ref) -> int {
                 let mut number = 5;
                 number->[accessor]
             }
 
-            fn write_with(accessor) -> int {
+            fn write_with(accessor: subscript(&mut _) -> _ mut) -> int {
                 let mut number = 5;
                 number->[accessor] = 8;
                 number
@@ -7438,7 +7443,9 @@ fn a_recursive_subscript_with_a_callback_of_other_effects_keeps_them() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_subscript_value_of_a_recursive_group_keeps_the_effects_of_its_use() {
     let escaping = indoc! {r#"
-        fn through(slot: &mut int, s, f, n: int) -> int { slot->[s](f, n) }
+        fn through(slot: &mut int, s: subscript(&mut _, _, _) -> _ ref, f, n: int) -> int {
+            slot->[s](f, n)
+        }
         subscript cell<! E1>(slot: &mut int, f1: (int) -> int ! E1, n: int) -> int {
             ref {
                 let local = if n > 0 {

@@ -32,7 +32,7 @@ use crate::{
     },
     hir::{NodeArena, value::LiteralValue},
     internal_compilation_error,
-    module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId},
+    module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId, id::Id},
     parser::location::Location,
     std::{
         core_traits_names::{FROM_ITERATOR_TRAIT_NAME, REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
@@ -48,8 +48,8 @@ use crate::{
         recursive_equation::{RecursiveEquationError, try_intern_recursive_equation},
         trait_solver::{ConstraintAssumptions, DeclaredFieldUse, TraitSolver, output_effect_fits},
         r#type::{
-            FnArgType, FnType, SubscriptMemberType, SubscriptResultConvention, SubscriptType,
-            TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
+            ArgumentId, FnArgType, FnType, SubscriptMemberType, SubscriptResultConvention,
+            SubscriptType, TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
         },
         type_inference::substitution::InstSubst,
         type_like::{TypeLike, instantiate_types},
@@ -79,6 +79,16 @@ enum GivenMatch {
     Improved,
     Deferred,
     Absent,
+}
+
+/// The mode of a parameter of a callee whose type is not known where it is called: solving
+/// types decides it. Its call and argument tell an error that it takes part in whether that
+/// argument is by value only because nothing decided its mode.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenMode {
+    pub(crate) mode: MutVar,
+    pub(crate) call_span: Location,
+    pub(crate) argument: ArgumentId,
 }
 
 /// An inequality between two mutability variables that are both unknown: `current` is at least
@@ -160,14 +170,14 @@ pub struct UnifiedTypeInference {
     /// The inequalities between mutability variables that are still both unknown.
     mut_inequalities: Vec<MutInequality>,
     /// See [`TypeInference::open_modes`].
-    open_modes: Vec<(MutVar, Location, usize)>,
+    open_modes: Vec<OpenMode>,
     /// The write-back relations whose mode is not known yet.
     write_backs: Vec<WriteBack>,
     /// The constraints whose mode is not known yet.
     by_mode: Vec<ByMode>,
     /// The arguments, by their call and index, whose mode is by value because nothing decided
     /// it, for the error that they may take part in.
-    defaulted_arguments: FxHashSet<(Location, usize)>,
+    defaulted_arguments: FxHashSet<(Location, ArgumentId)>,
     pub(super) effects: EffectSolver,
     /// Constraints of the implementations that resolved trait applications, still to solve.
     obligations: Vec<PubTypeConstraint>,
@@ -461,8 +471,10 @@ impl UnifiedTypeInference {
     fn settle_explicit_mutability(&mut self) -> Result<(), InternalCompilationError> {
         let carried = self.propagate_mut_inequalities();
         let mut open = FxHashSet::default();
-        for (mode, _, _) in self.open_modes.clone() {
-            if let MutType::Variable(root) = self.normalize_mut_type(MutType::Variable(mode)) {
+        for open_mode in self.open_modes.clone() {
+            if let MutType::Variable(root) =
+                self.normalize_mut_type(MutType::Variable(open_mode.mode))
+            {
                 open.insert(root);
             }
         }
@@ -567,9 +579,10 @@ impl UnifiedTypeInference {
 
     /// Makes `mode`, which nothing decided, by value.
     pub(super) fn default_mode(&mut self, mode: MutVar) {
-        for (open, call_span, argument) in self.open_modes.clone() {
-            if self.mut_unification_table.find(open) == mode {
-                self.defaulted_arguments.insert((call_span, argument));
+        for open in self.open_modes.clone() {
+            if self.mut_unification_table.find(open.mode) == mode {
+                self.defaulted_arguments
+                    .insert((open.call_span, open.argument));
             }
         }
         self.mut_unification_table
@@ -619,24 +632,19 @@ impl UnifiedTypeInference {
             .collect()
     }
 
-    /// Ends the solving of modes: nothing is left that can decide those still open, which are
-    /// by value. No inequality can fail then, and no write-back holds.
+    /// Ends the solving of modes, which are all known once types are published: no
+    /// inequality can fail then, and the write-backs whose mode is by value hold nothing.
     pub(crate) fn close_modes(&mut self) {
         debug_assert!(
             self.by_mode.is_empty(),
             "a constraint still waits for a mode when solving ends"
         );
-        if self.open_modes.is_empty() {
-            return;
-        }
-        for var in 0..self.mut_unification_table.len() {
-            let var = MutVarKey::new(var as u32);
-            if self.mut_unification_table.probe_value(var).is_none() {
-                self.mut_unification_table
-                    .unify_var_value(var, Some(MutVal::constant()))
-                    .expect("Cannot unify free mutability variable");
-            }
-        }
+        debug_assert!(
+            self.open_modes
+                .iter()
+                .all(|open| self.mut_unification_table.probe_value(open.mode).is_some()),
+            "a mode is still open when solving ends"
+        );
         self.mut_inequalities.clear();
         self.write_backs.clear();
         self.open_modes.clear();
@@ -1111,6 +1119,7 @@ impl UnifiedTypeInference {
             } => self.unify_sub_type(current, current_span, expected, expected_span),
             Pub(_) => unreachable!("public constraints are solved later"),
             ByMode { .. } => unreachable!("a constraint that depends on a mode is settled first"),
+            Fail(error) => Err(error),
         }
     }
 
@@ -1235,6 +1244,7 @@ impl UnifiedTypeInference {
                     collect(by_value, tys, requirements);
                     collect(mutable, tys, requirements);
                 }
+                Fail(_) => {}
             }
         }
         self.by_mode
@@ -1562,7 +1572,7 @@ impl UnifiedTypeInference {
                         expected_span,
                         cur_arg.mut_ty,
                         current_span,
-                        MutabilityMustBeContext::FnTypeArg(index),
+                        MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
                         sub_or_same,
                     )?;
                     self.unify_sub_or_same_type(
@@ -1635,7 +1645,7 @@ impl UnifiedTypeInference {
                         expected_span,
                         cur_arg.mut_ty,
                         current_span,
-                        MutabilityMustBeContext::FnTypeArg(index),
+                        MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
                         sub_or_same,
                     )?;
                     self.unify_sub_or_same_type(
@@ -2895,7 +2905,7 @@ impl UnifiedTypeInference {
                 existing_span,
                 incoming_arg.mut_ty,
                 incoming_span,
-                MutabilityMustBeContext::FnTypeArg(index),
+                MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
                 SubOrSameType::SameTypeWithSubEffects,
             )?;
         }
