@@ -70,6 +70,8 @@ enum Binding {
     StackMarker(usize),
     Evidence(Evidence),
     Callable(Callable),
+    /// An open place and its suspended accessor. Only registers hold it, and only `EndProject`
+    /// sees it: to any other use, it is a `Place`.
     Projected(Address, usize),
 }
 
@@ -324,7 +326,7 @@ impl Binding {
         match self {
             Self::Evidence(evidence) => Ok(evidence),
             Self::Scalar(Scalar::Bool(value)) => Ok(Evidence::Storage(value)),
-            Self::Place(address) | Self::Projected(address, _) => match memory.read(address)? {
+            Self::Place(address) => match memory.read(address)? {
                 Scalar::Bool(value) => Ok(Evidence::Storage(value)),
                 _ => Err(invalid("expected storage evidence")),
             },
@@ -339,7 +341,7 @@ impl Binding {
     }
     fn place(&self) -> Result<Address, RuntimeError> {
         match self {
-            Self::Place(address) | Self::Projected(address, _) => Ok(*address),
+            Self::Place(address) => Ok(*address),
             _ => Err(invalid("expected a place")),
         }
     }
@@ -347,7 +349,7 @@ impl Binding {
         match self {
             Self::Scalar(value) => Ok(value),
             Self::Evidence(Evidence::Storage(value)) => Ok(Scalar::Bool(value)),
-            Self::Place(address) | Self::Projected(address, _) => memory.read(address),
+            Self::Place(address) => memory.read(address),
             _ => Err(invalid("expected a scalar register")),
         }
     }
@@ -1586,10 +1588,11 @@ impl<'a, 'p> Interpreter<'a, 'p> {
                 .get(id.as_index())
                 .cloned()
                 .ok_or_else(|| invalid("unbound parameter")),
-            mir::Value::Register(id) => registers
-                .get(id)
-                .cloned()
-                .ok_or_else(|| invalid("unbound register")),
+            mir::Value::Register(id) => match registers.get(id) {
+                Some(Binding::Projected(address, _)) => Ok(Binding::Place(*address)),
+                Some(binding) => Ok(binding.clone()),
+                None => Err(invalid("unbound register")),
+            },
             _ => Err(invalid("unsupported operand")),
         }
     }
@@ -1877,8 +1880,15 @@ impl<'a, 'p> Interpreter<'a, 'p> {
                 )?)
             }
             EndProject => {
-                if let Binding::Projected(_, index) = operand(0)? {
-                    self.end_project(index)?;
+                let mir::Value::Register(id) = &operation.operands[0] else {
+                    return Err(invalid("expected an open place register"));
+                };
+                match registers.get(id) {
+                    Some(Binding::Projected(_, index)) => self.end_project(*index)?,
+                    // An addressor returned its place: it has nothing to resume.
+                    Some(Binding::Place(_)) => (),
+                    Some(_) => return Err(invalid("expected an open place")),
+                    None => return Err(invalid("unbound register")),
                 }
                 None
             }
@@ -2910,7 +2920,6 @@ mod tests {
                 Binding::Evidence(Evidence::Storage(true)),
                 Binding::Scalar(Scalar::Bool(true)),
                 Binding::Place(flag),
-                Binding::Projected(flag, 0),
             ] {
                 let mut args = [argument, Binding::Place(output)];
                 RuntimeTypes::for_call(&body, &mut args, &memory, env).unwrap();

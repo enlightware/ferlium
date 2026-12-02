@@ -1462,6 +1462,32 @@ fn a_call_copies_a_trivially_copied_type_without_its_value() {
         .expect_mutable_paths_overlap();
 }
 
+/// A value lent by an unknown subscript is passed by value to an unknown callee, a function or a
+/// subscript, while the accessor that lends it stays open.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_lent_place_is_passed_by_value_to_an_unknown_callee() {
+    let source = "subscript late(v: &mut int) -> int { ref { let n = v; yield n } mut { let mut n = v; yield n; v = n + 10 } }
+        subscript rdv(v: int) -> int { ref { let n = v; yield n } }
+        fn rd(x: int) -> int { x }";
+    for (run, result) in [
+        (
+            "fn run(f: (int) -> int, t: subscript(&mut int) -> int ref mut) -> int { let mut a = 3; f(a->[t]) }
+            run(rd, late)",
+            3,
+        ),
+        (
+            "fn run(t: subscript(int) -> int ref, u: subscript(&mut int) -> int ref mut) -> int { let mut a = 3; let e = (a->[u])->[t]; e }
+            run(rdv, late)",
+            3,
+        ),
+    ] {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&format!("{source}\n{run}")), int(result));
+    }
+}
+
 /// Uses of one callee share its modes, and the receiver mode of a subscript waits for them: the
 /// modes of the callee are decided first, whatever its uses, and the subscript then gives the
 /// mode of its receiver.
