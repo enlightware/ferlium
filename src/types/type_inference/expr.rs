@@ -5891,7 +5891,7 @@ impl TypeInference {
     ) -> Vec<CallArgument> {
         let arg_passing =
             self.argument_passing_for_args(arg_tys, abi_arg_tys, visible_arg_passing_override);
-        for ((arg, arg_ty), passing) in args.iter_mut().zip(arg_tys).zip(&arg_passing) {
+        for (arg, passing) in args.iter_mut().zip(&arg_passing) {
             match passing {
                 ArgConvention::MutableRef => {
                     if node_is_place_reference(env.ir_arena, *arg) {
@@ -5910,9 +5910,6 @@ impl TypeInference {
                         let prepared = self.prepare_place_for_consumer(env, *arg, span);
                         *arg = self.wrap_prepared_call_place(env, prepared, *arg);
                     }
-                    self.add_call_argument_temp_value_constraint(
-                        env, *arg, arg_ty.ty, *passing, span,
-                    );
                 }
             }
         }
@@ -5925,8 +5922,8 @@ impl TypeInference {
             returns_place,
             &BorrowContext::new(env.module_env.modules, &env.place_aliases),
         );
-        for (arg_ty, needed) in arg_tys.iter().zip(snapshots.needed) {
-            if needed {
+        for ((argument, arg_ty), snapshot) in arguments.iter().zip(arg_tys).zip(snapshots.needed) {
+            if snapshot || argument.needs_temporary(env.ir_arena) {
                 self.add_call_argument_value_constraint(env, arg_ty.ty, span);
             }
         }
@@ -5987,6 +5984,8 @@ impl TypeInference {
         ))
     }
 
+    /// Asks for the `Value` of an argument that its call copies or holds in a temporary. A type
+    /// that is copied trivially needs none.
     fn add_call_argument_value_constraint(
         &mut self,
         env: &mut TypingEnv,
@@ -6034,29 +6033,6 @@ impl TypeInference {
                 }
             })
             .collect()
-    }
-
-    fn add_call_argument_temp_value_constraint(
-        &mut self,
-        env: &mut TypingEnv,
-        arg: NodeId,
-        ty: Type,
-        passing: ArgConvention,
-        span: Location,
-    ) {
-        let needs_value = match passing {
-            ArgConvention::MutableRef => false,
-            ArgConvention::Let => !node_is_stable_place_reference(env.ir_arena, arg),
-        };
-        if needs_value && !self.type_has_concrete_trivial_copy_impl(env, ty) && !ty.is_function() {
-            self.add_pub_constraint(PubTypeConstraint::new_have_trait(
-                value_trait_id(env),
-                vec![ty],
-                vec![],
-                vec![],
-                span,
-            ));
-        }
     }
 
     fn wrap_call_with_temp_drops(

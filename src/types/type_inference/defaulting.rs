@@ -645,26 +645,15 @@ impl UnifiedTypeInference {
         if !decided && (through_value || !holds_call) {
             return Ok(holds_call);
         }
-        let mut needs_value = argument_snapshots(
+        let snapshots = argument_snapshots(
             arena,
             arguments,
             hir::node_is_place_reference(arena, node),
             &BorrowContext::new(env.modules, aliases),
-        )
-        .needed;
-        if decided {
-            for (index, argument) in arguments.iter().enumerate() {
-                // A value that is not in caller storage is held in a temporary for the call.
-                if argument.passing == ArgConvention::Let
-                    && !hir::node_is_stable_place_reference(arena, argument.value)
-                {
-                    needs_value[index] = true;
-                }
-            }
-        }
+        );
         let span = arena[node].span;
-        for (argument, needs_value) in arguments.iter().zip(needs_value) {
-            if needs_value {
+        for (argument, snapshot) in arguments.iter().zip(snapshots.needed) {
+            if snapshot || decided && argument.needs_temporary(arena) {
                 let ty = arena[argument.value].ty;
                 self.add_copied_value_constraint(value_trait_id, ty, span, env)?;
             }
