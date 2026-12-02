@@ -22,18 +22,30 @@ use crate::{
 };
 
 /// Recursively expand pending assignments into ordinary HIR after argument passing is resolved.
+/// One is expanded before those within it, so that it reads its destination as `captured_inputs`
+/// does.
 pub(crate) fn lower_pending_assignments(
     arena: &mut NodeArena,
     root: NodeId,
     locals: &mut Vec<LocalDecl>,
 ) {
+    // Expanding one may leave another in its place.
+    while let NodeKind::PendingAssignment(plan) = &arena[root].kind {
+        let plan = plan.clone();
+        lower_pending_assignment(arena, root, *plan, locals);
+    }
     for child in arena[root].kind.child_node_ids() {
         lower_pending_assignments(arena, child, locals);
     }
-    let NodeKind::PendingAssignment(plan) = &arena[root].kind else {
-        return;
-    };
-    let plan = plan.clone();
+}
+
+/// Expands `plan`, the pending assignment at `root`, in place.
+fn lower_pending_assignment(
+    arena: &mut NodeArena,
+    root: NodeId,
+    plan: PendingAssignment,
+    locals: &mut Vec<LocalDecl>,
+) {
     #[cfg(debug_assertions)]
     let expected_captures = captured_inputs(arena, &plan, &mut |ty| ty, locals)
         .into_iter()
@@ -51,7 +63,7 @@ pub(crate) fn lower_pending_assignments(
         #[cfg(debug_assertions)]
         expected_captures,
     };
-    let tail = match *plan {
+    let tail = match plan {
         PendingAssignment::Update {
             destination,
             rhs,
@@ -72,21 +84,13 @@ pub(crate) fn lower_pending_assignments(
                 Some(rhs)
             }
         }
+        // One that `prepare` does not reach is not part of a destination, as within an
+        // argument that turned out to be taken by value: it is evaluated as it is written.
         PendingAssignment::DivergingInputs {
-            callee,
-            arguments,
-            argument_types,
+            callee, arguments, ..
         } => {
-            if let Some(callee) = callee {
-                lowering.capture(callee);
-            }
-            for (index, (argument, ty)) in arguments.into_iter().zip(argument_types).enumerate() {
-                if argument_is_place(index, ArgConvention::Let, ty.mut_ty) {
-                    lowering.prepare(argument);
-                } else {
-                    lowering.capture(argument);
-                }
-            }
+            let inputs = callee.into_iter().chain(arguments);
+            lowering.prefix = hir::evaluation_prefixes(lowering.arena, inputs);
             None
         }
     };
@@ -165,7 +169,7 @@ impl AssignmentLowering<'_> {
                 node.value = self.prepare(node.value);
                 NodeKind::FieldAccess(node)
             }
-            NodeKind::WithPlace(mut node) => {
+            NodeKind::WithPlace(mut node) if is_place_recipe(self.arena, place) => {
                 let holds_value = self.holds_value(node.binding, node.place);
                 node.place = self.prepare(node.place);
                 if holds_value {
@@ -179,7 +183,7 @@ impl AssignmentLowering<'_> {
                 }
                 NodeKind::WithPlace(node)
             }
-            NodeKind::WithYielded(mut node) => {
+            NodeKind::WithYielded(mut node) if is_place_recipe(self.arena, place) => {
                 node.accessor = self.prepare(node.accessor);
                 node.body = self.prepare(node.body);
                 if self.is_written(node.binding) {
@@ -205,6 +209,10 @@ impl AssignmentLowering<'_> {
                 self.arguments(&mut node.arguments, &node.ty.fn_ty.args);
                 NodeKind::SubscriptApply(node)
             }
+            NodeKind::PendingAssignment(plan) if is_place_recipe(self.arena, place) => {
+                self.diverging_inputs(*plan);
+                return place;
+            }
             NodeKind::Block(block) if is_place_recipe(self.arena, place) => {
                 let (tail, setup) = block.body.split_last().expect("place block has a tail");
                 self.prefix.extend_from_slice(setup);
@@ -214,6 +222,28 @@ impl AssignmentLowering<'_> {
             _ => return self.capture(place),
         };
         self.rebuild(place, kind)
+    }
+
+    /// Captures the inputs of an access that the destination goes through, of which one diverges.
+    fn diverging_inputs(&mut self, plan: PendingAssignment) {
+        let PendingAssignment::DivergingInputs {
+            callee,
+            arguments,
+            argument_types,
+        } = plan
+        else {
+            unreachable!("an assignment is not a place");
+        };
+        if let Some(callee) = callee {
+            self.capture(callee);
+        }
+        for (index, (argument, ty)) in arguments.into_iter().zip(argument_types).enumerate() {
+            if argument_is_place(index, ArgConvention::Let, ty.mut_ty) {
+                self.prepare(argument);
+            } else {
+                self.capture(argument);
+            }
+        }
     }
 
     /// Whether the destination may write through `binding`: one that is only read names a
@@ -394,10 +424,16 @@ pub(crate) fn materialize(arena: &mut NodeArena, value: NodeId) -> NodeId {
     arena.alloc(node)
 }
 
+/// Whether `node` gives a place, through what it opens on the way, or would if its inputs did not
+/// diverge. What is opened for a value is part of computing that value, which is captured whole.
 fn is_place_recipe(arena: &NodeArena, node: NodeId) -> bool {
     match &arena[node].kind {
-        // What binds a place for a destination is within the temporaries that it reads.
-        NodeKind::WithYielded(_) | NodeKind::WithPlace(_) => true,
+        NodeKind::WithYielded(with) => is_place_recipe(arena, with.body),
+        NodeKind::WithPlace(with) => is_place_recipe(arena, with.body),
+        NodeKind::PendingArgument(argument) => is_place_recipe(arena, argument.body),
+        NodeKind::PendingAssignment(plan) => {
+            matches!(**plan, PendingAssignment::DivergingInputs { .. })
+        }
         NodeKind::StaticApply(call) => call.ty.result_convention.returns_borrow(),
         NodeKind::TraitMethodApply(call) => call.ty.result_convention.returns_borrow(),
         NodeKind::FunctionApply(call) => call.ty.result_convention.returns_borrow(),
@@ -428,7 +464,7 @@ pub(crate) fn captured_inputs(
             NodeKind::LoadLocal(_) => return,
             NodeKind::Project(p) => return walk(arena, p.value, resolve, locals, out),
             NodeKind::FieldAccess(p) => return walk(arena, p.value, resolve, locals, out),
-            NodeKind::WithPlace(with) => {
+            NodeKind::WithPlace(with) if is_place_recipe(arena, node) => {
                 walk(arena, with.place, resolve, locals, out);
                 // What a call or an access goes through is only read.
                 let local = &locals[with.binding.as_index()];
@@ -437,18 +473,37 @@ pub(crate) fn captured_inputs(
                 }
                 return walk(arena, with.body, resolve, locals, out);
             }
-            NodeKind::WithYielded(with) => {
+            NodeKind::WithYielded(with) if is_place_recipe(arena, node) => {
                 walk(arena, with.accessor, resolve, locals, out);
                 return walk(arena, with.body, resolve, locals, out);
             }
             // Its mode is not known yet: once it is, the argument is placed, and what it
             // then reads is asked for there.
-            NodeKind::PendingArgument(argument) => {
+            NodeKind::PendingArgument(argument) if is_place_recipe(arena, node) => {
                 walk(arena, argument.chain, resolve, locals, out);
                 return walk(arena, argument.body, resolve, locals, out);
             }
             NodeKind::Block(block) if is_place_recipe(arena, node) => {
                 return walk(arena, block.tail_node().unwrap(), resolve, locals, out);
+            }
+            NodeKind::PendingAssignment(plan) if is_place_recipe(arena, node) => {
+                let PendingAssignment::DivergingInputs {
+                    callee,
+                    arguments,
+                    argument_types,
+                } = &**plan
+                else {
+                    unreachable!("an assignment is not a place");
+                };
+                out.extend(callee);
+                for (index, (argument, ty)) in arguments.iter().zip(argument_types).enumerate() {
+                    if argument_is_place(index, ArgConvention::Let, resolve(ty.mut_ty)) {
+                        walk(arena, *argument, resolve, locals, out);
+                    } else {
+                        out.push(*argument);
+                    }
+                }
+                return;
             }
             NodeKind::StaticApply(app) if app.ty.result_convention.returns_borrow() => {
                 (&app.arguments, &app.ty.fn_ty.args)
@@ -478,24 +533,8 @@ pub(crate) fn captured_inputs(
         }
     }
     let mut result = Vec::new();
-    match plan {
-        PendingAssignment::Update { destination, .. } => {
-            walk(arena, *destination, resolve_mut, locals, &mut result)
-        }
-        PendingAssignment::DivergingInputs {
-            callee,
-            arguments,
-            argument_types,
-        } => {
-            result.extend(callee);
-            for (index, (argument, ty)) in arguments.iter().zip(argument_types).enumerate() {
-                if argument_is_place(index, ArgConvention::Let, resolve_mut(ty.mut_ty)) {
-                    walk(arena, *argument, resolve_mut, locals, &mut result);
-                } else {
-                    result.push(*argument);
-                }
-            }
-        }
+    if let PendingAssignment::Update { destination, .. } = plan {
+        walk(arena, *destination, resolve_mut, locals, &mut result);
     }
     result
 }

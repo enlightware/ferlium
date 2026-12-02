@@ -3996,6 +3996,168 @@ fn assignment_selector_return_skips_accessor_opening() {
     }
 }
 
+/// What a destination goes through stays closed if an input of it returns, and so does a mutable
+/// argument on the way. What computes a value on the way runs where it is written.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn assignment_return_opens_only_what_computes_a_value() {
+    let source = |statement: &str| {
+        format!(
+            r#"
+            struct P {{ a: int }}
+            subscript P.slow(self) -> int {{
+                ref {{ if self.a > 0 {{ panic("opened") }}; let n = self.a; yield n }}
+                mut {{ if self.a > 0 {{ panic("opened") }}; let mut n = self.a; yield n; self.a = n }}
+            }}
+            subscript rows(values: &mut [[int]]) -> [int] {{
+                ref mut {{ if len(values) > 0 {{ panic("opened") }}; values[0] }}
+            }}
+            subscript cell(values: &mut [int], index: int) -> int {{ ref mut {{ values[index] }} }}
+            subscript pick(values: &mut [int], other: &mut int) -> int {{ ref mut {{ other += 1; values[0] }} }}
+            subscript step(values: &mut [int], index: int, other: &mut int) -> int {{
+                ref mut {{ other += 1; values[index] }}
+            }}
+            subscript save(v: int, out: &mut int) -> int {{ mut {{ let mut n = v; yield n; out = n }} }}
+            fn add(a: int, b: int) -> int {{ a + b }}
+            fn add_mut(a: &mut int, b: &mut int) -> int {{ a + b }}
+            fn run() -> int {{
+                let mut out = 0;
+                let mut q = P {{ a: 1 }};
+                let mut xs = [1, 2];
+                let mut ys = [[1, 2]];
+                let mut ws = [[1, 2]];
+                {statement};
+                0
+            }}
+            run()
+        "#
+        )
+    };
+    let assert_opens = |statement: &str| {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_eq!(
+            session.fail_run(&source(statement)),
+            SourceFailureKind::Aborted(Some("opened".into())),
+            "{statement}"
+        );
+    };
+    let assert_returns = |statement: &str| {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&source(statement)), int(8), "{statement}");
+    };
+    let hold = |subscript: &str, statement: &str| {
+        [
+            statement.replace("HELD", subscript),
+            format!("let t = {subscript}; {}", statement.replace("HELD", "t")),
+            format!(
+                "let mut t = {subscript}; {}",
+                statement.replace("HELD", "t")
+            ),
+        ]
+    };
+
+    for value in [
+        "add(q.slow, { return 8 })",
+        "add(q.slow, xs[{ return 8 }])",
+        "add(q.slow, xs->[cell]({ return 8 }))",
+        "add_mut(q.slow, xs[{ return 8 }])",
+        "add_mut(q.slow, xs->[cell]({ return 8 }))",
+        "add(add(q.slow, 1), xs[{ return 8 }])",
+        "q.slow + xs[{ return 8 }]",
+        "(ys->[rows][{ return 8 }], 1).0",
+        "{ let z = 1; ys->[rows][{ return 8 }] }",
+    ] {
+        for statement in hold("save", &format!("({value})->[HELD](out) = 5")) {
+            assert_opens(&statement);
+        }
+    }
+    // An argument taken by value.
+    for argument in [
+        "ys->[rows][{ return 8 }]",
+        "ys->[rows]->[cell]({ return 8 })",
+    ] {
+        for statement in hold("cell", &format!("xs->[HELD]({argument}) = 5")) {
+            assert_opens(&statement);
+        }
+    }
+    // An argument taken by value checks the bounds on its path before it returns, also where how
+    // it is taken is known late.
+    for statement in hold("cell", "xs->[HELD](ys[9]->[cell]({ return 8 })) = 5") {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        let failure = session.fail_run(&source(&statement));
+        assert!(
+            matches!(&failure, SourceFailureKind::Aborted(Some(message)) if message.contains("out of bounds")),
+            "{statement}: {failure:?}"
+        );
+    }
+    // A mutable argument, and what the destination itself goes through.
+    for argument in [
+        "ys->[rows][{ return 8 }]",
+        "ys->[rows]->[cell]({ return 8 })",
+    ] {
+        let statements = hold("pick", &format!("xs->[HELD]({argument}) = 5"))
+            .into_iter()
+            .chain(hold("pick", &format!("ys->[rows]->[HELD]({argument}) = 5")))
+            .chain(hold("save", &format!("({argument})->[HELD](out) = 5")));
+        for statement in statements {
+            assert_returns(&statement);
+        }
+    }
+    // The arguments after the one that returns are never reached, whatever they open.
+    for other in ["out", "q.slow", "ys->[rows][0]"] {
+        for statement in hold(
+            "step",
+            &format!("ws->[rows]->[HELD]({{ return 8 }}, {other}) = 5"),
+        ) {
+            assert_returns(&statement);
+        }
+    }
+}
+
+/// An access of which an input returns has the effects of what runs before, not those of the member,
+/// which is not reached.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_access_that_returns_early_has_no_effect_of_its_member() {
+    for statement in [
+        "x->[cell](x->[inner]({ return 8 })) = 5",
+        "let t = cell; x->[t](x->[inner]({ return 8 })) = 5",
+        "let mut t = cell; x->[t](x->[inner]({ return 8 })) = 5",
+        "x->[fails]({ return 8 }) = 5",
+        "let w = x->[inner]({ return 8 })",
+        "let t = inner; let w = x->[t]({ return 8 })",
+        "let mut t = inner; let w = x->[t]({ return 8 })",
+        "let w = id(x->[inner]({ return 8 }))",
+    ] {
+        let source = |statement: &str| {
+            format!(
+                r#"
+                subscript inner(v: int, i: int) -> int {{ ref {{ let n = idiv(v, i); yield n }} }}
+                subscript cell(v: &mut int, i: int) -> int {{ ref mut {{ v }} }}
+                subscript fails(v: &mut int, i: int) -> int {{ ref mut {{ let n = idiv(v, i); v }} }}
+                fn id(v: int) -> int {{ v }}
+                fn run() -> int {{ let mut x = 4; {statement}; 0 }}
+                fn pure(f: () -> int ! ()) -> int {{ f() }}
+                pure(run)
+            "#
+            )
+        };
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&source(statement)), int(8), "{statement}");
+        // What is evaluated before the input that returns counts.
+        let failing = statement.replace("{ return 8 }", "{ let d = idiv(1, x); return 8 }");
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        session
+            .fail_compilation(&source(&failing))
+            .expect_invalid_effect_inclusion(effect(PrimitiveEffect::Fallible), no_effects());
+    }
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn mut_addressor_return_selects_mut_member_of_nested_subscript() {

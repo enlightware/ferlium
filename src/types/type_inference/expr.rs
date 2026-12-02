@@ -347,6 +347,42 @@ type WithYieldedBodyBuilder<'a> = Box<
         + 'a,
 >;
 
+/// What an access chain is built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessChainUse {
+    /// Anything but the two others: what the chain opens, opens where the chain is written.
+    Ordinary,
+    /// The destination of an assignment, which opens once its inputs are evaluated.
+    Destination,
+    /// An argument of an access that a destination goes through. If it is taken as a place, it
+    /// opens with the destination.
+    DestinationArgument,
+}
+
+impl AccessChainUse {
+    fn access(self) -> hir::PlaceAccess {
+        match self {
+            Self::Destination => hir::PlaceAccess::Exclusive,
+            Self::Ordinary | Self::DestinationArgument => hir::PlaceAccess::Alias,
+        }
+    }
+
+    /// Whether the chain belongs to a destination: the inputs of an access that diverges are
+    /// then kept apart from what opens before it.
+    fn prepares_assignment(self) -> bool {
+        self != Self::Ordinary
+    }
+
+    /// The use of the chain of an argument of an access that this chain goes through.
+    fn of_argument(self, mode: MutType) -> Self {
+        if self.prepares_assignment() && mode != MutType::constant() {
+            Self::DestinationArgument
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
 /// What a call that is built within the accessors of its access-chain arguments is.
 #[derive(Clone, Copy)]
 enum DrivenCallKind {
@@ -395,6 +431,8 @@ struct DrivenCall<'a> {
     /// is known, which binds its place where it is written: what is written before it is
     /// evaluated before it.
     last_running: Option<ArgumentId>,
+    /// What the chain that the call is an access of is built for.
+    chain_use: AccessChainUse,
     expr_span: Location,
 }
 
@@ -2067,8 +2105,14 @@ impl TypeInference {
                         .map(|(_, ty)| FnArgType::new(*ty, MutType::constant()))
                         .collect::<Vec<_>>();
                     let exprs = fields.iter().map(|(_, expr)| *expr).collect::<Vec<_>>();
-                    let (nodes, effects, diverges) =
-                        self.check_args_until_never(env, &exprs, &expected_tys, &[], expr_span)?;
+                    let (nodes, effects, diverges) = self.check_args_until_never(
+                        env,
+                        &exprs,
+                        &expected_tys,
+                        &[],
+                        expr_span,
+                        AccessChainUse::Ordinary,
+                    )?;
                     if diverges {
                         self.diverging_prefix_result(env, nodes, effects)
                     } else {
@@ -2197,6 +2241,7 @@ impl TypeInference {
                     sp(data.array),
                     data.index,
                     expr_span,
+                    AccessChainUse::Ordinary,
                 )?;
                 let node_id = env.ir_arena.alloc(node);
                 let value_id = self.materialize_owned_value(env, node_id, expr_span);
@@ -2595,6 +2640,7 @@ impl TypeInference {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn infer_index_from_array_node(
         &mut self,
         env: &mut TypingEnv,
@@ -2603,6 +2649,7 @@ impl TypeInference {
         array_span: Location,
         index: DExprId,
         expr_span: Location,
+        chain_use: AccessChainUse,
     ) -> Result<(NodeId, Type, MutType), InternalCompilationError> {
         let (node, mut_ty) = self.infer_index_node_from_array_node(
             env,
@@ -2611,12 +2658,14 @@ impl TypeInference {
             array_span,
             index,
             expr_span,
+            chain_use,
         )?;
         let ty = node.ty;
         let node_id = env.ir_arena.alloc(node);
         Ok((node_id, ty, mut_ty))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn infer_index_node_from_array_node(
         &mut self,
         env: &mut TypingEnv,
@@ -2625,6 +2674,7 @@ impl TypeInference {
         array_span: Location,
         index: DExprId,
         expr_span: Location,
+        chain_use: AccessChainUse,
     ) -> Result<(hir::Node, MutType), InternalCompilationError> {
         let element_ty = self.fresh_type_var_ty();
         let array_ty = env.array_type(element_ty);
@@ -2669,8 +2719,26 @@ impl TypeInference {
             }
             // Keep the place/selector boundary even on a diverging path. Assignment preparation
             // must evaluate this selector without activating an earlier accessor in the chain.
-            let node =
-                self.sequence_place_before_body(env, array_node_id, index_node_id, expr_span);
+            let node = self.sequence_place_before_body(
+                env,
+                array_node_id,
+                expr_span,
+                |this, env, array| {
+                    if !chain_use.prepares_assignment() {
+                        return index_node_id;
+                    }
+                    this.prepare_diverging_assignment_arguments(
+                        env,
+                        None,
+                        &[array, index_node_id],
+                        &[
+                            FnArgType::new_by_val(array_ty),
+                            FnArgType::new_by_val(int_type()),
+                        ],
+                        expr_span,
+                    )
+                },
+            );
             return Ok((env.ir_arena[node].clone(), MutType::constant()));
         }
 
@@ -2950,7 +3018,7 @@ impl TypeInference {
         mode: MutType,
         expr_span: Location,
         receiver: SubscriptReceiver,
-        preparing_assignment: bool,
+        chain_use: AccessChainUse,
         then: SubscriptAccessBuilder<'_>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         Self::ensure_named_subscript_access_allowed(env, data.name.0, expr_span)?;
@@ -2977,7 +3045,7 @@ impl TypeInference {
                 mode,
                 expr_span,
                 receiver,
-                preparing_assignment,
+                chain_use,
                 then,
             );
         }
@@ -3031,12 +3099,13 @@ impl TypeInference {
             receiver,
             None,
             rooted_receiver,
+            chain_use,
             data.name.1,
             expr_span,
             Box::new(
                 move |this, env, _, (mut args_node_ids, args_effects, args_diverge)| {
                     if args_diverge {
-                        if preparing_assignment {
+                        if chain_use.prepares_assignment() {
                             let node = this.prepare_diverging_assignment_arguments(
                                 env,
                                 None,
@@ -3050,10 +3119,10 @@ impl TypeInference {
                                 PreparedNamedSubscriptAccessor::DivergedBeforeYield(node),
                             );
                         }
-                        let nodes = this
-                            .value_evaluation_prefix_nodes_for_many(env.ir_arena, args_node_ids);
-                        let effects = this.make_dependent_effect([&args_effects, &member_effects]);
-                        let node = this.alloc_diverging_prefix_node(env, nodes, effects, expr_span);
+                        // The member is not reached.
+                        let nodes = hir::evaluation_prefixes(env.ir_arena, args_node_ids);
+                        let node =
+                            this.alloc_diverging_prefix_node(env, nodes, args_effects, expr_span);
                         return then(
                             this,
                             env,
@@ -3221,7 +3290,7 @@ impl TypeInference {
         mode: MutType,
         expr_span: Location,
         receiver: SubscriptReceiver,
-        preparing_assignment: bool,
+        chain_use: AccessChainUse,
         then: SubscriptAccessBuilder<'_>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         let subscript_value_ty = env.ir_arena[subscript_node].ty;
@@ -3352,6 +3421,7 @@ impl TypeInference {
             // Whether the member that is taken returns a place is known with that member, and
             // it may until then.
             true,
+            chain_use,
             data.name.1,
             expr_span,
             Box::new(
@@ -3360,7 +3430,7 @@ impl TypeInference {
                         subscript_node.expect("an access through a subscript value has that value");
                     let subscript_effects = env.ir_arena[subscript_node].effects.clone();
                     if args_diverge {
-                        if preparing_assignment {
+                        if chain_use.prepares_assignment() {
                             let node = this.prepare_diverging_assignment_arguments(
                                 env,
                                 Some(subscript_node),
@@ -3374,19 +3444,13 @@ impl TypeInference {
                                 PreparedNamedSubscriptAccessor::DivergedBeforeYield(node),
                             );
                         }
-                        let nodes = this
-                            .value_evaluation_prefix_nodes(env.ir_arena, subscript_node)
+                        // The member is not reached.
+                        let nodes = hir::evaluation_prefix(env.ir_arena, subscript_node)
                             .into_iter()
-                            .chain(this.value_evaluation_prefix_nodes_for_many(
-                                env.ir_arena,
-                                args_node_ids,
-                            ))
+                            .chain(hir::evaluation_prefixes(env.ir_arena, args_node_ids))
                             .collect::<Vec<_>>();
-                        let effects = this.make_dependent_effect([
-                            &subscript_effects,
-                            &args_effects,
-                            &member_effects,
-                        ]);
+                        let effects =
+                            this.make_dependent_effect([&subscript_effects, &args_effects]);
                         let node = this.alloc_diverging_prefix_node(env, nodes, effects, expr_span);
                         return then(
                             this,
@@ -3629,6 +3693,7 @@ impl TypeInference {
         receiver: SubscriptReceiver,
         subscript: Option<NodeId>,
         rooted_receiver: bool,
+        chain_use: AccessChainUse,
         expected_span: Location,
         expr_span: Location,
         build: CheckedSubscriptArgsBuilder<'a>,
@@ -3641,6 +3706,7 @@ impl TypeInference {
                 arg_tys,
                 &[receiver.prepared()],
                 expected_span,
+                chain_use,
             )?;
             return build(self, env, subscript, checked);
         }
@@ -3655,7 +3721,10 @@ impl TypeInference {
             driver.index != ArgumentId::RECEIVER && driver.mode != MutType::constant()
         });
         let kind = DrivenCallKind::Subscript { rooted_receiver };
-        let call = self.driven_call(env, kind, args, arg_tys, expected_span, &drivers, expr_span);
+        let call = DrivenCall {
+            chain_use,
+            ..self.driven_call(env, kind, args, arg_tys, expected_span, &drivers, expr_span)
+        };
         let subscript_is_place =
             subscript.is_some_and(|subscript| node_is_place_reference(env.ir_arena, subscript));
         // What follows the receiver: the subscript value, read before an accessor of an
@@ -3676,6 +3745,7 @@ impl TypeInference {
                                     arg_tys,
                                     &prepared,
                                     expected_span,
+                                    call.chain_use,
                                 )?;
                                 build(this, env, subscript, checked)
                             }),
@@ -4136,22 +4206,22 @@ impl TypeInference {
             bool,
         ) -> Result<(NodeId, Type), InternalCompilationError>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        self.infer_access_chain_with_body_access(
+        self.infer_access_chain_for_use(
             env,
             place,
             mode,
-            hir::PlaceAccess::Alias,
+            AccessChainUse::Ordinary,
             expr_span,
             build_body,
         )
     }
 
-    fn infer_access_chain_with_body_access(
+    fn infer_access_chain_for_use(
         &mut self,
         env: &mut TypingEnv,
         place: AccessChain,
         mode: MutType,
-        access: hir::PlaceAccess,
+        chain_use: AccessChainUse,
         expr_span: Location,
         build_body: impl FnOnce(
             &mut Self,
@@ -4171,7 +4241,7 @@ impl TypeInference {
             root_ty,
             root_mut,
             mode,
-            access,
+            chain_use,
             false,
             expr_span,
             Box::new(build_body),
@@ -4188,7 +4258,7 @@ impl TypeInference {
         place_ty: Type,
         place_mut: MutType,
         mode: MutType,
-        access: hir::PlaceAccess,
+        chain_use: AccessChainUse,
         inside_yielded: bool,
         expr_span: Location,
         build_body: WithYieldedBodyBuilder<'a>,
@@ -4258,7 +4328,7 @@ impl TypeInference {
                         subscript_id,
                         *name,
                         member_kind,
-                        access,
+                        chain_use.access(),
                         inside_yielded,
                         expr_span,
                         SubscriptReceiver {
@@ -4275,7 +4345,7 @@ impl TypeInference {
                                 place_ty,
                                 MutType::mutable(),
                                 mode,
-                                access,
+                                chain_use,
                                 inside_yielded,
                                 expr_span,
                                 build_body,
@@ -4325,7 +4395,7 @@ impl TypeInference {
                                 slide_may_fail,
                             },
                             mode,
-                            access,
+                            chain_use.access(),
                             inside_yielded,
                             expr_span,
                             Box::new(move |this, env, place, place_ty, inside_yielded| {
@@ -4337,7 +4407,7 @@ impl TypeInference {
                                     place_ty,
                                     MutType::mutable(),
                                     mode,
-                                    access,
+                                    chain_use,
                                     inside_yielded,
                                     expr_span,
                                     build_body,
@@ -4354,7 +4424,7 @@ impl TypeInference {
                             next_ty,
                             next_mut,
                             mode,
-                            access,
+                            chain_use,
                             inside_yielded,
                             expr_span,
                             build_body,
@@ -4393,6 +4463,7 @@ impl TypeInference {
                     *array_span,
                     *index,
                     *step_span,
+                    chain_use,
                 )?;
                 self.infer_access_chain_steps_with_body(
                     env,
@@ -4402,7 +4473,7 @@ impl TypeInference {
                     next_ty,
                     next_mut,
                     mode,
-                    access,
+                    chain_use,
                     inside_yielded,
                     expr_span,
                     build_body,
@@ -4424,7 +4495,7 @@ impl TypeInference {
                     next_ty,
                     next_mut,
                     mode,
-                    access,
+                    chain_use,
                     inside_yielded,
                     expr_span,
                     build_body,
@@ -4440,7 +4511,7 @@ impl TypeInference {
                     ty: place_ty,
                     mut_ty: place_mut,
                 },
-                access == hir::PlaceAccess::Exclusive,
+                chain_use,
                 Box::new(move |this, env, accessor| {
                     let accessor = match accessor {
                         PreparedNamedSubscriptAccessor::Ready(call) => call,
@@ -4452,7 +4523,7 @@ impl TypeInference {
                         env,
                         accessor,
                         mode,
-                        access,
+                        chain_use.access(),
                         inside_yielded,
                         expr_span,
                         Box::new(move |this, env, place, place_ty, inside_yielded| {
@@ -4468,7 +4539,7 @@ impl TypeInference {
                                 // final place.
                                 MutType::mutable(),
                                 mode,
-                                access,
+                                chain_use,
                                 inside_yielded,
                                 expr_span,
                                 build_body,
@@ -4555,11 +4626,11 @@ impl TypeInference {
         let access_chain = Self::is_access_chain_expr(&env.ast_arena[place].kind);
         let (place, place_mut) = if access_chain {
             let chain = self.access_chain_for_expr(env, place);
-            self.infer_access_chain_with_body_access(
+            self.infer_access_chain_for_use(
                 env,
                 chain,
                 MutType::mutable(),
-                hir::PlaceAccess::Exclusive,
+                AccessChainUse::Destination,
                 span,
                 |_, _, place, ty, _| Ok((place, ty)),
             )?
@@ -4824,16 +4895,19 @@ impl TypeInference {
             .alloc(hir::Node::new(kind, Type::unit(), effects, span)))
     }
 
-    /// Keeps an unused place binding to preserve the place/body boundary for assignment preparation.
+    /// Opens `place` before the body that `build_body` makes, which gets a reference to it: this
+    /// preserves the place/body boundary for assignment preparation.
     fn sequence_place_before_body(
         &mut self,
         env: &mut TypingEnv,
         place: NodeId,
-        body: NodeId,
         expr_span: Location,
+        build_body: impl FnOnce(&mut Self, &mut TypingEnv, NodeId) -> NodeId,
     ) -> NodeId {
         let place_ty = env.ir_arena[place].ty;
         let (env_size, binding) = self.push_yielded_binding(env, place_ty, expr_span);
+        let load = self.binding_load(env, binding, place_ty, expr_span);
+        let body = build_body(self, env, load);
         Self::close_binding_scope(env, env_size, expr_span);
         let effects =
             self.make_dependent_effect([&env.ir_arena[place].effects, &env.ir_arena[body].effects]);
@@ -4873,7 +4947,7 @@ impl TypeInference {
             sign_span,
         );
         if env.ir_arena[value_id].ty == Type::never() {
-            return Ok(self.sequence_place_before_body(env, place, value_id, expr_span));
+            return Ok(self.sequence_place_before_body(env, place, expr_span, |_, _, _| value_id));
         }
         Ok(self.assign_value_node_to_place(env, place, place_ty, value_id, expr_span, drop_old))
     }
@@ -5087,8 +5161,7 @@ impl TypeInference {
             .iter()
             .any(|node| env.ir_arena[*node].ty == Type::never())
         {
-            let nodes =
-                self.value_evaluation_prefix_nodes_for_many(env.ir_arena, call.args_node_ids);
+            let nodes = hir::evaluation_prefixes(env.ir_arena, call.args_node_ids);
             let effects = self.make_dependent_effect([&args_effects, &call.inst_fn_ty.effects]);
             return BuiltStaticCall {
                 node: self.diverging_prefix_node(env, nodes),
@@ -5281,6 +5354,7 @@ impl TypeInference {
             callee_span,
             drivers,
             last_running,
+            chain_use: AccessChainUse::Ordinary,
             expr_span,
         }
     }
@@ -5508,24 +5582,25 @@ impl TypeInference {
 
         let Some(driver) = driver else {
             // An argument written before an accessor that runs code: it is evaluated here.
-            let node = self.check_expr(
+            let node = self.check_argument(
                 env,
                 call.args[next],
-                arg_ty.ty,
-                arg_ty.mut_ty,
+                arg_ty,
                 call.callee_span,
+                call.chain_use,
             )?;
             let ty = env.ir_arena[node].ty;
-            if ty == Type::never() {
-                // It diverges: what follows is never reached.
-                return Ok((node, MutType::constant()));
-            }
             let argument = PreparedDrivenArg {
                 index,
                 node,
                 ty,
                 check: PreparedCheck::Done,
             };
+            if ty == Type::never() {
+                // It diverges: the call is what is written before it, which ends here.
+                prepared.push(argument);
+                return build_call(self, env, prepared);
+            }
             if call.kind.rooted_base() == Some(index) && !Self::is_bindable_place(env, node) {
                 // A value that the call roots its result in.
                 prepared.push(argument);
@@ -5551,16 +5626,20 @@ impl TypeInference {
         let mode = driver.mode;
         let bound = call.evaluates_first(index);
         let first_binding = self.accessor_bindings.len();
-        self.infer_access_chain_with_body(
+        // What is left of the call, until it is built within the chain.
+        let mut rest = Some((prepared, build_call));
+        let (chain, chain_mut) = self.infer_access_chain_for_use(
             env,
             driver.access_chain.clone(),
             mode,
+            call.chain_use.of_argument(mode),
             call.expr_span,
-            move |this: &mut TypeInference,
-                  env: &mut TypingEnv,
-                  place: NodeId,
-                  place_ty: Type,
-                  _inside_yielded: bool| {
+            |this: &mut TypeInference,
+             env: &mut TypingEnv,
+             place: NodeId,
+             place_ty: Type,
+             _inside_yielded: bool| {
+                let (mut prepared, build_call) = rest.take().expect("a chain ends once");
                 // An accessor was opened only where one was expected.
                 debug_assert!(
                     this.accessor_bindings.len() == first_binding
@@ -5612,7 +5691,18 @@ impl TypeInference {
                 };
                 Ok((node, env.ir_arena[node].ty))
             },
-        )
+        )?;
+        let Some((mut prepared, build_call)) = rest else {
+            return Ok((chain, chain_mut));
+        };
+        // The chain diverges before its end.
+        prepared.push(PreparedDrivenArg {
+            index,
+            node: chain,
+            ty: env.ir_arena[chain].ty,
+            check: PreparedCheck::Type,
+        });
+        build_call(self, env, prepared)
     }
 
     /// Builds what is left of `call` from its argument `driver` on, whose mode is not known.
@@ -5642,10 +5732,11 @@ impl TypeInference {
         // chain binds, the arguments within the chain whose own chain is pending, and whether
         // the chain opens a slide that may fail.
         let mut opened = None;
-        let chain = self.infer_access_chain_with_body(
+        let chain = self.infer_access_chain_for_use(
             env,
             driver.access_chain.clone(),
             mode,
+            call.chain_use.of_argument(mode),
             call.expr_span,
             |this: &mut TypeInference,
              env: &mut TypingEnv,
@@ -5765,10 +5856,16 @@ impl TypeInference {
         path_span: Location,
         expr_span: Location,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        let (args_node_ids, args_effects, diverges) =
-            self.check_args_until_never(env, args, &target.inst_fn_ty.args, &prepared, path_span)?;
+        let (args_node_ids, args_effects, diverges) = self.check_args_until_never(
+            env,
+            args,
+            &target.inst_fn_ty.args,
+            &prepared,
+            path_span,
+            AccessChainUse::Ordinary,
+        )?;
         if diverges {
-            let nodes = self.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_node_ids);
+            let nodes = hir::evaluation_prefixes(env.ir_arena, args_node_ids);
             let node = self.alloc_diverging_prefix_node(env, nodes, args_effects, expr_span);
             return Ok((node, MutType::constant()));
         }
@@ -6788,36 +6885,6 @@ impl TypeInference {
             .collect()
     }
 
-    fn value_evaluation_prefix_nodes(&self, arena: &NodeArena, node_id: NodeId) -> Vec<NodeId> {
-        if node_is_place_reference(arena, node_id) {
-            self.place_evaluation_prefix_nodes(arena, node_id)
-        } else {
-            vec![node_id]
-        }
-    }
-
-    fn value_evaluation_prefix_nodes_for_many(
-        &self,
-        arena: &NodeArena,
-        node_ids: impl IntoIterator<Item = NodeId>,
-    ) -> Vec<NodeId> {
-        node_ids
-            .into_iter()
-            .flat_map(|node_id| self.value_evaluation_prefix_nodes(arena, node_id))
-            .collect()
-    }
-
-    fn place_evaluation_prefix_nodes(&self, arena: &NodeArena, node_id: NodeId) -> Vec<NodeId> {
-        match &arena[node_id].kind {
-            NodeKind::LoadLocal(_) => Vec::new(),
-            NodeKind::Project(project) => self.place_evaluation_prefix_nodes(arena, project.value),
-            NodeKind::FieldAccess(field_access) => {
-                self.place_evaluation_prefix_nodes(arena, field_access.value)
-            }
-            _ => vec![node_id],
-        }
-    }
-
     fn discard_unused_value(
         &mut self,
         env: &mut TypingEnv,
@@ -6845,7 +6912,7 @@ impl TypeInference {
             return value;
         }
 
-        let prefix = self.value_evaluation_prefix_nodes(env.ir_arena, value);
+        let prefix = hir::evaluation_prefix(env.ir_arena, value);
         match prefix.len() {
             0 => env.ir_arena.alloc(hir::Node::new(
                 NodeKind::Immediate(LiteralValue::new_native(())),
@@ -7036,13 +7103,18 @@ impl TypeInference {
             .collect::<Vec<_>>();
         let drivers = self.driven_access_chain_args(env, args, modes);
         if drivers.is_empty() {
-            let (args_nodes, args_effects, args_diverge) =
-                self.check_args_until_never(env, args, &args_tys, &[], func_span)?;
+            let (args_nodes, args_effects, args_diverge) = self.check_args_until_never(
+                env,
+                args,
+                &args_tys,
+                &[],
+                func_span,
+                AccessChainUse::Ordinary,
+            )?;
             if args_diverge {
-                let nodes = self
-                    .value_evaluation_prefix_nodes(env.ir_arena, func_node_id)
+                let nodes = hir::evaluation_prefix(env.ir_arena, func_node_id)
                     .into_iter()
-                    .chain(self.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_nodes))
+                    .chain(hir::evaluation_prefixes(env.ir_arena, args_nodes))
                     .collect::<Vec<_>>();
                 let effects = self.make_dependent_effect([&func_effects, &args_effects]);
                 return Ok(self.diverging_prefix_result(env, nodes, effects));
@@ -7081,11 +7153,16 @@ impl TypeInference {
         let build_call = |function: NodeId| -> DrivenCallBuilder<'_> {
             let func_effects = func_effects.clone();
             Box::new(move |this, env, prepared| {
-                let (args_nodes, args_effects, diverges) =
-                    this.check_args_until_never(env, args, &args_tys, &prepared, func_span)?;
+                let (args_nodes, args_effects, diverges) = this.check_args_until_never(
+                    env,
+                    args,
+                    &args_tys,
+                    &prepared,
+                    func_span,
+                    AccessChainUse::Ordinary,
+                )?;
                 if diverges {
-                    let nodes =
-                        this.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_nodes);
+                    let nodes = hir::evaluation_prefixes(env.ir_arena, args_nodes);
                     let node =
                         this.alloc_diverging_prefix_node(env, nodes, args_effects, expr_span);
                     return Ok((node, MutType::constant()));
@@ -7253,10 +7330,10 @@ impl TypeInference {
                     &target.inst_fn_ty.args,
                     &[],
                     path_span,
+                    AccessChainUse::Ordinary,
                 )?;
                 if args_diverge {
-                    let nodes =
-                        self.value_evaluation_prefix_nodes_for_many(env.ir_arena, args_node_ids);
+                    let nodes = hir::evaluation_prefixes(env.ir_arena, args_node_ids);
                     self.diverging_prefix_result(env, nodes, args_effects)
                 } else {
                     if let Some(constraint) = target.have_trait_constraint {
@@ -7315,8 +7392,14 @@ impl TypeInference {
                     .iter()
                     .map(|ty| FnArgType::new(*ty, MutType::constant()))
                     .collect::<Vec<_>>();
-                let (node_ids, effects, diverges) =
-                    self.check_args_until_never(env, args, &expected_tys, &[], expr_span)?;
+                let (node_ids, effects, diverges) = self.check_args_until_never(
+                    env,
+                    args,
+                    &expected_tys,
+                    &[],
+                    expr_span,
+                    AccessChainUse::Ordinary,
+                )?;
                 if diverges {
                     self.diverging_prefix_result(env, node_ids, effects)
                 } else {
@@ -7524,7 +7607,8 @@ impl TypeInference {
 
     /// Checks the arguments `args` against `arg_tys`, in order, until one diverges. Those in
     /// `prepared` were inferred before: what is left of their check is done here. Gives the
-    /// nodes of the arguments, their effects, and whether one diverges.
+    /// nodes of the arguments, their effects, and whether one diverges. `chain_use` is that of
+    /// the chain that they are the arguments of an access of.
     fn check_args_until_never(
         &mut self,
         env: &mut TypingEnv,
@@ -7532,6 +7616,7 @@ impl TypeInference {
         arg_tys: &[FnArgType],
         prepared: &[PreparedDrivenArg],
         expected_span: Location,
+        chain_use: AccessChainUse,
     ) -> Result<(Vec<NodeId>, EffType, bool), InternalCompilationError> {
         let mut node_ids = Vec::with_capacity(args.len());
         let mut effects = Vec::with_capacity(args.len());
@@ -7564,7 +7649,7 @@ impl TypeInference {
                     }
                     prepared.node
                 }
-                None => self.check_expr(env, *arg, arg_ty.ty, arg_ty.mut_ty, expected_span)?,
+                None => self.check_argument(env, *arg, *arg_ty, expected_span, chain_use)?,
             };
             let ty = env.ir_arena[node_id].ty;
             let expr_effects = env.ir_arena[node_id].effects.clone();
@@ -7577,6 +7662,59 @@ impl TypeInference {
         }
         let combined_effects = self.make_dependent_effect(&effects);
         Ok((node_ids, combined_effects, diverges))
+    }
+
+    /// Checks `arg`, an argument of a call or of an access of a chain built for `chain_use`.
+    fn check_argument(
+        &mut self,
+        env: &mut TypingEnv,
+        arg: DExprId,
+        arg_ty: FnArgType,
+        expected_span: Location,
+        chain_use: AccessChainUse,
+    ) -> Result<NodeId, InternalCompilationError> {
+        if Self::is_access_chain_expr(&env.ast_arena[arg].kind) {
+            return self.check_access_chain(
+                env,
+                arg,
+                arg_ty.ty,
+                arg_ty.mut_ty,
+                expected_span,
+                chain_use.of_argument(arg_ty.mut_ty),
+            );
+        }
+        self.check_expr(env, arg, arg_ty.ty, arg_ty.mut_ty, expected_span)
+    }
+
+    fn check_access_chain(
+        &mut self,
+        env: &mut TypingEnv,
+        expr_id: DExprId,
+        expected_ty: Type,
+        expected_mut: MutType,
+        expected_span: Location,
+        chain_use: AccessChainUse,
+    ) -> Result<NodeId, InternalCompilationError> {
+        let expr_span = env.ast_arena[expr_id].span;
+        let chain = self.access_chain_for_expr(env, expr_id);
+        let (node_id, actual_mut) = self.infer_access_chain_for_use(
+            env,
+            chain,
+            expected_mut,
+            chain_use,
+            expr_span,
+            |_, _, place, place_ty, _inside_yielded| Ok((place, place_ty)),
+        )?;
+        let node_ty = env.ir_arena[node_id].ty;
+        self.add_argument_type_constraint(
+            node_ty,
+            expr_span,
+            expected_ty,
+            expected_mut,
+            expected_span,
+        );
+        self.add_mut_be_at_least_constraint(actual_mut, expr_span, expected_mut, expected_span);
+        Ok(node_id)
     }
 
     pub fn check_expr(
@@ -7626,24 +7764,14 @@ impl TypeInference {
         }
 
         if Self::is_access_chain_expr(&expr.kind) {
-            let chain = self.access_chain_for_expr(env, expr_id);
-            let (node_id, actual_mut) = self.infer_access_chain_with_body(
+            return self.check_access_chain(
                 env,
-                chain,
-                expected_mut,
-                expr_span,
-                |_, _, place, place_ty, _inside_yielded| Ok((place, place_ty)),
-            )?;
-            let node_ty = env.ir_arena[node_id].ty;
-            self.add_argument_type_constraint(
-                node_ty,
-                expr_span,
+                expr_id,
                 expected_ty,
                 expected_mut,
                 expected_span,
+                AccessChainUse::Ordinary,
             );
-            self.add_mut_be_at_least_constraint(actual_mut, expr_span, expected_mut, expected_span);
-            return Ok(node_id);
         }
 
         // Other cases, infer and add constraints

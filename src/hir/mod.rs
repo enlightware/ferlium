@@ -192,6 +192,27 @@ pub type UNodeArena = NodeArena<Unelaborated>;
 /// A HIR arena after elaboration.
 pub type ENodeArena = NodeArena<Elaborated>;
 
+/// What evaluating `node` without using its result runs: a place in storage runs nothing.
+pub(crate) fn evaluation_prefix(arena: &UNodeArena, node: UNodeId) -> Vec<UNodeId> {
+    match &arena[node].kind {
+        NodeKind::LoadLocal(_) => Vec::new(),
+        NodeKind::Project(project) => evaluation_prefix(arena, project.value),
+        NodeKind::FieldAccess(access) => evaluation_prefix(arena, access.value),
+        _ => vec![node],
+    }
+}
+
+/// What evaluating `nodes` in order without using their results runs.
+pub(crate) fn evaluation_prefixes(
+    arena: &UNodeArena,
+    nodes: impl IntoIterator<Item = UNodeId>,
+) -> Vec<UNodeId> {
+    nodes
+        .into_iter()
+        .flat_map(|node| evaluation_prefix(arena, node))
+        .collect()
+}
+
 pub(crate) fn node_is_place_reference(arena: &NodeArena, node_id: NodeId) -> bool {
     use NodeKind::*;
 

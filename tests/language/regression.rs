@@ -1462,6 +1462,60 @@ fn a_call_copies_a_trivially_copied_type_without_its_value() {
         .expect_mutable_paths_overlap();
 }
 
+/// A write through a subscript evaluates its receiver once, before the right-hand side, also when
+/// the receiver is a value computed from a member of a type.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_write_computes_its_receiver_from_a_member() {
+    let prelude = "struct P { a: int, b: int }
+        struct O { p: P }
+        subscript P.item(self) -> int { ref { self.a } mut { self.b } }
+        subscript P.slow(self) -> int { ref { let n = self.a; yield n } mut { let mut n = self.b; yield n; self.b = n } }
+        subscript O.part(self) -> P { ref { self.p } mut { self.p } }
+        subscript save(v: int, out: &mut int) -> int { mut { let mut n = v; yield n; out = n } }
+        fn rd(x: int) -> int { x }
+        fn wr(x: &mut int) -> int { x += 1; x }
+        fn two(a: &mut int, b: &mut int) -> int { a += 1; b += 2; a + b }
+        fn leave(a: int, b: int) -> int { a + b }
+        fn go() -> (int, int, int) { let mut a = 3; let mut q = P { a: 2, b: 6 }; let mut o = O { p: P { a: 4, b: 8 } }; BODY; (a, q.a, q.b) }
+        go()";
+    for (body, result) in [
+        ("(rd(q.item))->[save](a) = 5", (5, 2, 6)),
+        ("(rd(q.item))->[save](a) += 5", (7, 2, 6)),
+        ("(q.item + 1)->[save](a) += 5", (8, 2, 6)),
+        ("(rd(q.slow))->[save](a) += 5", (7, 2, 6)),
+        ("(rd(o.part.item))->[save](a) += 5", (9, 2, 6)),
+        ("(wr(q.item))->[save](a) += 5", (12, 2, 7)),
+        ("(wr(q.slow))->[save](a) += 5", (12, 2, 7)),
+        ("(two(q.item, o.p.a))->[save](a) += 5", (18, 2, 7)),
+        // The right-hand side runs after the receiver, which keeps the value it had.
+        ("(rd(q.item))->[save](a) += { q.a = 9; 5 }", (7, 9, 6)),
+        // The member is closed once the receiver is computed: the rest may use it again.
+        ("(wr(q.slow))->[save](a) += wr(q.slow)", (15, 2, 8)),
+        ("(wr(q.slow))->[save](q.item) += 5", (3, 2, 12)),
+        // The receiver leaves the function while its member is open.
+        (
+            "(leave(q.item, { return (a, q.a, 9) }))->[save](a) = 5",
+            (3, 2, 9),
+        ),
+        (
+            "(rd([4, 7, 1][q.item]))->[save](a) += { return (a, q.a, 8) }",
+            (3, 2, 8),
+        ),
+        // Without a member.
+        ("(rd(q.a))->[save](a) += 5", (7, 2, 6)),
+    ] {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        let source = prelude.replace("BODY", body);
+        assert_val_eq!(
+            session.run(&source),
+            int_tuple!(result.0, result.1, result.2),
+            "{body}"
+        );
+    }
+}
+
 /// A value lent by an unknown subscript is passed by value to an unknown callee, a function or a
 /// subscript, while the accessor that lends it stays open.
 #[test]
