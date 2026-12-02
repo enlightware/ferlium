@@ -17,7 +17,7 @@ use crate::{
     },
     hir::{
         DrivenArgument, DrivenCallId,
-        borrow_checker::{BorrowContext, evaluation_may_write_place},
+        borrow_checker::{BorrowContext, argument_snapshots, bound_place_needs_snapshot},
         dictionary::{
             DictElaborationCtx, DictionaryReq, EvidenceBindingSource, ExtraParameters,
             LateFunctionInstData, StaticEvidence, instantiate_dictionary_requirements,
@@ -2573,37 +2573,17 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         &mut self,
         src: &UNodeArena,
         arguments: &[CallArgument],
-        returns_caller_rooted_place: bool,
+        returns_place: bool,
         node_span: Location,
     ) -> Result<ElaboratedCallArguments, InternalCompilationError> {
-        let mut snapshot = vec![false; arguments.len()];
-        let caller_rooted_base = returns_caller_rooted_place.then(|| {
-            hir::addressor_place_base_argument_index(src, arguments)
-                .expect("addressor-place application should have a base argument")
-        });
-
         let borrow_context = BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases);
-        for (let_index, mutable_index) in
-            hir::borrow_checker::let_arguments_overlapping_mutable(src, arguments, &borrow_context)
-        {
-            if caller_rooted_base == Some(let_index) {
-                return Err(internal_compilation_error!(MutablePathsOverlap {
-                    a_span: src[arguments[let_index].value].span,
-                    b_span: src[arguments[mutable_index].value].span,
-                    fn_span: node_span,
-                }));
-            }
-            snapshot[let_index] = true;
-        }
-
-        for (let_index, _) in hir::borrow_checker::let_arguments_overlapping_later_argument_writes(
-            src,
-            arguments,
-            &borrow_context,
-        ) {
-            if caller_rooted_base != Some(let_index) {
-                snapshot[let_index] = true;
-            }
+        let snapshots = argument_snapshots(src, arguments, returns_place, &borrow_context);
+        if let Some((base_index, mutable_index)) = snapshots.base_overlap {
+            return Err(internal_compilation_error!(MutablePathsOverlap {
+                a_span: src[arguments[base_index].value].span,
+                b_span: src[arguments[mutable_index].value].span,
+                fn_span: node_span,
+            }));
         }
 
         // Resolve the complete plan before rewriting an argument. This keeps conflict
@@ -2617,7 +2597,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 // needs neither a snapshot nor an owned call lifetime, even if conservative path
                 // analysis happened to classify its place as overlapping.
                 ArgumentLifetimePlan::Direct
-            } else if snapshot[index] {
+            } else if snapshots.needed[index] {
                 let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, node_span)?;
                 let drop = if matches!(clone, ResolvedLocalClone::TrivialCopy) {
                     None
@@ -3752,17 +3732,12 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             }
             WithPlace(node) => {
                 let place = self.elaborate_node(src, node.place)?;
-                // A binding that is only read stands for the value that its place has where
-                // it opens. That is the place itself, unless the body may write it.
-                let binding = &self.locals[node.binding.as_index()];
-                if !binding.mut_ty.is_mutable()
-                    && evaluation_may_write_place(
-                        src,
-                        node.body,
-                        node.place,
-                        &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
-                    )
-                {
+                if bound_place_needs_snapshot(
+                    src,
+                    node,
+                    self.locals[node.binding.as_index()].mut_ty,
+                    &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
+                ) {
                     return self.snapshot_bound_place(src, node, place, node_span);
                 }
                 if node.access == hir::PlaceAccess::Alias

@@ -12,8 +12,7 @@ use crate::{
     hir::{
         self, NodeArena, NodeId, NodeKind,
         borrow_checker::{
-            BorrowContext, call_arguments, evaluation_may_write_place,
-            let_arguments_overlapping_later_argument_writes, let_arguments_overlapping_mutable,
+            BorrowContext, argument_snapshots, bound_place_needs_snapshot, call_arguments,
         },
         function::ArgConvention,
     },
@@ -31,7 +30,7 @@ use crate::{
     },
     types::{
         mutability::MutType,
-        trait_solver::TraitSolver,
+        trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{ArgumentId, CallResultConvention, Type, TypeKind, TypeVar},
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
@@ -419,7 +418,7 @@ impl UnifiedTypeInference {
         hir::argument::place_arguments(arena, root, locals, &mut needs_value);
         for node in needs_value {
             let node = &arena[node];
-            self.add_activated_value_constraint(value_trait_id, node.ty, node.span, env)?;
+            self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
         }
         let mut calls = Vec::new();
         let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls)?;
@@ -585,8 +584,7 @@ impl UnifiedTypeInference {
     ///
     /// Such a call gets all its requirements here, and a call through a value that is not
     /// decided yet gets none: a requirement is not taken back. A call of another kind had its
-    /// own at the walk, but for what an argument writes while it is evaluated, which a call
-    /// within that argument can now do.
+    /// own at the walk, but for the snapshots that a call within an argument now makes needed.
     #[allow(clippy::too_many_arguments)]
     fn add_call_argument_value_constraints(
         &mut self,
@@ -604,19 +602,16 @@ impl UnifiedTypeInference {
             NodeKind::WithPlace(with) => Some((with.binding, with.place, with.body)),
             _ => None,
         };
-        // A place bound for a body that only reads it is a snapshot if that body may write it,
-        // as elaboration will decide.
         if let NodeKind::WithPlace(with) = &arena[node].kind
-            && locals[with.binding.as_index()].mut_ty == MutType::constant()
-            && evaluation_may_write_place(
+            && bound_place_needs_snapshot(
                 arena,
-                with.body,
-                with.place,
+                with,
+                locals[with.binding.as_index()].mut_ty,
                 &BorrowContext::new(env.modules, aliases),
             )
         {
             let ty = arena[with.place].ty;
-            self.add_activated_value_constraint(value_trait_id, ty, arena[node].span, env)?;
+            self.add_copied_value_constraint(value_trait_id, ty, arena[node].span, env)?;
             binding = None;
         }
         let mut holds_call = false;
@@ -650,24 +645,13 @@ impl UnifiedTypeInference {
         if !decided && (through_value || !holds_call) {
             return Ok(holds_call);
         }
-        let context = BorrowContext::new(env.modules, aliases);
-        let mut needs_value = vec![false; arguments.len()];
-        for (let_index, _) in
-            let_arguments_overlapping_later_argument_writes(arena, arguments, &context)
-        {
-            needs_value[let_index] = true;
-        }
-        if decided {
-            for (let_index, _) in let_arguments_overlapping_mutable(arena, arguments, &context) {
-                needs_value[let_index] = true;
-            }
-        }
-        // A returned place stays rooted in the caller's storage, which is not snapshotted.
-        if hir::node_is_place_reference(arena, node)
-            && let Some(base) = hir::addressor_place_base_argument_index(arena, arguments)
-        {
-            needs_value[base] = false;
-        }
+        let mut needs_value = argument_snapshots(
+            arena,
+            arguments,
+            hir::node_is_place_reference(arena, node),
+            &BorrowContext::new(env.modules, aliases),
+        )
+        .needed;
         if decided {
             for (index, argument) in arguments.iter().enumerate() {
                 // A value that is not in caller storage is held in a temporary for the call.
@@ -682,7 +666,7 @@ impl UnifiedTypeInference {
         for (argument, needs_value) in arguments.iter().zip(needs_value) {
             if needs_value {
                 let ty = arena[argument.value].ty;
-                self.add_activated_value_constraint(value_trait_id, ty, span, env)?;
+                self.add_copied_value_constraint(value_trait_id, ty, span, env)?;
             }
         }
         Ok(true)
@@ -846,6 +830,25 @@ impl UnifiedTypeInference {
             self.activate_take_local_value_constraints(arena, child, locals, value_trait_id, env)?;
         }
         Ok(())
+    }
+
+    /// Asks for the `Value` of a type that a call copies or holds in a temporary. As where the
+    /// callee is known and in elaboration, a concrete type that is copied trivially needs none.
+    fn add_copied_value_constraint(
+        &mut self,
+        value_trait_id: TraitId,
+        ty: Type,
+        span: Location,
+        env: ModuleEnv<'_>,
+    ) -> Result<(), InternalCompilationError> {
+        let ty = self.substitute_in_type(ty)?;
+        if ty.is_constant()
+            && TraitSolverProbe::from_module(env.current, env.modules)
+                .concrete_type_is_trivial_copy(ty)
+        {
+            return Ok(());
+        }
+        self.add_activated_value_constraint(value_trait_id, ty, span, env)
     }
 
     fn add_activated_value_constraint(

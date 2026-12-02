@@ -32,10 +32,7 @@ use crate::{
         self, CallArgument, DrivenArgument, DrivenCallId, FieldAccess as HirFieldAccess, LoopId,
         NodeArena, NodeId, NodeKind, Project as HirProject, StoreLocal, Variant as HirVariant,
         addressor_place_base_argument_index,
-        borrow_checker::{
-            BorrowContext, let_arguments_overlapping_later_argument_writes,
-            let_arguments_overlapping_mutable,
-        },
+        borrow_checker::{BorrowContext, argument_snapshots},
         function::{ArgConvention, CallableDefinition, arg_conventions_for_args},
         hir_syn, node_is_place_reference, node_is_stable_place_reference,
         node_is_stable_storage_place_reference, node_may_be_place_reference,
@@ -5888,37 +5885,12 @@ impl TypeInference {
         args: &mut [NodeId],
         arg_tys: &[FnArgType],
         abi_arg_tys: &[FnArgType],
-        returns_caller_rooted_place: bool,
+        returns_place: bool,
         span: Location,
         visible_arg_passing_override: Option<&[ArgConvention]>,
     ) -> Vec<CallArgument> {
         let arg_passing =
             self.argument_passing_for_args(arg_tys, abi_arg_tys, visible_arg_passing_override);
-        let source_arguments =
-            CallArgument::from_value_slice_and_passing(args, arg_passing.clone());
-        let caller_rooted_base = returns_caller_rooted_place.then(|| {
-            addressor_place_base_argument_index(env.ir_arena, &source_arguments)
-                .expect("addressor-place application should have a base argument")
-        });
-        let mut needs_snapshot_constraint = vec![false; args.len()];
-        for (let_index, _) in let_arguments_overlapping_later_argument_writes(
-            env.ir_arena,
-            &source_arguments,
-            &BorrowContext::new(env.module_env.modules, &env.place_aliases),
-        ) {
-            // A place-returning addressor's base identifies caller storage rather than observing
-            // its current value. A later argument may finish mutating that storage before the
-            // addressor accesses it, but the returned place must remain rooted in the caller.
-            if caller_rooted_base != Some(let_index) {
-                needs_snapshot_constraint[let_index] = true;
-            }
-        }
-        for (index, needs_constraint) in needs_snapshot_constraint.iter().copied().enumerate() {
-            if needs_constraint {
-                self.add_call_argument_value_constraint(env, arg_tys[index].ty, span);
-            }
-        }
-
         for ((arg, arg_ty), passing) in args.iter_mut().zip(arg_tys).zip(&arg_passing) {
             match passing {
                 ArgConvention::MutableRef => {
@@ -5945,20 +5917,18 @@ impl TypeInference {
             }
         }
         let arguments = CallArgument::from_value_slice_and_passing(args, arg_passing);
-        let overlaps = let_arguments_overlapping_mutable(
+        // Elaboration decides on the arguments as they are now prepared, and reports an overlap
+        // of the base of a returned place.
+        let snapshots = argument_snapshots(
             env.ir_arena,
             &arguments,
+            returns_place,
             &BorrowContext::new(env.module_env.modules, &env.place_aliases),
         );
-        let mut snapshotted = vec![false; arguments.len()];
-        for (let_index, _) in overlaps {
-            // A returned place must stay rooted in caller storage. Elaboration reports
-            // the overlap instead of snapshotting its base into short-lived storage.
-            if caller_rooted_base == Some(let_index) || snapshotted[let_index] {
-                continue;
+        for (arg_ty, needed) in arg_tys.iter().zip(snapshots.needed) {
+            if needed {
+                self.add_call_argument_value_constraint(env, arg_ty.ty, span);
             }
-            snapshotted[let_index] = true;
-            self.add_call_argument_value_constraint(env, arg_tys[let_index].ty, span);
         }
         arguments
     }

@@ -1386,6 +1386,82 @@ fn a_receiver_is_snapshotted_as_the_member_known_late_asks() {
     }
 }
 
+/// A call copies a type that is copied trivially without its `Value`, whether its passing is
+/// known at once or late, and whatever a call in a later argument makes it look at again.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_copies_a_trivially_copied_type_without_its_value() {
+    let prelude = "#[no_derive_value]
+        struct Hidden(int)
+        fn consume(a: Hidden, b: &mut Hidden, n: int) -> int { b.0 = 5; a.0 * 10 + n }
+        fn pair(a: Hidden, n: int) -> int { a.0 * 10 + n }
+        fn one(a: Hidden) -> int { a.0 }
+        fn touch(x: &mut Hidden) -> int { x.0 = 7; 1 }
+        subscript part(v: Hidden, i: int) -> int { ref { let n = v.0 + i; yield n } }
+        subscript whole(v: &mut Hidden, i: int) -> Hidden { ref { v } mut { v } }
+        subscript two(v: int, a: Hidden) -> int { ref { let n = v + a.0; yield n } }
+        ";
+    for (demo, result) in [
+        // Callees that are known, looked at again for the call in the last argument.
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { consume(x, x, k()) }",
+            31,
+        ),
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let mut c = consume; c(x, x, k()) }",
+            31,
+        ),
+        // Snapshots and temporaries of calls through values.
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let c = consume; c(x, x, 1) }",
+            31,
+        ),
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let mut c = pair; c(x, touch(x)) }",
+            31,
+        ),
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let mut c = one; c(Hidden(4)) }",
+            4,
+        ),
+        // The receiver of an access, and an argument read before it.
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let t = part; x->[t](touch(x)) }",
+            4,
+        ),
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let mut t = part; x->[t](touch(x)) }",
+            4,
+        ),
+        (
+            "(x: &mut Hidden, k: () -> int) -> int { let mut t = two; 7->[t](x->[whole](0)) }",
+            10,
+        ),
+    ] {
+        let mut session = TestSession::new();
+        session.allow_unsafe();
+        session.allow_experimental();
+        let source = format!("{prelude} fn demo{demo} let mut h = Hidden(3); demo(h, || 1)");
+        assert_val_eq!(session.run(&source), int(result), "{demo}");
+    }
+
+    // The base of a returned place is never copied: its overlap is what is reported.
+    let mut session = TestSession::new();
+    session.allow_unsafe();
+    session.allow_experimental();
+    session
+        .fail_compilation(&format!(
+            "{prelude}
+            subscript at(v: [int], n: &mut int, a: Hidden, b: &mut Hidden, i: int) -> int {{
+                ref {{ v[i] }}
+            }}
+            fn demo(v: &mut [int], h: &mut Hidden, k: () -> int) -> int {{
+                v->[at](v[0], h, h, k())
+            }}"
+        ))
+        .expect_mutable_paths_overlap();
+}
+
 /// Uses of one callee share its modes, and the receiver mode of a subscript waits for them: the
 /// modes of the callee are decided first, whatever its uses, and the subscript then gives the
 /// mode of its receiver.

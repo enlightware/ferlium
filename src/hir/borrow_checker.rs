@@ -16,7 +16,7 @@ use crate::{
     format::FormatWith,
     hir::{
         CallArgument, ENodeArena, ENodeId, Elaborated, HirPhase, NodeArena, NodeId, NodeKind,
-        PlaceAccess, Unelaborated, addressor_place_base_argument_index,
+        PlaceAccess, Unelaborated, WithPlace, addressor_place_base_argument_index,
         elaborated_node_is_place_reference, function::ArgConvention, node_is_place_reference,
         value::LiteralValue,
     },
@@ -27,6 +27,7 @@ use crate::{
         string::{StaticStr, string_type},
     },
     types::{
+        mutability::MutType,
         trait_solver::TraitSolver,
         r#type::{Type, TypeKind},
         type_like::TypeLike,
@@ -342,18 +343,66 @@ fn evaluation_may_write_path(
         .any(|child| evaluation_may_write_path(arena, child, observed, context))
 }
 
-/// Whether evaluating `node_id` may write the place `place`, where that is caller storage.
+/// Whether the binding of `node` is a snapshot of its place, taken where it opens.
 ///
-/// A place bound for a body that only reads it stands for the value it has where the binding
-/// opens. If the body may write it, that value needs a snapshot at that point.
-pub(crate) fn evaluation_may_write_place(
+/// A binding that is only read stands for the value that its place has there. That is the place
+/// itself, unless the body may write it. Type inference asks for the `Value` of the snapshots
+/// that elaboration makes, so both decide here.
+pub(crate) fn bound_place_needs_snapshot(
     arena: &NodeArena,
-    node_id: NodeId,
-    place: NodeId,
+    node: &WithPlace,
+    binding_mut_ty: MutType,
     context: &BorrowContext<'_>,
 ) -> bool {
-    Path::try_from_node(arena, place, context)
-        .is_some_and(|observed| evaluation_may_write_path(arena, node_id, &observed, context))
+    binding_mut_ty == MutType::constant()
+        && Path::try_from_node(arena, node.place, context)
+            .is_some_and(|observed| evaluation_may_write_path(arena, node.body, &observed, context))
+}
+
+/// Which arguments of a call are snapshotted where they are evaluated.
+///
+/// Type inference asks for the `Value` of the snapshots that elaboration makes, so both decide
+/// here.
+pub(crate) struct ArgumentSnapshots {
+    /// For each argument, whether it is snapshotted.
+    pub needed: Vec<bool>,
+    /// The base of the returned place and the mutable argument that it overlaps, if it does. The
+    /// base stays rooted in the caller's storage, so it cannot be snapshotted: it is an error.
+    pub base_overlap: Option<(usize, usize)>,
+}
+
+/// Decides which by-value arguments are snapshotted: those that a later argument may write while
+/// it is evaluated, and those that overlap a mutable argument. `returns_place` tells that the
+/// call returns a place, which is rooted in the caller's storage: its base is not snapshotted.
+pub(crate) fn argument_snapshots(
+    arena: &NodeArena,
+    arguments: &[CallArgument],
+    returns_place: bool,
+    context: &BorrowContext<'_>,
+) -> ArgumentSnapshots {
+    let base = returns_place.then(|| {
+        addressor_place_base_argument_index(arena, arguments)
+            .expect("addressor-place application should have a base argument")
+    });
+    let mut needed = vec![false; arguments.len()];
+    let mut base_overlap = None;
+    for (let_index, mutable_index) in let_arguments_overlapping_mutable(arena, arguments, context) {
+        if base == Some(let_index) {
+            base_overlap.get_or_insert((let_index, mutable_index));
+        } else {
+            needed[let_index] = true;
+        }
+    }
+    for (let_index, _) in let_arguments_overlapping_later_argument_writes(arena, arguments, context)
+    {
+        if base != Some(let_index) {
+            needed[let_index] = true;
+        }
+    }
+    ArgumentSnapshots {
+        needed,
+        base_overlap,
+    }
 }
 
 /// Return each `Let` place whose observed value may be changed while a later argument is
@@ -363,7 +412,7 @@ pub(crate) fn evaluation_may_write_place(
 /// simultaneous `Let`/`MutableRef` conflict checked below: the write happens before the outer call,
 /// but after the earlier argument's source-level evaluation point. The earlier value therefore
 /// needs a snapshot at that point.
-pub(crate) fn let_arguments_overlapping_later_argument_writes(
+fn let_arguments_overlapping_later_argument_writes(
     arena: &NodeArena,
     arguments: &[CallArgument],
     context: &BorrowContext<'_>,
@@ -455,7 +504,7 @@ fn do_paths_overlap(a: &Path, b: &Path) -> bool {
 /// accesses may share a place; only immutable/mutable conflicts require a snapshot.
 ///
 /// An argument that is not caller storage cannot overlap caller storage, and is skipped.
-pub(crate) fn let_arguments_overlapping_mutable(
+fn let_arguments_overlapping_mutable(
     arena: &NodeArena,
     arguments: &[CallArgument],
     context: &BorrowContext<'_>,
