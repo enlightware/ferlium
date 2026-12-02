@@ -51,6 +51,7 @@ fuzz_target!(|tape: &[u8]| {
     };
 
     let mut session = CompilerSession::new();
+    session.set_allow_experimental(true);
     let Ok(CompilationOutput { module_id, expr }) = session.compile_for(
         ExecutionTarget::Mir,
         &source,

@@ -104,3 +104,24 @@ path = "src/bin/deep_types_census.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "argument_modes"
+path = "fuzz_targets/argument_modes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_argument_modes_program"
+path = "src/bin/decode_argument_modes_program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "argument_modes_census"
+path = "src/bin/argument_modes_census.rs"
+test = false
+doc = false
+bench = false

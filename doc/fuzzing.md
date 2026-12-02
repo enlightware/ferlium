@@ -59,6 +59,7 @@ Targets:
   Each program also carries a web of impls, compiled in several orders that must agree.
 - `effect_selection` (`make fuzz-effect-selection`) generates programs in which effects could reach impl selection.
 - `deep_types` (`make fuzz-deep-types`) generates programs that chain and double the shapes that make types deep or large, past the compiler's limits.
+- `argument_modes` (`make fuzz-argument-modes`) generates programs that pass places and values to functions and subscripts, used by name, held in locals, or received as parameters.
 
 The raw byte target ignores invalid UTF-8 and inputs larger than 32 KiB.
 The grammar targets ignore invalid decision tapes, very large tapes, and generated source larger than 32 KiB.
@@ -102,3 +103,6 @@ Its programs are compiled as trusted code, so that they can implement `Value`.
 
 The deep types target makes the same backend checks, and checks that the compiler accepts each program or rejects it with one of its limits.
 Its artifacts are generator inputs: `decode_deep_types_program` prints the program one generates, and `deep_types_census` checks programs from pseudo-random inputs and reports the slowest.
+
+The argument modes target makes the same backend checks on each way of holding what a program calls, and checks that all the accepted ones behave alike.
+Its artifacts are generator inputs: `decode_argument_modes_program` prints the programs one generates, and `argument_modes_census` checks programs from pseudo-random inputs and counts those that run.

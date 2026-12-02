@@ -16,5 +16,6 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mut compiler = ferlium::Compiler::new();
+    compiler.set_allow_experimental(true);
     let _ = compiler.compile(src);
 });

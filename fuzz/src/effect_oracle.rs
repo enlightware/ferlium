@@ -127,6 +127,7 @@ pub fn check_source(source: &str) -> Report {
 pub fn check_source_with_trust(source: &str, trusted: bool) -> Report {
     let mut session = CompilerSession::new();
     session.set_allow_unsafe(trusted);
+    session.set_allow_experimental(true);
     register_effects(&mut session);
     let output = match session.compile(source, "program.fer", Path::single_str("program")) {
         Ok(output) => output,
