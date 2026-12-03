@@ -27,7 +27,7 @@ use std::{cell::OnceCell, collections::hash_map::Entry, iter::once};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    dataflow::{CallOperands, Root, call_operands},
+    dataflow::{ArgumentUse, CallOperands, Root, call_operands},
     provenance::{AddressorSummary, PlaceOrigins, ResultProvenance},
     site::OperationSite,
     stack_region,
@@ -468,19 +468,20 @@ pub(super) fn access(
                 return Access::Read;
             }
             if let Some(index) = position.checked_sub(start)
-                && let Some((_, convention)) = call.arguments.get(index)
+                && let Some((_, argument_use)) = call.arguments.get(index)
             {
                 if metadata
                     .as_deref()
                     .is_some_and(|metadata| metadata.owned_arguments.contains(index))
                 {
                     Access::Write
-                } else if rooted_reader && *convention == ArgConvention::MutableRef {
-                    Access::ReadMutable
-                } else if rooted_reader || *convention == ArgConvention::Let {
-                    Access::Read
                 } else {
-                    Access::Write
+                    match argument_use {
+                        // A rooted reader's place carries its owner.
+                        ArgumentUse::Read | ArgumentUse::Lent => Access::Read,
+                        ArgumentUse::Written if rooted_reader => Access::ReadMutable,
+                        ArgumentUse::Written => Access::Write,
+                    }
                 }
             } else if call.result.is_some() && operation.operands.get(position) == call.result {
                 Access::Write

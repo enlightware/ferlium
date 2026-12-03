@@ -318,10 +318,11 @@ actually fails is refused, so a failure the program may observe is never folded 
 
 **Escape rules decide whether anything folds at all.** A first version escaped every place reaching a
 call, which is safe and useless — every argument place in `2 + 3` is a call argument. What matters is
-the convention: `Let` is immutable and non-escaping by the language's own contract, a `MutableRef`
-argument escapes, and a call's result place is killed rather than escaped. A call that returns a place
-is an exception: its caller may write through that place, so all its arguments escape. Everything else
-is a whitelist; an operation with no transfer function escapes its place operands.
+how the call uses the argument. `ArgumentUse` tells it, to every pass: an argument is only *read*, is
+*written*, or is *lent* to a call that returns a place, because the caller may write through that
+place later. An argument that is only read does not escape, the others do, and a call's result place
+is killed rather than escaped. Everything else is a whitelist; an operation with no transfer function
+escapes its place operands.
 
 **Compile-time evaluation is a separate engine** (`mir::const_eval`) with its own tight budget and
 its own poisoning domain, reading *raw* bodies. Natives are the main path, not a special case: in
@@ -719,6 +720,11 @@ The same analysis merges loads at the start of each round: a `load` is keyed by 
 invalidated by any write to that place's root, so `x - x` reads `x` once and folding sees one value
 on both sides, and two calls reading the same argument compare equal. A loaded register outlives a
 `stack_restore`; only allocating its place again, in the next iteration of a loop, invalidates it.
+
+The members that a `ref mut` body with an `&access` parameter is built into are two functions, which
+often are the same code. `mir::pass::shared_member` tells so once per module, from its raw bodies,
+callees first, and optimization starts by calling the `ref` member for both. A read and a write of
+one element are then calls of one function, which call CSE merges.
 
 Call CSE runs inside each optimization round after specialization and before inlining. On
 `swap#spec:[int]`, four `array_index::ref_mut` calls become two before the accessor is copied, so the

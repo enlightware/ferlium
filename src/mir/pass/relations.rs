@@ -56,13 +56,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use ustr::Ustr;
 
 use super::{
-    dataflow::{PlaceBindings, Root, call_operands, escaping_roots, field_index},
+    dataflow::{ArgumentUse, PlaceBindings, Root, call_operands, escaping_roots, field_index},
     known_callee::{KnownCallee, KnownCallees, Layouts, RangeLayout},
     site::{OperationIndex, OperationSite},
 };
 use crate::{
     define_id_type, graph,
-    hir::function::ArgConvention,
     mir::{
         self, BlockId, Function, Operation, OperationKind, Parameter, ParameterId,
         dominance::Dominance, terminator::TerminatorKind, value::ValueId,
@@ -2076,8 +2075,8 @@ fn writes_only(
         }
         OperationKind::Call { .. } => call_operands(operation).is_some_and(|call| {
             call.result.is_some_and(names)
-                && !call.arguments.iter().any(|(operand, convention)| {
-                    matches!(convention, ArgConvention::MutableRef) && rooted(operand)
+                && !call.arguments.iter().any(|(operand, argument_use)| {
+                    *argument_use != ArgumentUse::Read && rooted(operand)
                 })
         }),
         _ => false,
@@ -2135,8 +2134,8 @@ fn writes_into(operation: &Operation, root: Root, register_places: &PlaceBinding
         OperationKind::Call { .. } => match call_operands(operation) {
             Some(call) => {
                 call.result.is_some_and(rooted)
-                    || call.arguments.iter().any(|(operand, convention)| {
-                        matches!(convention, ArgConvention::MutableRef) && rooted(operand)
+                    || call.arguments.iter().any(|(operand, argument_use)| {
+                        *argument_use != ArgumentUse::Read && rooted(operand)
                     })
             }
             None => operation.operands.iter().any(rooted),
@@ -2746,8 +2745,10 @@ fn transfer(
             // Whatever a callee may write through is no longer the value it was, whether or not the
             // callee's meaning is known: knowing what a call computes says nothing about the slots
             // it wrote on the way.
-            for (operand, convention) in &call.arguments {
-                if matches!(convention, ArgConvention::MutableRef)
+            // A lent argument is not written here. It is only tracked if the callee is known: such a
+            // callee returns an element of an array, and writing one does not change the length.
+            for (operand, argument_use) in &call.arguments {
+                if *argument_use == ArgumentUse::Written
                     && let Some(place) = tracked_place(state, operand, escaped, interner)
                 {
                     // A range step writes the cursor, and an inclusive one its `exhausted` flag,
@@ -2816,7 +2817,7 @@ fn transfer(
 /// What a known call leaves in its result slot.
 fn result_fact(
     known: KnownCallee,
-    arguments: &[(&mir::Value, ArgConvention)],
+    arguments: &[(&mir::Value, ArgumentUse)],
     escaped: &FxHashSet<Root>,
     layouts: &Layouts,
     interner: &mut Interner,
@@ -2929,13 +2930,13 @@ fn stepped_fields(
 
 /// The iterator a range step is walking.
 fn iterator_place(
-    arguments: &[(&mir::Value, ArgConvention)],
+    arguments: &[(&mir::Value, ArgumentUse)],
     state: &State,
     interner: &mut Interner,
 ) -> Option<PlaceId> {
     let (operand, _) = arguments
         .iter()
-        .find(|(_, convention)| matches!(convention, ArgConvention::MutableRef))?;
+        .find(|(_, argument_use)| *argument_use == ArgumentUse::Written)?;
     state.place_of(operand, interner)
 }
 
@@ -2948,7 +2949,7 @@ fn iterator_place(
 /// it.
 fn yield_fact(
     known: KnownCallee,
-    arguments: &[(&mir::Value, ArgConvention)],
+    arguments: &[(&mir::Value, ArgumentUse)],
     inductions: &FxHashMap<Root, Induction>,
     cursor: Option<SymbolId>,
     interner: &mut Interner,

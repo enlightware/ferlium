@@ -19,12 +19,11 @@
 use std::ops::Range;
 
 use super::{
-    dataflow::call_result_operand_index,
+    dataflow::{ArgumentUse, call_result_operand_index},
     site::{OperationIndex, OperationSite},
 };
 use crate::{
     define_id_type,
-    hir::function::{ArgConvention, arg_convention_for_arg},
     mir::{self, Function, Operation, OperationKind, ValueId, terminator::TerminatorKind},
     module::id::Id,
     types::r#type::Type,
@@ -49,8 +48,9 @@ pub(crate) enum Access {
     Drop,
     /// A call through the function value the cell holds.
     Callee,
-    /// Any other use, including projection, storing the cell's address, a call's hidden operands
-    /// and terminator operands. The cell must be assumed to have an independent identity.
+    /// Any other use, including projection, storing the cell's address, lending it to a call that
+    /// returns a place, a call's hidden operands and terminator operands. The cell must be assumed
+    /// to have an independent identity.
     Opaque,
 }
 
@@ -80,7 +80,7 @@ pub(crate) enum Read {
     Tag,
     /// `memcpy cell to place`.
     Copy,
-    /// A visible call argument passed under the `Let` convention.
+    /// A visible call argument that is only read.
     Argument,
     /// The source of a `clone`.
     Clone,
@@ -168,9 +168,10 @@ pub(crate) fn access(operation: &Operation, position: usize) -> Access {
             if Some(position) == result {
                 Access::Write(Write::CallResult)
             } else if let Some(argument) = position.checked_sub(arguments) {
-                match arg_convention_for_arg(&ty.fn_ty.args[argument]) {
-                    ArgConvention::Let => Access::Read(Read::Argument),
-                    ArgConvention::MutableRef => Access::Modify,
+                match ArgumentUse::of(ty, argument) {
+                    ArgumentUse::Read => Access::Read(Read::Argument),
+                    ArgumentUse::Lent => Access::Opaque,
+                    ArgumentUse::Written => Access::Modify,
                 }
             } else {
                 Access::Opaque

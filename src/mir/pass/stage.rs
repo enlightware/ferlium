@@ -162,6 +162,13 @@ impl<'a> SemanticCallees<'a> {
             })
     }
 
+    /// The `ref` member that is the same code as the `mut` member `callee`.
+    pub(crate) fn ref_member_of(self, callee: FunctionId) -> Option<FunctionId> {
+        self.session
+            .mir_artifacts_for(callee.module, MirOptimization::Disabled)?
+            .ref_member_of(callee)
+    }
+
     /// Whether every valid invocation of `callee` is proved to complete.
     pub(crate) fn will_return(self, callee: FunctionId) -> bool {
         let original = self.original(callee);

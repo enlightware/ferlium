@@ -6,7 +6,7 @@
 //! A call folds when all of the following hold. Each is a refusal reason the fold report will name.
 //!
 //! - the callee is a direct [`mir::Value::Function`] — an indirect call needs devirtualization first;
-//! - every visible argument arrives by [`ArgConvention::Let`], so nothing is written back;
+//! - every visible argument is only read, so nothing is written back;
 //! - every argument place holds a known literal or constructive array, and every hidden evidence
 //!   operand is a constant dictionary;
 //! - the call's effects and result convention permit compile-time evaluation ([`const_eval`]);
@@ -38,7 +38,7 @@ use ustr::{Ustr, ustr};
 use super::{
     OptimizationStage,
     cost::{Growth, GrowthBase},
-    dataflow::{self, Analysis, Const, Fact, PlaceId, Root, State},
+    dataflow::{self, Analysis, ArgumentUse, Const, Fact, PlaceId, Root, State},
     known_callee::{KnownCallee, KnownCallees},
     scalar_arguments,
     site::OperationIndex,
@@ -1206,7 +1206,7 @@ impl ArithmeticNegations {
             return None;
         }
         let call = dataflow::call_operands(operation)?;
-        let [(source, ArgConvention::Let)] = call.arguments.as_slice() else {
+        let [(source, ArgumentUse::Read)] = call.arguments.as_slice() else {
             return None;
         };
         let callee = match call.callee {
@@ -1280,7 +1280,7 @@ impl ArithmeticNegations {
                     || call
                         .arguments
                         .iter()
-                        .any(|(_, convention)| *convention != ArgConvention::Let)
+                        .any(|(_, argument_use)| *argument_use != ArgumentUse::Read)
                 {
                     self.clear();
                     return;
@@ -1438,7 +1438,7 @@ fn partial_call_outcome(
     if call
         .arguments
         .iter()
-        .any(|(_, convention)| !matches!(convention, ArgConvention::Let))
+        .any(|(_, argument_use)| *argument_use != ArgumentUse::Read)
     {
         return None;
     }
@@ -1957,10 +1957,9 @@ fn try_fold_call(
             _ => return discard(arguments, NotFoldable::EvidenceNotKnown),
         }
     }
-    for ((operand, convention), parameter) in call.arguments.iter().zip(&ty.fn_ty.args) {
-        // Write-back of a `MutableRef` argument is out of scope: the callee's writes would have to
-        // be reified too.
-        if !matches!(convention, ArgConvention::Let) {
+    for ((operand, argument_use), parameter) in call.arguments.iter().zip(&ty.fn_ty.args) {
+        // Write-back of an argument is out of scope: the writes would have to be reified too.
+        if *argument_use != ArgumentUse::Read {
             return discard(arguments, NotFoldable::MutableArgument);
         }
         // Unit has exactly one initialized value. A projection from an otherwise unknown

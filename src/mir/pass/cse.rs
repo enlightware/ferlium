@@ -89,14 +89,13 @@ use std::{
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
-    dataflow::{CallOperands, Root, call_operands},
+    dataflow::{ArgumentUse, CallOperands, Root, call_operands},
     provenance::{AddressorSummary, PlaceOrigins, Region, ResultProvenance},
     site::OperationIndex,
 };
 use crate::{
     define_id_type,
     graph::reverse_postorder,
-    hir::function::ArgConvention,
     mir::{
         self, BlockId, DebugLocation, Function, Operation, OperationKind,
         const_eval::effects_allow_const_eval,
@@ -333,7 +332,7 @@ fn note_constant_cell_operation(
                 call = call_operands_for_cse(operation, env);
                 call_is_known = true;
             }
-            if is_let_call_argument(call.as_ref(), operation, position) {
+            if is_read_argument(call.as_ref(), operation, position) {
                 candidate.read = true;
             } else {
                 candidate.invalid = true;
@@ -342,7 +341,7 @@ fn note_constant_cell_operation(
     }
 }
 
-fn is_let_call_argument(
+fn is_read_argument(
     call: Option<&CallOperands<'_>>,
     operation: &Operation,
     position: usize,
@@ -350,8 +349,8 @@ fn is_let_call_argument(
     let Some(call) = call else {
         return false;
     };
-    call.arguments.iter().any(|(argument, convention)| {
-        *convention == ArgConvention::Let && ptr::eq(*argument, &operation.operands[position])
+    call.arguments.iter().any(|(argument, argument_use)| {
+        *argument_use == ArgumentUse::Read && ptr::eq(*argument, &operation.operands[position])
     })
 }
 
@@ -366,7 +365,7 @@ fn call_operands_for_cse<'a>(
     operation: &'a Operation,
     env: ModuleEnv<'_>,
 ) -> Option<CallOperands<'a>> {
-    let OperationKind::Call { .. } = &operation.kind else {
+    let OperationKind::Call { ty, .. } = &operation.kind else {
         return None;
     };
     let mut call = call_operands(operation)?;
@@ -387,7 +386,7 @@ fn call_operands_for_cse<'a>(
         .arguments
         .into_iter()
         .zip(parameter_passing)
-        .map(|((argument, _), convention)| (argument, *convention))
+        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention, ty)))
         .collect();
     Some(call)
 }
@@ -529,7 +528,7 @@ impl<'a> CallSteps<'a> {
             } else {
                 call.arguments
                     .iter()
-                    .filter(|(_, convention)| matches!(convention, ArgConvention::MutableRef))
+                    .filter(|(_, argument_use)| *argument_use == ArgumentUse::Written)
                     .map(|(argument, _)| origins.origin_of(argument).map(|origin| origin.root))
                     .collect()
             };
@@ -1253,7 +1252,7 @@ fn call_expression(
                 || call
                     .arguments
                     .iter()
-                    .any(|(_, convention)| *convention != ArgConvention::Let)
+                    .any(|(_, argument_use)| *argument_use != ArgumentUse::Read)
             {
                 return None;
             }

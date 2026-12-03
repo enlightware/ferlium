@@ -39,7 +39,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     clone_borrow::{self, Access},
-    dataflow::{self, Root},
+    dataflow::{self, ArgumentUse, Root},
     local_cells::{self, Allocation, LocalCells},
     loops::{NaturalLoop, cfg, natural_loops},
     provenance::{AddressorSummary, PlaceOrigins},
@@ -784,7 +784,7 @@ fn eligible_call<'a>(
     if call
         .arguments
         .iter()
-        .any(|(_, convention)| *convention != ArgConvention::Let)
+        .any(|(_, argument_use)| *argument_use != ArgumentUse::Read)
     {
         return None;
     }
@@ -1116,9 +1116,11 @@ fn record_writes(
             if let Some(result) = call.result {
                 write(result);
             }
-            for (argument, convention) in &call.arguments {
-                if *convention == ArgConvention::MutableRef {
-                    write(argument);
+            for (argument, argument_use) in &call.arguments {
+                match argument_use {
+                    // What is lent is written where the returned place is, see `PlaceRoots`.
+                    ArgumentUse::Read | ArgumentUse::Lent => {}
+                    ArgumentUse::Written => write(argument),
                 }
             }
             if let Some(metadata) = metadata.as_deref() {

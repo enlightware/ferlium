@@ -26,7 +26,7 @@ use ustr::ustr;
 
 use super::{
     budget, clone_borrow,
-    dataflow::Root,
+    dataflow::{ArgumentUse, Root},
     dce,
     provenance::{AddressorSummary, PlaceOrigins},
     site::{OperationIndex, OperationSite},
@@ -839,11 +839,7 @@ impl VariantFactory<'_> {
                         return None;
                     }
                     let forwarded = operand_index - visible_start;
-                    if ty.fn_ty.args[forwarded]
-                        .mut_ty
-                        .as_resolved()
-                        .is_some_and(|mutability| mutability.is_mutable())
-                    {
+                    if ArgumentUse::of(ty, forwarded) != ArgumentUse::Read {
                         return None;
                     }
                     forwarding.entry(site).or_default().insert(forwarded);
@@ -933,12 +929,8 @@ fn rewrite_caller(source: &Function, factory: &mut VariantFactory<'_>) -> Option
         }
         let visible_start = operation.call_visible_start();
         let mut candidates = Vec::new();
-        for (argument, argument_ty) in ty.fn_ty.args.iter().enumerate() {
-            if argument_ty
-                .mut_ty
-                .as_resolved()
-                .is_some_and(|mutability| mutability.is_mutable())
-            {
+        for argument in 0..ty.fn_ty.args.len() {
+            if ArgumentUse::of(ty, argument) != ArgumentUse::Read {
                 continue;
             }
             let operand_index = visible_start + argument;

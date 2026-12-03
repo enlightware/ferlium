@@ -931,3 +931,60 @@ fn hash_collection_traversals_read_entries_in_place() {
         );
     }
 }
+
+/// The members built from one `ref mut` body are one function in optimized code when they are the
+/// same code, so a read and a write of one element compute its place once.
+#[test]
+fn members_that_are_the_same_code_are_called_as_one() {
+    for (declaration, place) in [
+        ("", "g.cells[g.width]"),
+        (
+            "subscript cell(g: &access Grid) -> int { ref mut { return g.cells[g.width] } }",
+            "g->[cell]",
+        ),
+        (
+            "subscript inner(g: &access Grid) -> int { ref mut { return g.cells[g.width] } }
+             subscript cell(g: &access Grid) -> int { ref mut { return g->[inner] } }",
+            "g->[cell]",
+        ),
+        (
+            "subscript Grid.cell(self) -> int { ref mut { return self.cells[self.width] } }",
+            "g.cell",
+        ),
+    ] {
+        let mut session = session(MirOptimization::Enabled);
+        session.set_allow_experimental(true);
+        let optimized = session.emit_mir(
+            "shared_members",
+            &format!(
+                "struct Grid {{ cells: [int], width: int }}
+                 {declaration}
+                 fn bump(g: &mut Grid) {{ let t = {place}; {place} = t + 1 }}"
+            ),
+        );
+        let bump = rendered_function(&optimized, "bump");
+        assert_eq!(
+            bump.matches("call std::buffer_slot").count(),
+            1,
+            "{place} must be computed once:\n{bump}"
+        );
+    }
+}
+
+/// Members with their own bodies stay two functions, whichever is called.
+#[test]
+fn members_that_are_not_the_same_code_stay_apart() {
+    let mut session = session(MirOptimization::Enabled);
+    session.set_allow_experimental(true);
+    let optimized = session.emit_mir(
+        "separate_members",
+        "subscript cell(a: &access [int]) -> int { ref { return a[0] } mut { return a[1] } }
+         fn bump(a: &mut [int]) { let t = a->[cell]; a->[cell] = t + 1 }",
+    );
+    let bump = rendered_function(&optimized, "bump");
+    assert_eq!(
+        bump.matches("call std::buffer_slot").count(),
+        2,
+        "a read and a write are of different elements:\n{bump}"
+    );
+}

@@ -46,9 +46,12 @@ use std::mem;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{dataflow, known_callee::KnownCallees, site::OperationIndex};
+use super::{
+    dataflow::{self, ArgumentUse},
+    known_callee::KnownCallees,
+    site::OperationIndex,
+};
 use crate::{
-    hir::function::ArgConvention,
     mir::{
         self, BlockId, Function, Operation, OperationKind,
         edit::FunctionEdit,
@@ -297,7 +300,7 @@ pub(super) fn is_proven_pure_call(
         .arguments
         .into_iter()
         .zip(&function.parameter_passing)
-        .map(|((argument, _), convention)| (argument, *convention))
+        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention, ty)))
         .collect();
     !metadata
         .as_deref()
@@ -312,7 +315,8 @@ pub(super) fn is_proven_pure_call(
         && call
             .arguments
             .iter()
-            .all(|(_, convention)| *convention == ArgConvention::Let)
+            // What is lent can only be written through the result, which is unused.
+            .all(|(_, argument_use)| *argument_use != ArgumentUse::Written)
         && *trivial_copy
             .entry(ty.ret())
             .or_insert_with(|| concrete_type_is_trivial_copy(ty.ret(), &env))

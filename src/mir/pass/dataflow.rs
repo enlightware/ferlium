@@ -39,7 +39,7 @@ use crate::{
     emit_mir::lower_static_evidence,
     graph,
     hir::{
-        function::{ArgConvention, arg_conventions_for_args},
+        function::{ArgConvention, arg_convention_for_arg},
         value::LiteralValue,
     },
     mir::{
@@ -54,7 +54,7 @@ use crate::{
     std::math::Int,
     types::{
         r#trait::TraitDictionaryEntryIndex,
-        r#type::{Type, TypeKind},
+        r#type::{CallImplType, Type, TypeKind},
     },
 };
 
@@ -1645,17 +1645,13 @@ pub(crate) fn escaping_roots(
             // Source and destination ownership are modelled above; the remaining operand is a
             // materialized integer extent, not evidence or a place that can escape.
             OperationKind::MoveBytes { .. } | OperationKind::MoveRange { .. } => {}
-            OperationKind::Call { ty, .. } => match call_operands(operation) {
-                // A `Let` argument is immutable and non-escaping by the language's own convention,
-                // and the callee reads its function value and evidence by reference. What a call
-                // does change is its result place, which the transfer function kills. Anything the
-                // callee may write through — a `MutableRef` argument — escapes, as does anything
-                // that the place a call returns may be in: the caller may write through that place.
+            OperationKind::Call { .. } => match call_operands(operation) {
+                // An argument that is only read does not escape, and the callee reads its function
+                // value and evidence by reference. What a call does change is its result place,
+                // which the transfer function kills. Any other argument may be written.
                 Some(call) => {
-                    for (operand, convention) in &call.arguments {
-                        if (matches!(convention, ArgConvention::MutableRef) || ty.returns_place())
-                            && !mutations_modelled(operation)
-                        {
+                    for (operand, argument_use) in &call.arguments {
+                        if *argument_use != ArgumentUse::Read && !mutations_modelled(operation) {
                             escape_operand(operand, escaped);
                         }
                     }
@@ -1716,6 +1712,37 @@ pub(crate) fn escaping_roots(
     (escaped, register_places)
 }
 
+/// How a call uses a visible argument.
+///
+/// The convention alone does not tell: a call that returns a place can return one in an argument
+/// that it only reads, and its caller can then write there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ArgumentUse {
+    /// Only read, and only during the call.
+    Read,
+    /// Only read during the call, but the returned place may be in it: it can be written through
+    /// that place later.
+    Lent,
+    /// May be written during the call, and later if the call returns a place.
+    Written,
+}
+
+impl ArgumentUse {
+    /// The use of an argument that a call of type `ty` passes under `convention`.
+    pub(crate) fn new(convention: ArgConvention, ty: &CallImplType) -> Self {
+        match convention {
+            ArgConvention::MutableRef => Self::Written,
+            ArgConvention::Let if ty.returns_place() => Self::Lent,
+            ArgConvention::Let => Self::Read,
+        }
+    }
+
+    /// The use of the visible argument at `index` of a call of type `ty`.
+    pub(crate) fn of(ty: &CallImplType, index: usize) -> Self {
+        Self::new(arg_convention_for_arg(&ty.fn_ty.args[index]), ty)
+    }
+}
+
 /// How a `call` operation uses each of its operands.
 ///
 /// The layout is `[callee, extras.., args.., ret]`, matching the callee's parameter order
@@ -1727,8 +1754,8 @@ pub(crate) struct CallOperands<'a> {
     pub extras: &'a [mir::Value],
     /// The value captures a direct call to a lambda passes, each a read-only `let` argument.
     pub captures: &'a [mir::Value],
-    /// Visible arguments, paired with the convention the callee receives them under.
-    pub arguments: Vec<(&'a mir::Value, ArgConvention)>,
+    /// Visible arguments, paired with how the call uses them.
+    pub arguments: Vec<(&'a mir::Value, ArgumentUse)>,
     /// The caller-provided result place, if the call writes its result through one.
     pub result: Option<&'a mir::Value>,
 }
@@ -1767,14 +1794,14 @@ pub(crate) fn call_operands(operation: &Operation) -> Option<CallOperands<'_>> {
     let leading = operands.len().checked_sub(visible + result + 1)?;
     let captures = operation.call_captures();
     let extras = leading.checked_sub(captures)?;
-    let conventions = arg_conventions_for_args(&ty.fn_ty.args);
     Some(CallOperands {
         callee: &operands[0],
         extras: &operands[1..1 + extras],
         captures: &operands[1 + extras..1 + leading],
         arguments: operands[1 + leading..1 + leading + visible]
             .iter()
-            .zip(conventions)
+            .enumerate()
+            .map(|(index, argument)| (argument, ArgumentUse::of(ty, index)))
             .collect(),
         result: (result == 1).then(|| &operands[1 + leading + visible]),
     })

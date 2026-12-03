@@ -31,6 +31,7 @@ use crate::{
             dead_evidence, optimize_function, owned_arguments,
             provenance::{AddressorSummaries, AddressorSummary},
             prune_specializations, share_specializations,
+            shared_member::SharedMembers,
             will_return::{WillReturn, WillReturnSummaries},
         },
         physical::{
@@ -274,6 +275,8 @@ pub(crate) struct MirArtifacts {
     /// rather than recomputed because a consumer's callee is often in another module, and a
     /// dependency's summaries have to be readable the way its bodies already are.
     addressor_summaries: AddressorSummaries,
+    /// Which members of the module's subscripts are the same code, told from the raw bodies.
+    shared_members: SharedMembers,
     /// Conservative proofs that raw functions terminate for every valid invocation.
     ///
     /// Like addressor provenance, a proof is semantic and survives optimization unchanged. An
@@ -363,6 +366,14 @@ impl MirArtifacts {
         };
         let addressor_summaries =
             AddressorSummaries::of_module(&functions, &call_components, module_id, env, &external);
+        let external_ref_member = |callee: FunctionId| {
+            modules
+                .get(callee.module)
+                .and_then(|entry| entry.raw_mir())
+                .and_then(|artifacts| artifacts.ref_member_of(callee))
+        };
+        let shared_members =
+            SharedMembers::of_module(&functions, &call_components, env, &external_ref_member);
         let external_will_return = |callee: FunctionId| {
             modules
                 .get(callee.module)
@@ -385,6 +396,7 @@ impl MirArtifacts {
             optimization_stats: OptimizationStats::default(),
             call_components,
             addressor_summaries,
+            shared_members,
             will_return_summaries,
         }
     }
@@ -406,6 +418,12 @@ impl MirArtifacts {
             Some(_) => AddressorSummary::UNKNOWN,
             None => self.addressor_summaries.summary(id),
         }
+    }
+
+    /// The `ref` member that is the same code as the `mut` member `id`, of this module.
+    pub(crate) fn ref_member_of(&self, id: FunctionId) -> Option<FunctionId> {
+        let ref_member = self.shared_members.ref_member_of(id.function)?;
+        Some(FunctionId::new(id.module, ref_member))
     }
 
     /// Whether the raw body proves that every valid invocation of `id` completes.
@@ -572,6 +590,7 @@ impl MirArtifacts {
             // its original's conservative answer is sound and avoids per-stage recomputation.
             call_components: Vec::new(),
             addressor_summaries: raw.addressor_summaries.clone(),
+            shared_members: raw.shared_members.clone(),
             will_return_summaries: raw.will_return_summaries.clone(),
         }
     }
@@ -603,6 +622,7 @@ impl MirArtifacts {
             optimization_stats,
             call_components: Vec::new(),
             addressor_summaries: raw.addressor_summaries.clone(),
+            shared_members: raw.shared_members.clone(),
             will_return_summaries: raw.will_return_summaries.clone(),
         }
     }

@@ -181,6 +181,64 @@ fn a_place_is_computed_again_after_a_write_to_what_it_depends_on() {
     }
 }
 
+/// A generic member that takes a scalar by value is not called with the place of one.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_generic_member_is_called_with_a_scalar() {
+    let mut session = TestSession::new();
+    session.session_mut().set_allow_experimental(true);
+    assert_val_eq!(
+        session.run(
+            r#"
+        subscript cell<T>(a: &access [int], ignored: &access T) -> int { ref mut { return a[0] } }
+        fn go(a: &mut [int]) -> int {
+            let mut ignored = 42;
+            let first = a->[cell](ignored);
+            a->[cell](ignored) = first + 8;
+            a[0]
+        }
+        let mut a = [1, 7];
+        go(a)
+    "#
+        ),
+        int(9)
+    );
+}
+
+/// A copy of a variable, or a variable with the same value, does not change when a subscript returns
+/// a place in the variable and the caller writes there.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_write_through_a_returned_place_changes_one_variable() {
+    for mode in ["&mut", "&access"] {
+        for (others, expected) in [
+            ("let b = make(3); let mut a = b;", [77, 3]),
+            ("let mut a = make(3); let b = a;", [77, 3]),
+            ("let mut a = same(); let b = same();", [77, 3]),
+        ] {
+            let mut session = TestSession::new();
+            session.session_mut().set_allow_experimental(true);
+            assert_val_eq!(
+                session.run(&format!(
+                    r#"
+        subscript first(x: {mode} (int, int)) -> int {{ ref mut {{ x.0 }} }}
+        #[inline(never)] fn make(n: int) -> (int, int) {{ (n, n) }}
+        #[inline(never)] fn same() -> (int, int) {{ (3, 4) }}
+        #[inline(never)] fn read(x: (int, int), z: int) -> int {{ x.0 + z }}
+        #[inline(never)] fn go(n: int) -> (int, int) {{
+            {others}
+            a->[first] = n;
+            (read(a, n) - n, read(b, n) - n)
+        }}
+        go(black_box(77))
+    "#
+                )),
+                expected_tuple(expected.map(int))
+            );
+        }
+    }
+}
+
 /// Keeps a place-lowering snapshot focused on the functions the test wrote.
 ///
 /// Indexing an array of a composite element type needs a concrete `Value` dictionary for that

@@ -70,6 +70,7 @@ pub mod report;
 pub(crate) mod scalar_arguments;
 pub(crate) mod scalar_replace;
 pub(crate) mod share_specializations;
+pub(crate) mod shared_member;
 pub(crate) use crate::mir::site;
 mod call_depth;
 pub(crate) mod specialization_table;
@@ -529,7 +530,9 @@ pub(crate) fn optimize_function(
     stats: &mut OptimizationStats,
 ) -> Function {
     let growth_base = cost::GrowthBase::of(function);
-    let mut current: Option<Function> = None;
+    let callees = SemanticCallees::new(session, Some(specializations));
+    let ref_member_of = |callee| callees.ref_member_of(callee);
+    let mut current = shared_member::call_shared_members(function, &ref_member_of, env);
     let mut rounds_exhausted = true;
     let mut inlined_any = false;
     for _round in 0..budget::MAX_ROUNDS {
