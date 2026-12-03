@@ -113,6 +113,74 @@ fn a_write_through_a_returned_place_is_seen_by_the_calls_of_a_loop() {
     }
 }
 
+/// The place that a subscript returns is computed again after a write to what it depends on, be it
+/// an element, another argument, or a field written through the place that another subscript
+/// returned.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_place_is_computed_again_after_a_write_to_what_it_depends_on() {
+    for (place, change) in [
+        ("s.values[s.values[0]]", "s.values[0] = 1"),
+        ("s.values[b[0]]", "b[0] = 1"),
+        ("s.values[index(s.values)]", "s.values[0] = 1"),
+        ("s.values[s.selector]", "s.selector = 1"),
+        ("s.values[s.selector]", "s->[selector] = 1"),
+        ("s.values[s.selector]", "s->[selector_again] = 1"),
+        ("s.values[s.selector]", "s->[either](b) = 1"),
+        ("s.rows[0][s.selector]", "s->[selector] = 1"),
+        ("s.values[s->[chosen]]", "s.values[0] = 1"),
+        ("s.values[s->[chosen_again]]", "s.values[0] = 1"),
+        ("s.rows[0][-1]", "s.rows[0] = [0, 7, 8]"),
+    ] {
+        let mut session = TestSession::new();
+        session.session_mut().set_allow_experimental(true);
+        let source = |subscript: &str| {
+            format!(
+                r#"
+        struct S {{ values: [int], rows: [[int]], selector: int, other: int }}
+        fn index(a: [int]) -> int {{ a[0] }}
+        subscript selector(s: &mut S) -> int {{ ref mut {{ s.selector }} }}
+        subscript selector_again(s: &mut S) -> int {{ ref mut {{ s->[selector] }} }}
+        subscript chosen(s: &access S) -> int {{
+            ref mut {{
+                if s.values[0] == 0 {{
+                    return s.selector
+                }} else {{
+                    return s.other
+                }}
+            }}
+        }}
+        subscript chosen_again(s: &access S) -> int {{ ref mut {{ s->[chosen] }} }}
+        subscript either(s: &mut S, b: &mut [int]) -> int {{
+            ref mut {{
+                if b[0] == 0 {{
+                    return s.selector
+                }} else {{
+                    return s.values[0]
+                }}
+            }}
+        }}
+        {subscript}
+        fn go(s: &mut S, b: &mut [int]) -> int {{
+            let first = s->[pick](b);
+            {change};
+            s->[pick](b) = 80 + first;
+            s->[pick](b)
+        }}
+        let mut s = S {{ values: [0, 7], rows: [[0, 7]], selector: 0, other: 1 }};
+        let mut b = [0];
+        let last = go(s, b);
+        [s.values, s.rows[0], [last]]
+    "#
+            )
+        };
+        // The harness compares the optimized result with those of the other ways to run.
+        session.run(&source(&format!(
+            "subscript pick(s: &mut S, b: &mut [int]) -> int {{ ref mut {{ return {place} }} }}"
+        )));
+    }
+}
+
 /// Keeps a place-lowering snapshot focused on the functions the test wrote.
 ///
 /// Indexing an array of a composite element type needs a concrete `Value` dictionary for that

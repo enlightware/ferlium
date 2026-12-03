@@ -22,10 +22,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::dataflow::{CallOperands, Root, call_operands};
 use crate::{
-    hir::function::ArgConvention,
     mir::{
         self, Function, Operation, OperationKind, ParameterId, ParameterKind, ValueId,
-        const_eval::effects_allow_const_eval, terminator::TerminatorKind,
+        const_eval::effects_allow_const_eval, role::ValueRoles, terminator::TerminatorKind,
     },
     module::{FunctionId, LocalFunctionId, ModuleEnv, ModuleId, id::Id},
     types::r#type::{ArgumentId, CallResultConvention},
@@ -43,19 +42,48 @@ pub(crate) enum ResultProvenance {
     Unknown,
 }
 
+/// Which part of what a root owns a place is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Region {
+    /// The storage of the root itself: a field, or a field of a field.
+    Own,
+    /// Storage that the root leads to, such as the elements of an array.
+    Behind,
+    /// One or the other.
+    Either,
+}
+
+impl Region {
+    /// The region, in a root, of a place that is in `self` of something that is in `base` of it.
+    fn within(self, base: Self) -> Self {
+        match (self, base) {
+            (Self::Own, base) => base,
+            (Self::Behind, _) | (Self::Either, Self::Behind) => Self::Behind,
+            (Self::Either, Self::Own | Self::Either) => Self::Either,
+        }
+    }
+
+    fn or(self, other: Self) -> Self {
+        if self == other { self } else { Self::Either }
+    }
+}
+
 /// The properties of one addressor needed by callers reasoning about its returned place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct AddressorSummary {
     pub(crate) provenance: ResultProvenance,
+    /// Where in that argument the result is.
+    pub(crate) region: Region,
     /// The call only computes an address: it has no environmental effects and does not mutate a
     /// visible argument on the way to returning it, and identical inputs select the same place
-    /// until their structural storage is mutated. `Fallible` is allowed.
+    /// until the own storage of the argument that it is in is mutated. `Fallible` is allowed.
     pub(crate) repeatable: bool,
 }
 
 impl AddressorSummary {
     pub(crate) const UNKNOWN: Self = Self {
         provenance: ResultProvenance::Unknown,
+        region: Region::Either,
         repeatable: false,
     };
 }
@@ -67,12 +95,12 @@ pub(crate) struct AddressorSummaries {
 }
 
 impl AddressorSummaries {
-    /// Derives the provenance of every function in `bodies`, callees before callers as `components`
+    /// Derives the summary of every function in `bodies`, callees before callers as `components`
     /// lists them.
     ///
     /// A component of more than one function is a recursive group, and its members are iterated to
-    /// a fixpoint from `Unknown` — the *conservative* start, so that a cycle which never resolves
-    /// stays `Unknown` rather than inventing a root for itself.
+    /// a fixpoint from `UNKNOWN` — the *conservative* start, so that a cycle which never resolves
+    /// stays `UNKNOWN` rather than inventing a root for itself.
     /// `external` answers for a callee in another module, whose summary was computed when *that*
     /// module's artifacts were built — dependencies are always built first, so the answer is there.
     pub(crate) fn of_module(
@@ -85,41 +113,19 @@ impl AddressorSummaries {
         let mut of = vec![AddressorSummary::UNKNOWN; bodies.len()];
 
         for component in components {
-            // A single function cannot depend on itself here: a self-call would have put it in a
-            // component of its own size, so one pass settles it.
+            // One pass is enough for a function alone in its component: if it calls itself, stopping
+            // there only leaves its summary less precise.
             let mut changed = true;
             while changed {
                 changed = false;
                 for &id in component {
-                    let derived = match &bodies[id.as_index()] {
-                        Some(body) => derive_provenance(body, module, &of, external),
-                        // No body: a native, which declares the fact instead.
-                        None => declared(id, env).provenance,
+                    let summary = match &bodies[id.as_index()] {
+                        Some(body) => summarize(body, module, &of, external),
+                        // No body: a native, which declares the facts instead.
+                        None => declared(id, env),
                     };
-                    if derived != of[id.as_index()].provenance {
-                        of[id.as_index()].provenance = derived;
-                        changed = true;
-                    }
-                }
-                if component.len() == 1 {
-                    break;
-                }
-            }
-        }
-
-        // Repeatability depends on callees in the same direction as provenance. Starting a
-        // recursive component at `false` is conservative: a cycle cannot prove itself pure.
-        for component in components {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &id in component {
-                    let repeatable = match &bodies[id.as_index()] {
-                        Some(body) => derive_repeatable(body, module, &of, external),
-                        None => declared(id, env).repeatable,
-                    };
-                    if repeatable != of[id.as_index()].repeatable {
-                        of[id.as_index()].repeatable = repeatable;
+                    if summary != of[id.as_index()] {
+                        of[id.as_index()] = summary;
                         changed = true;
                     }
                 }
@@ -139,13 +145,14 @@ impl AddressorSummaries {
     }
 }
 
-/// Where a place points, and whether writing through it may replace storage containing addressor
-/// metadata. A place loaded from an addressor's out-slot is a leaf projection: writing its pointee
-/// changes the selected value, not the allocation which contains it.
+/// Where a place points. A write in [`Region::Behind`] its root changes an element, and leaves what
+/// is computed from the own storage of the root, such as the places of the elements.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlaceOrigin {
     pub(crate) root: Root,
+    /// Whether the place is named by a path from its root, not by what an addressor returned.
     pub(crate) structural: bool,
+    pub(crate) region: Region,
 }
 
 #[derive(Default)]
@@ -193,6 +200,7 @@ impl PlaceOrigins {
             mir::Value::Parameter(id) => Some(PlaceOrigin {
                 root: Root::Parameter(*id),
                 structural: true,
+                region: Region::Own,
             }),
             mir::Value::Register(id) => self.registers.get(id).copied(),
             _ => None,
@@ -223,6 +231,7 @@ impl PlaceOrigins {
             | OperationKind::SubscriptMember { .. } => Some(PlaceOrigin {
                 root: Root::Alloca(result),
                 structural: true,
+                region: Region::Own,
             }),
             OperationKind::Subfield { .. }
             | OperationKind::AddressOffset { .. }
@@ -234,13 +243,14 @@ impl PlaceOrigins {
                     .map(|origin| PlaceOrigin {
                         root: origin.root,
                         structural: false,
+                        region: Region::Behind,
                     })
             }
             OperationKind::Load => {
                 self.returned_origin(&operation.operands[0])
                     .map(|origin| PlaceOrigin {
-                        root: origin.root,
                         structural: false,
+                        ..origin
                     })
             }
             _ => None,
@@ -262,7 +272,8 @@ impl PlaceOrigins {
         let mir::Value::Function(callee) = call.callee else {
             return false;
         };
-        let ResultProvenance::Argument(index) = summary_of(*callee).provenance else {
+        let summary = summary_of(*callee);
+        let ResultProvenance::Argument(index) = summary.provenance else {
             return false;
         };
         let Some((argument, _)) = call.arguments.get(index.as_index()) else {
@@ -270,6 +281,10 @@ impl PlaceOrigins {
         };
         let Some(origin) = self.origin_of(argument) else {
             return false;
+        };
+        let origin = PlaceOrigin {
+            region: summary.region.within(origin.region),
+            ..origin
         };
         let Some(mir::Value::Register(output)) = call.result else {
             return false;
@@ -378,385 +393,255 @@ fn declared(id: LocalFunctionId, env: ModuleEnv<'_>) -> AddressorSummary {
             .definition
             .result_rooted_in
             .map_or(ResultProvenance::Unknown, ResultProvenance::Argument),
+        // A repeatable native returns a place that can be written without changing what it computes
+        // places from. Another may return a place in its argument.
+        region: if function.definition.repeatable_addressor {
+            Region::Behind
+        } else {
+            Region::Either
+        },
         repeatable: function.definition.repeatable_addressor,
     }
 }
 
-/// The visible argument MIR parameter `id` carries, if it carries one.
+/// The visible argument that MIR parameter `id` carries by place, if it carries one.
 ///
-/// Hidden evidence comes first and is not an argument, and neither is `@ret`, so a root landing on
-/// either has no argument to name and stays unknown.
+/// Hidden evidence comes first and is not an argument, and neither is `@ret`. A place in an argument
+/// that the callee owns does not outlive the call. A root landing on any of these stays unknown.
 fn argument_of(parameters: &[mir::Parameter], id: ParameterId) -> Option<ArgumentId> {
     let index = id.as_index();
-    matches!(
-        parameters.get(index)?.kind,
-        ParameterKind::Place(_) | ParameterKind::Value
-    )
-    .then(|| {
-        ArgumentId::from_index(
-            parameters[..index]
-                .iter()
-                .filter(|parameter| {
-                    matches!(
-                        parameter.kind,
-                        ParameterKind::Place(_) | ParameterKind::Value
-                    )
-                })
-                .count(),
-        )
+    matches!(parameters.get(index)?.kind, ParameterKind::Place(_)).then(|| {
+        let visible = |parameter: &&mir::Parameter| parameter.kind.is_visible();
+        ArgumentId::from_index(parameters[..index].iter().filter(visible).count())
     })
 }
 
-/// Where `body` roots the place it stores into its `@ret` parameter.
-///
-/// `known` supplies the provenance of callees already summarized; a callee in another module, or
-/// one not yet settled inside a recursive group, reads as `Unknown` and makes this `Unknown` too.
-fn derive_provenance(
-    body: &Function,
+fn known_summaries<'a>(
     module: ModuleId,
-    known: &[AddressorSummary],
-    external: &dyn Fn(FunctionId) -> AddressorSummary,
-) -> ResultProvenance {
-    let parameters = body.parameters();
-    if !parameters
-        .last()
-        .is_some_and(|parameter| matches!(parameter.kind, ParameterKind::Return))
-    {
-        return ResultProvenance::Unknown;
-    }
-    let ret = ParameterId::from_index(parameters.len() - 1);
-
-    // Which parameter each register's place points into, filled in as the body is walked. A
-    // register absent from the map is one the trace could not follow, which is `Unknown`.
-    let mut roots: FxHashMap<ValueId, ArgumentId> = FxHashMap::default();
-    let mut result: Option<ResultProvenance> = None;
-
-    for block_id in body.blocks() {
-        let block = body.block(block_id);
-        let operations = block
-            .operations()
-            .iter()
-            .chain(match &block.terminator().kind {
-                TerminatorKind::Invoke { operation, .. } => Some(operation),
-                _ => None,
-            });
-        for operation in operations {
-            let root_of =
-                |operand: &mir::Value, roots: &FxHashMap<ValueId, ArgumentId>| match operand {
-                    mir::Value::Parameter(id) => argument_of(parameters, *id),
-                    mir::Value::Register(id) => roots.get(id).copied(),
-                    _ => None,
-                };
-            match &operation.kind {
-                // A field's address is rooted wherever its base is.
-                OperationKind::Subfield { .. }
-                | OperationKind::AddressOffset { .. }
-                | OperationKind::AddressOffsetPlace { .. } => {
-                    if let (Some(id), Some(root)) = (
-                        operation.result_id(),
-                        root_of(&operation.operands[0], &roots),
-                    ) {
-                        roots.insert(id, root);
-                    }
-                }
-                // Dereferencing a slot yields whatever a call wrote into it.
-                OperationKind::Load => {
-                    if let (Some(id), Some(root)) = (
-                        operation.result_id(),
-                        root_of(&operation.operands[0], &roots),
-                    ) {
-                        roots.insert(id, root);
-                    }
-                }
-                // A nested addressor writes a place into the ret-out operand this call passes, and
-                // that place is rooted wherever *this* call's corresponding argument is.
-                OperationKind::Call { ty, .. } => {
-                    if ty.result_convention != CallResultConvention::ADDRESSOR_PLACE {
-                        continue;
-                    }
-                    let mir::Value::Function(callee) = &operation.operands[0] else {
-                        continue;
-                    };
-                    // A callee in this module is being summarized alongside this one; one in
-                    // another module was summarized when that module's artifacts were built.
-                    let callee_provenance = if callee.module == module {
-                        known[callee.function.as_index()].provenance
-                    } else {
-                        external(*callee).provenance
-                    };
-                    let ResultProvenance::Argument(index) = callee_provenance else {
-                        continue;
-                    };
-                    // Operands are `[callee, hidden evidence…, visible arguments…, ret-out]`, so a
-                    // visible argument index has to skip the callee and whatever evidence precedes
-                    // the arguments. The evidence count is what the operand list has left over.
-                    let visible = ty.fn_ty.args.len();
-                    let Some(hidden) = operation.operands.len().checked_sub(visible + 2) else {
-                        continue;
-                    };
-                    let Some(argument) = operation.operands.get(1 + hidden + index.as_index())
-                    else {
-                        continue;
-                    };
-                    let Some(root) = root_of(argument, &roots) else {
-                        continue;
-                    };
-                    let Some(out) = operation.operands.last() else {
-                        continue;
-                    };
-                    if let mir::Value::Register(id) = out {
-                        roots.insert(*id, root);
-                    }
-                }
-                // The return: whatever is stored into `@ret` is the answer.
-                OperationKind::Store => {
-                    if operation.operands[1] != mir::Value::Parameter(ret) {
-                        continue;
-                    }
-                    let stored = match root_of(&operation.operands[0], &roots) {
-                        Some(root) => ResultProvenance::Argument(root),
-                        None => ResultProvenance::Unknown,
-                    };
-                    // Two stores that disagree leave the caller unable to say which, so neither
-                    // answer is usable.
-                    result = Some(match result {
-                        None => stored,
-                        Some(previous) if previous == stored => stored,
-                        Some(_) => ResultProvenance::Unknown,
-                    });
-                }
-                _ => {}
-            }
+    known: &'a [AddressorSummary],
+    external: &'a dyn Fn(FunctionId) -> AddressorSummary,
+) -> impl Fn(FunctionId) -> AddressorSummary + 'a {
+    move |id| {
+        if id.module == module {
+            known
+                .get(id.function.as_index())
+                .copied()
+                .unwrap_or(AddressorSummary::UNKNOWN)
+        } else {
+            external(id)
         }
     }
-    result.unwrap_or(ResultProvenance::Unknown)
 }
 
-/// Whether an addressor body is a repeatable address computation.
+/// What `body` tells its callers about the place that it returns.
 ///
-/// Environment effects and writes through visible parameters are independent: assigning through a
-/// `MutableRef` is intentionally not a `Write` effect, so both checks are required. Calls through a
-/// rooted mutable argument are accepted only when the nested callee is itself a repeatable
-/// addressor; this is the `array_index -> buffer_slot` chain.
-#[derive(Clone, PartialEq, Eq)]
-enum StablePlace {
-    Argument(ArgumentId),
-    Subfield(Box<StablePlace>, mir::Value),
-    AddressorCall(FunctionId, Box<[mir::Value]>),
-}
-
-fn derive_repeatable(
+/// `known` has the summaries of the callees in this module that are already settled; `external`
+/// answers for those in other modules.
+fn summarize(
     body: &Function,
     module: ModuleId,
     known: &[AddressorSummary],
     external: &dyn Fn(FunctionId) -> AddressorSummary,
-) -> bool {
+) -> AddressorSummary {
     if body.result_convention() != CallResultConvention::ADDRESSOR_PLACE {
-        return false;
+        return AddressorSummary::UNKNOWN;
     }
-    let parameters = body.parameters();
-    let mut roots: FxHashMap<ValueId, ArgumentId> = FxHashMap::default();
-    let mut places: FxHashMap<ValueId, StablePlace> = FxHashMap::default();
-    let mut returned_places: FxHashMap<ValueId, StablePlace> = FxHashMap::default();
-    let mut result_place: Option<StablePlace> = None;
-
-    let place_of = |operand: &mir::Value, places: &FxHashMap<ValueId, StablePlace>| match operand {
-        mir::Value::Parameter(id) => argument_of(parameters, *id).map(StablePlace::Argument),
-        mir::Value::Register(id) => places.get(id).cloned(),
-        _ => None,
+    let summary_of = known_summaries(module, known, external);
+    let origins = PlaceOrigins::of(body, &summary_of);
+    let Some(returned) = returned_places(body) else {
+        return AddressorSummary::UNKNOWN;
     };
-
-    for block_id in body.blocks() {
-        let block = body.block(block_id);
-        let operations = block
-            .operations()
-            .iter()
-            .chain(match &block.terminator().kind {
-                TerminatorKind::Invoke { operation, .. } => Some(operation),
-                _ => None,
-            });
-        for operation in operations {
-            let root_of =
-                |operand: &mir::Value, roots: &FxHashMap<ValueId, ArgumentId>| match operand {
-                    mir::Value::Parameter(id) => argument_of(parameters, *id),
-                    mir::Value::Register(id) => roots.get(id).copied(),
-                    _ => None,
-                };
-            match &operation.kind {
-                OperationKind::Subfield { .. }
-                | OperationKind::AddressOffset { .. }
-                | OperationKind::AddressOffsetPlace { .. } => {
-                    if let (Some(id), Some(root)) = (
-                        operation.result_id(),
-                        root_of(&operation.operands[0], &roots),
-                    ) {
-                        roots.insert(id, root);
-                    }
-                    if let (Some(id), Some(base)) = (
-                        operation.result_id(),
-                        place_of(&operation.operands[0], &places),
-                    ) {
-                        places.insert(
-                            id,
-                            StablePlace::Subfield(Box::new(base), operation.operands[1].clone()),
-                        );
-                    }
-                }
-                OperationKind::Load => {
-                    if let (Some(id), Some(root)) = (
-                        operation.result_id(),
-                        root_of(&operation.operands[0], &roots),
-                    ) {
-                        roots.insert(id, root);
-                    }
-                    if let (Some(id), mir::Value::Register(slot)) =
-                        (operation.result_id(), &operation.operands[0])
-                        && let Some(place) = returned_places.get(slot)
-                    {
-                        places.insert(id, place.clone());
-                    }
-                }
-                OperationKind::Call { ty, .. } => {
-                    if !effects_allow_const_eval(ty.effects()) {
-                        return false;
-                    }
-                    let Some(call) = call_operands(operation) else {
-                        return false;
-                    };
-                    // A call writes its result out-slot, if it has one. Writing it directly into a
-                    // visible argument is an argument mutation, independently of argument
-                    // conventions.
-                    if call
-                        .result
-                        .is_some_and(|result| root_of(result, &roots).is_some())
-                    {
-                        return false;
-                    }
-                    let callee_summary = match call.callee {
-                        mir::Value::Function(callee) if callee.module == module => known
-                            .get(callee.function.as_index())
-                            .copied()
-                            .unwrap_or(AddressorSummary::UNKNOWN),
-                        mir::Value::Function(callee) => external(*callee),
-                        _ => AddressorSummary::UNKNOWN,
-                    };
-                    for (argument, convention) in &call.arguments {
-                        if matches!(convention, ArgConvention::MutableRef)
-                            && root_of(argument, &roots).is_some()
-                            && !(ty.result_convention == CallResultConvention::ADDRESSOR_PLACE
-                                && callee_summary.repeatable)
-                        {
-                            return false;
-                        }
-                    }
-                    if ty.result_convention == CallResultConvention::ADDRESSOR_PLACE
-                        && let ResultProvenance::Argument(index) = callee_summary.provenance
-                        && let Some((argument, _)) = call.arguments.get(index.as_index())
-                        && let Some(root) = root_of(argument, &roots)
-                        && let Some(mir::Value::Register(out)) = call.result
-                    {
-                        roots.insert(*out, root);
-                    }
-                    if ty.result_convention == CallResultConvention::ADDRESSOR_PLACE
-                        && callee_summary.repeatable
-                        && let ResultProvenance::Argument(index) = callee_summary.provenance
-                        && let Some((argument, _)) = call.arguments.get(index.as_index())
-                        && place_of(argument, &places).is_some()
-                        && let mir::Value::Function(callee) = call.callee
-                        && let Some(mir::Value::Register(out)) = call.result
-                    {
-                        returned_places.insert(
-                            *out,
-                            StablePlace::AddressorCall(
-                                *callee,
-                                operation.operands[..operation.operands.len() - 1]
-                                    .to_vec()
-                                    .into_boxed_slice(),
-                            ),
-                        );
-                    }
-                }
-                OperationKind::Store => {
-                    if matches!(&operation.operands[1], mir::Value::Parameter(id) if matches!(parameters[id.as_index()].kind, ParameterKind::Return))
-                    {
-                        let Some(stored) = place_of(&operation.operands[0], &places) else {
-                            return false;
-                        };
-                        match &result_place {
-                            None => result_place = Some(stored),
-                            Some(previous) if previous == &stored => {}
-                            Some(_) => return false,
-                        }
-                    }
-                    if root_of(&operation.operands[1], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::Clear => {
-                    if root_of(&operation.operands[0], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::Memcpy | OperationKind::Move | OperationKind::MoveBytes { .. } => {
-                    if root_of(&operation.operands[1], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::MoveRange { .. } => {
-                    if operation.operands[..2]
-                        .iter()
-                        .any(|operand| root_of(operand, &roots).is_some())
-                    {
-                        return false;
-                    }
-                }
-                OperationKind::Replace => {
-                    if operation
-                        .operands
-                        .iter()
-                        .take(2)
-                        .any(|operand| root_of(operand, &roots).is_some())
-                    {
-                        return false;
-                    }
-                }
-                OperationKind::Clone { .. } => {
-                    if root_of(&operation.operands[1], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::Drop { .. } | OperationKind::DropInitialized { .. } => {
-                    if root_of(&operation.operands[0], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::DropSubscriptEnv | OperationKind::DropClosureEnv => {
-                    if root_of(&operation.operands[0], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::RuntimeDealloc => {
-                    if root_of(&operation.operands[0], &roots).is_some() {
-                        return false;
-                    }
-                }
-                OperationKind::BuildClosure { .. }
-                | OperationKind::BuildSubscriptEvidence { .. }
-                | OperationKind::BuildSubscript { .. } => {
-                    if operation
-                        .operands
-                        .iter()
-                        .any(|operand| root_of(operand, &roots).is_some())
-                    {
-                        return false;
-                    }
-                }
-                OperationKind::Project { .. } | OperationKind::EndProject => return false,
-                _ => {}
-            }
+    let argument_and_region = |place: &&mir::Value| {
+        let origin = origins.origin_of(place)?;
+        let Root::Parameter(id) = origin.root else {
+            return None;
+        };
+        Some((argument_of(body.parameters(), id)?, origin.region))
+    };
+    // Every returned place must be in the same argument.
+    let mut found = returned.iter().map(argument_and_region);
+    let Some(Some((argument, mut region))) = found.next() else {
+        return AddressorSummary::UNKNOWN;
+    };
+    for place in found {
+        match place {
+            Some((other, its_region)) if other == argument => region = region.or(its_region),
+            _ => return AddressorSummary::UNKNOWN,
         }
     }
-    result_place.is_some()
+    AddressorSummary {
+        provenance: ResultProvenance::Argument(argument),
+        region,
+        repeatable: returned.len() == 1 && is_repeatable(body, argument, &origins, &summary_of),
+    }
+}
+
+/// The places that `body` stores in its result slot, or `None` if it uses the slot in another way,
+/// and so may return any place.
+fn returned_places(body: &Function) -> Option<Vec<&mir::Value>> {
+    let mut returned = Vec::new();
+    for block in body.blocks() {
+        let block = body.block(block);
+        let terminator = block.terminator();
+        let invoked = match &terminator.kind {
+            TerminatorKind::Invoke { operation, .. } => Some(operation),
+            _ => None,
+        };
+        for operation in block.operations().iter().chain(invoked) {
+            for (index, operand) in operation.operands.iter().enumerate() {
+                if is_result_slot(body, operand) {
+                    if operation.kind != OperationKind::Store || index != 1 {
+                        return None;
+                    }
+                    returned.push(&operation.operands[0]);
+                }
+            }
+        }
+        let operands = terminator.operands();
+        if invoked.is_none() && operands.iter().any(|operand| is_result_slot(body, operand)) {
+            return None;
+        }
+    }
+    Some(returned)
+}
+
+fn is_result_slot(body: &Function, operand: &mir::Value) -> bool {
+    matches!(
+        operand,
+        mir::Value::Parameter(id)
+            if matches!(body.parameters()[id.as_index()].kind, ParameterKind::Return)
+    )
+}
+
+/// Whether `body`, which returns a place in `result_argument`, only computes an address, and reads,
+/// of its arguments, only the own storage of `result_argument`.
+///
+/// Callers take a repeated call to return the same place until that storage is written. A place
+/// that depends on anything else, such as an index read from an element or from another argument,
+/// can change without such a write. What is not known to be harmless is refused.
+fn is_repeatable(
+    body: &Function,
+    result_argument: ArgumentId,
+    origins: &PlaceOrigins,
+    summary_of: &dyn Fn(FunctionId) -> AddressorSummary,
+) -> bool {
+    let parameters = body.parameters();
+    let roles = ValueRoles::derive(body);
+    // The origin of a place, `Err` if it is not known, and `Ok(None)` for what is not a place.
+    let origin_of = |operand: &mir::Value| {
+        if let mir::Value::Parameter(id) = operand {
+            match parameters[id.as_index()].kind {
+                ParameterKind::Place(_) => {}
+                ParameterKind::Value | ParameterKind::Dictionary => return Ok(None),
+                ParameterKind::Owned | ParameterKind::Return => return Err(()),
+            }
+        }
+        match origins.origin_of(operand) {
+            Some(origin) => Ok(Some(origin)),
+            None => match roles.get(operand, body.constants()).as_deref() {
+                Some(role) if role.place_pointee_type().is_none() => Ok(None),
+                _ => Err(()),
+            },
+        }
+    };
+    // Whether only own storage is read through `operand`, and of no other argument.
+    let may_read = |operand: &mir::Value| match origin_of(operand) {
+        Ok(None) => true,
+        Ok(Some(origin)) => {
+            origin.region == Region::Own
+                && match origin.root {
+                    Root::Parameter(id) => argument_of(parameters, id) == Some(result_argument),
+                    _ => true,
+                }
+        }
+        Err(()) => false,
+    };
+    // Whether nothing of an argument can be reached through `operand`. No argument can be reached
+    // through a local, as stores keep the addresses of arguments out of them.
+    let leads_to_no_argument = |operand: &mir::Value| match origin_of(operand) {
+        Ok(None) => true,
+        Ok(Some(origin)) => {
+            origin.region == Region::Own && !matches!(origin.root, Root::Parameter(_))
+        }
+        Err(()) => false,
+    };
+    let allowed = |operation: &Operation| match &operation.kind {
+        // These compute an address, and read nothing through it.
+        OperationKind::Subfield { .. }
+        | OperationKind::AddressOffset { .. }
+        | OperationKind::AddressOffsetPlace { .. } => true,
+        // This returns the place.
+        OperationKind::Store if is_result_slot(body, &operation.operands[1]) => true,
+        OperationKind::Load
+        | OperationKind::CompareEqual
+        | OperationKind::ExtractTag
+        | OperationKind::ExtractPayloadIndirection
+        | OperationKind::IsInitialized => operation.operands.iter().all(may_read),
+        OperationKind::Call { ty, .. } => {
+            effects_allow_const_eval(ty.effects())
+                && match addressor_call(operation) {
+                    // A repeatable callee does not write, and reads only the own storage of the
+                    // argument its result is in.
+                    Some(call) => {
+                        matches!(call.callee, mir::Value::Function(callee) if summary_of(*callee).repeatable)
+                            && call
+                                .result
+                                .is_some_and(|slot| origins.returned_origin(slot).is_some())
+                            && operation.operands.iter().all(may_read)
+                    }
+                    // Another callee could read or write anything that an argument leads to.
+                    None => operation.operands.iter().all(leads_to_no_argument),
+                }
+        }
+        // These work on locals only.
+        OperationKind::Alloca { .. }
+        | OperationKind::AllocaPlace { .. }
+        | OperationKind::RuntimeAlloc { .. }
+        | OperationKind::RuntimeDealloc
+        | OperationKind::DictEntry { .. }
+        | OperationKind::BuildDictionary { .. }
+        | OperationKind::DictParent { .. }
+        | OperationKind::SubscriptMember { .. }
+        | OperationKind::BuildSubscriptEvidence { .. }
+        | OperationKind::BuildSubscript { .. }
+        | OperationKind::CloneSubscriptEnv { .. }
+        | OperationKind::DropSubscriptEnv
+        | OperationKind::BorrowSubscriptMember { .. }
+        | OperationKind::Variant { .. }
+        | OperationKind::BuildArray { .. }
+        | OperationKind::PayloadStorageIsIndirect
+        | OperationKind::Store
+        | OperationKind::Clear
+        | OperationKind::Memcpy
+        | OperationKind::Move
+        | OperationKind::Replace
+        | OperationKind::MoveBytes { .. }
+        | OperationKind::MoveRange { .. }
+        | OperationKind::StackSave
+        | OperationKind::StackRestore
+        | OperationKind::CheckCallDepth
+        | OperationKind::CheckFuel
+        | OperationKind::Clone { .. }
+        | OperationKind::Drop { .. }
+        | OperationKind::DropInitialized { .. }
+        | OperationKind::BuildClosure { .. }
+        | OperationKind::CloneClosureEnv { .. }
+        | OperationKind::DropClosureEnv
+        | OperationKind::ClosureCapture { .. } => {
+            operation.operands.iter().all(leads_to_no_argument)
+        }
+        OperationKind::Project { .. }
+        | OperationKind::EndProject
+        | OperationKind::BlackBox { .. } => false,
+    };
+    body.blocks().all(|block| {
+        let block = body.block(block);
+        let invoked = match &block.terminator().kind {
+            TerminatorKind::Invoke { operation, .. } => Some(operation),
+            _ => None,
+        };
+        block.operations().iter().chain(invoked).all(allowed)
+    })
 }
 
 #[cfg(test)]
@@ -767,13 +652,278 @@ mod tests {
     use crate::{
         CompilerSession, ExecutionTarget, Location, MirOptimization,
         compiler::ensure_mir_artifacts,
-        hir::value::LiteralValue,
+        hir::{function::ArgConvention, value::LiteralValue},
         mir::pass::call_graph::CallGraph,
-        mir::{Operation, builder::FunctionBuilder, terminator::Terminator},
+        mir::{
+            Operation, builder::FunctionBuilder, edit::FunctionEdit, terminator::Terminator,
+            verify::verify_function,
+        },
         module::{LocalSubscriptId, Path, SubscriptId},
         std::math::int_type,
         types::r#type::{SubscriptType, Type},
     };
+
+    /// Compiles `src`, changes the body of its function `name` with `change`, and summarizes it.
+    fn summary_of_changed(
+        src: &str,
+        name: &str,
+        change: impl Fn(&Function, &mut FunctionEdit),
+    ) -> AddressorSummary {
+        let mut session = CompilerSession::new();
+        session.set_allow_experimental(true);
+        let module = session
+            .compile_for(
+                ExecutionTarget::Mir,
+                src,
+                "test",
+                Path::single_str("changed"),
+            )
+            .expect("the test source must compile")
+            .module_id;
+        let fresh = session.expect_fresh_module(module);
+        let function = fresh
+            .def_table
+            .iter()
+            .find_map(|(def, defined)| {
+                defined
+                    .filter(|defined| defined.starts_with(name))
+                    .and_then(|_| def.kind.as_function().copied())
+            })
+            .expect("the source defines the subscript");
+        let summary_of = |id: FunctionId| {
+            session
+                .mir_artifacts_for(id.module, MirOptimization::Disabled)
+                .expect("raw MIR must be prepared")
+                .addressor_summary(id.module, id.function)
+        };
+        let body = session
+            .mir_artifacts_for(module, MirOptimization::Disabled)
+            .expect("raw MIR must be prepared")
+            .get(function)
+            .expect("the subscript has a body");
+        let mut edit = FunctionEdit::new(body.clone());
+        change(body, &mut edit);
+        let changed = edit.finish_unverified();
+        verify_function(&changed, session.modules().env_for(fresh));
+        summarize(&changed, module, &[], &summary_of)
+    }
+
+    /// Adds to `edit` a local slot for the address of an `int`, and what stores `address` in it.
+    fn spill(edit: &mut FunctionEdit, address: mir::Value) -> (mir::Value, [Operation; 2]) {
+        let span = Location::new_synthesized();
+        let mut alloca = Operation::alloca_place(span, int_type());
+        let slot = edit
+            .assign_new_result(&mut alloca)
+            .expect("an allocation has a result");
+        let store = Operation::store(span, address, slot.clone());
+        (slot, [alloca, store])
+    }
+
+    /// Compiles `src`, keeps in a local slot the address that `operand_of` finds in an operation of
+    /// its function `name`, and uses what is read back from that slot instead. The result tells
+    /// whether the changed body is repeatable.
+    fn spilled_is_repeatable(
+        src: &str,
+        name: &str,
+        operand_of: impl Fn(&Function, &Operation) -> Option<usize>,
+    ) -> bool {
+        let summary = summary_of_changed(src, name, |body, edit| {
+            let entry = body.entry();
+            let operations = body.block(entry).operations();
+            let (index, position) = operations
+                .iter()
+                .enumerate()
+                .find_map(|(index, operation)| Some((index, operand_of(body, operation)?)))
+                .expect("the body uses the address");
+            let (slot, spilling) = spill(edit, operations[index].operands[position].clone());
+            let mut load = Operation::load(Location::new_synthesized(), slot);
+            let reloaded = edit
+                .assign_new_result(&mut load)
+                .expect("a load has a result");
+            let operations = &mut edit.block_mut(entry).operations;
+            operations[index].operands[position] = reloaded;
+            operations.splice(index..index, spilling.into_iter().chain([load]));
+        });
+        assert_eq!(
+            summary.provenance,
+            ResultProvenance::Argument(ArgumentId::RECEIVER),
+            "the result is in the array"
+        );
+        summary.repeatable
+    }
+
+    /// The address that a call wrote in a local slot may have been replaced.
+    #[test]
+    fn an_overwritten_address_slot_is_unknown() {
+        let summary = |overwrite: bool| {
+            summary_of_changed(
+                "subscript pick(a: &mut [int], b: &mut int) -> int { ref mut { return a[0] } }",
+                "pick::ref_mut",
+                |body, edit| {
+                    if !overwrite {
+                        return;
+                    }
+                    let other =
+                        mir::Value::Parameter(ParameterId::from_index(body.parameters().len() - 2));
+                    let returned = returned_places(body).expect("the body only stores its result");
+                    let (block, index, slot) = body
+                        .blocks()
+                        .find_map(|block| {
+                            let operations = body.block(block).operations();
+                            let index = operations.iter().position(|operation| {
+                                operation.kind == OperationKind::Load
+                                    && operation.result_id().map(mir::Value::Register).as_ref()
+                                        == Some(returned[0])
+                            })?;
+                            Some((block, index, operations[index].operands[0].clone()))
+                        })
+                        .expect("the body loads the address that it returns");
+                    let (other_slot, spilling) = spill(edit, other);
+                    let copy = Operation::memcpy(Location::new_synthesized(), other_slot, slot);
+                    edit.block_mut(block)
+                        .operations
+                        .splice(index..index, spilling.into_iter().chain([copy]));
+                },
+            )
+        };
+        assert!(summary(false).repeatable);
+        assert_eq!(summary(true), AddressorSummary::UNKNOWN);
+    }
+
+    /// Builds an addressor of two arguments: `fill` gets its body, the two, a local slot for an
+    /// address, and the result slot.
+    fn summary_of_two(
+        fill: impl Fn(&mut FunctionBuilder, mir::BlockId, [mir::Value; 4]),
+    ) -> AddressorSummary {
+        let session = CompilerSession::new();
+        let span = Location::new_synthesized();
+        let mut function =
+            FunctionBuilder::new(ustr("pick"), CallResultConvention::ADDRESSOR_PLACE);
+        let [first, second] = [(); 2].map(|()| {
+            mir::Value::Parameter(
+                function.add_parameter(int_type(), ParameterKind::Place(ArgConvention::MutableRef)),
+            )
+        });
+        let result =
+            mir::Value::Parameter(function.add_parameter(int_type(), ParameterKind::Return));
+        let block = function.add_block();
+        let slot = function
+            .append_operation(block, Operation::alloca_place(span, int_type()))
+            .unwrap();
+        fill(&mut function, block, [first, second, slot, result]);
+        function.set_terminator(block, Terminator::ret(span));
+        let body = function.finish_unverified();
+        verify_function(&body, session.module_env());
+        summarize(&body, ModuleId::from_index(0), &[], &|_| {
+            AddressorSummary::UNKNOWN
+        })
+    }
+
+    /// The result slot, once stored to, can be changed by another operation.
+    #[test]
+    fn a_result_slot_that_is_not_only_stored_to_is_unknown() {
+        let span = Location::new_synthesized();
+        let summary = |overwrite: bool| {
+            summary_of_two(|function, block, [first, second, slot, result]| {
+                function.append_operation(block, Operation::store(span, first, result.clone()));
+                if overwrite {
+                    function.append_operation(block, Operation::store(span, second, slot.clone()));
+                    function.append_operation(block, Operation::memcpy(span, slot, result));
+                }
+            })
+        };
+        assert_eq!(
+            summary(false).provenance,
+            ResultProvenance::Argument(ArgumentId::RECEIVER)
+        );
+        assert_eq!(summary(true), AddressorSummary::UNKNOWN);
+    }
+
+    /// An argument that the callee owns is counted, and a place in it is not returned to callers.
+    #[test]
+    fn an_owned_argument_is_counted_but_roots_nothing() {
+        let summary = |return_owned: bool| {
+            let session = CompilerSession::new();
+            let span = Location::new_synthesized();
+            let mut function =
+                FunctionBuilder::new(ustr("pick"), CallResultConvention::ADDRESSOR_PLACE);
+            let owned = function.add_parameter(int_type(), ParameterKind::Owned);
+            let place =
+                function.add_parameter(int_type(), ParameterKind::Place(ArgConvention::MutableRef));
+            let result = function.add_parameter(int_type(), ParameterKind::Return);
+            let block = function.add_block();
+            let returned = if return_owned { owned } else { place };
+            function.append_operation(
+                block,
+                Operation::store(
+                    span,
+                    mir::Value::Parameter(returned),
+                    mir::Value::Parameter(result),
+                ),
+            );
+            function.append_operation(block, Operation::clear(span, mir::Value::Parameter(owned)));
+            function.set_terminator(block, Terminator::ret(span));
+            let body = function.finish_unverified();
+            verify_function(&body, session.module_env());
+            summarize(&body, ModuleId::from_index(0), &[], &|_| {
+                AddressorSummary::UNKNOWN
+            })
+        };
+        assert_eq!(
+            summary(false).provenance,
+            ResultProvenance::Argument(ArgumentId::from_index(1))
+        );
+        assert_eq!(summary(true), AddressorSummary::UNKNOWN);
+    }
+
+    /// Something could reach the argument through the local that has its address.
+    #[test]
+    fn keeping_the_address_of_an_argument_is_not_repeatable() {
+        let span = Location::new_synthesized();
+        let repeatable = |keep: bool| {
+            summary_of_two(|function, block, [first, second, slot, result]| {
+                if keep {
+                    function.append_operation(block, Operation::store(span, second, slot));
+                }
+                function.append_operation(block, Operation::store(span, first, result));
+            })
+            .repeatable
+        };
+        assert!(repeatable(false));
+        assert!(!repeatable(true));
+    }
+
+    /// A read through a place of unknown origin could be of anything.
+    #[test]
+    fn a_read_through_a_place_of_unknown_origin_is_not_repeatable() {
+        assert!(!spilled_is_repeatable(
+            "subscript pick(a: &mut [int], i: &mut int) -> int { ref mut { return a[i] } }",
+            "pick::ref_mut",
+            |body, operation| {
+                let index =
+                    mir::Value::Parameter(ParameterId::from_index(body.parameters().len() - 2));
+                (operation.kind == OperationKind::Load)
+                    .then(|| {
+                        operation
+                            .operands
+                            .iter()
+                            .position(|operand| *operand == index)
+                    })
+                    .flatten()
+            },
+        ));
+    }
+
+    /// A write through a place of unknown origin could change what selects the result.
+    #[test]
+    fn a_write_through_a_place_of_unknown_origin_is_not_repeatable() {
+        assert!(!spilled_is_repeatable(
+            "struct S { values: [int], i: int }
+             subscript toggle(s: &mut S) -> int { ref mut { s.i = 1 - s.i; return s.values[s.i] } }",
+            "toggle::ref_mut",
+            |_, operation| (operation.kind == OperationKind::Store).then_some(1),
+        ));
+    }
 
     #[test]
     fn pointer_slot_storage_and_referent_owners_stay_distinct() {
@@ -1107,9 +1257,10 @@ mod tests {
         };
 
         let repeatable = |body: &Function| {
-            derive_repeatable(body, ModuleId::from_index(0), &[], &|_| {
+            summarize(body, ModuleId::from_index(0), &[], &|_| {
                 AddressorSummary::UNKNOWN
             })
+            .repeatable
         };
         assert!(repeatable(&build(false)));
         assert!(!repeatable(&build(true)));
@@ -1149,12 +1300,10 @@ mod tests {
         function.set_terminator(block, Terminator::ret(span));
         let body = function.finish_unverified();
 
-        assert!(!derive_repeatable(
-            &body,
-            ModuleId::from_index(0),
-            &[],
-            &|_| AddressorSummary::UNKNOWN,
-        ));
+        let summary = summarize(&body, ModuleId::from_index(0), &[], &|_| {
+            AddressorSummary::UNKNOWN
+        });
+        assert!(!summary.repeatable);
     }
 
     #[test]

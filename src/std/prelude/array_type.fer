@@ -105,7 +105,7 @@ subscript array_offset_unchecked<A>(array: [A], offset: int) -> A {
 
 subscript array_index<A>(array: [A], index: int) -> A {
 	ref mut {
-		let len = array_len(array);
+		let len = array.len;
 		let resolved = array_resolve_index(index, len);
 		return effects_unsafe {
 			array.data->[buffer_slot](array.start + resolved, Value::<A>::SIZE)

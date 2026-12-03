@@ -79,10 +79,11 @@ pub struct CallableDefinition {
     ///
     /// A repeatable addressor neither reads nor writes the external environment, does not mutate
     /// its visible arguments before returning, and selects the same place for identical inputs
-    /// until their structural storage changes. This is independent of `result_rooted_in`, but a
-    /// consumer needs both facts to reuse the returned address and invalidate it soundly. Script
-    /// addressors have both properties derived from their MIR body; a native has no body to
-    /// inspect, so it must assert them explicitly.
+    /// until the own storage of the argument named by `result_rooted_in` changes. It reads no
+    /// other argument through a place, and the place it returns is not in that own storage, so
+    /// that a write to it does not change it. A consumer needs both facts to reuse the returned
+    /// address and invalidate it soundly. Script addressors have both properties derived from
+    /// their MIR body; a native has no body to inspect, so it must assert them explicitly.
     pub repeatable_addressor: bool,
     pub generic_params: Vec<UstrSpan>,
     pub generic_effect_params: Vec<UstrSpan>,

@@ -1316,7 +1316,7 @@ fn apply_hoist(func: &Function, hoist: Hoist) -> Function {
 
 #[cfg(test)]
 mod tests {
-    use super::super::provenance::ResultProvenance;
+    use super::super::provenance::{Region, ResultProvenance};
     use super::*;
     use crate::{
         CompilerSession, Location, MirOptimization,
@@ -1342,6 +1342,7 @@ mod tests {
             env,
             &|_| AddressorSummary {
                 provenance: ResultProvenance::Unknown,
+                region: Region::Either,
                 repeatable: false,
             },
             &LoopAnalysis::of(function),
@@ -1826,6 +1827,7 @@ mod tests {
         let hoisted = hoist_loop_invariants(&function, env, &|_| true, &|_| false, &|_| {
             AddressorSummary {
                 provenance: ResultProvenance::Unknown,
+                region: Region::Either,
                 repeatable: false,
             }
         });

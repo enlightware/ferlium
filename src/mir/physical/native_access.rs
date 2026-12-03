@@ -278,7 +278,7 @@ mod tests {
         hir::native_functions::{NativeFailureConvention, NativeLayout},
         mir::pass::{
             clone_borrow::borrow_read_only_clones,
-            provenance::{AddressorSummary, ResultProvenance},
+            provenance::{AddressorSummary, Region, ResultProvenance},
         },
         std::string::String as NativeString,
         types::r#type::ArgumentId,
@@ -301,6 +301,7 @@ mod tests {
             if callee == shared || callee == reader {
                 AddressorSummary {
                     provenance: ResultProvenance::Argument(ArgumentId::RECEIVER),
+                    region: Region::Either,
                     repeatable: true,
                 }
             } else {

@@ -90,7 +90,7 @@ use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
     dataflow::{CallOperands, Root, call_operands},
-    provenance::{AddressorSummary, PlaceOrigins, ResultProvenance},
+    provenance::{AddressorSummary, PlaceOrigins, Region, ResultProvenance},
     site::OperationIndex,
 };
 use crate::{
@@ -394,9 +394,11 @@ fn call_operands_for_cse<'a>(
 
 #[derive(Clone, PartialEq, Eq)]
 enum AvailableCall {
+    /// An addressor's result depends on the own storage of its base, which is in `region` of `root`.
     Addressor {
         output: mir::Value,
         root: Root,
+        region: Region,
     },
     /// A value call's output is its result register, or its result slot with that slot's root.
     Value {
@@ -405,10 +407,7 @@ enum AvailableCall {
         output_root: Option<Root>,
     },
     /// A `load` whose register holds what `root` held when it ran.
-    Load {
-        output: mir::Value,
-        root: Root,
-    },
+    Load { output: mir::Value, root: Root },
 }
 
 impl AvailableCall {
@@ -1242,9 +1241,11 @@ fn call_expression(
                 return None;
             };
             let (base, _) = call.arguments.get(index.as_index())?;
+            let origin = origins.origin_of(base)?;
             AvailableCall::Addressor {
                 output: call.result?.clone(),
-                root: origins.origin_of(base)?.root,
+                root: origin.root,
+                region: origin.region,
             }
         }
         CallResultConvention::Value => {
@@ -1309,14 +1310,15 @@ fn forget_write(
     destination: &mir::Value,
 ) {
     let Some(origin) = origins.origin_of(destination) else {
-        // An unknown destination may alias a value input. Repeatable addressors remain independent
-        // of leaf writes, and structural operations with unknown provenance clear the whole state
-        // separately.
-        state.retain(|_, call| matches!(calls.available(*call), AvailableCall::Addressor { .. }));
+        // An unknown destination may be what any expression depends on.
+        state.clear();
         return;
     };
     state.retain(|_, call| match calls.available(*call) {
-        AvailableCall::Addressor { root, .. } => !origin.structural || *root != origin.root,
+        // What is behind a root can change without its own storage, not the other way round.
+        AvailableCall::Addressor { root, region, .. } => {
+            *root != origin.root || (origin.region == Region::Behind && *region == Region::Own)
+        }
         AvailableCall::Value {
             dependencies,
             output_root,
