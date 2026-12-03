@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    Location, Modules, ast,
+    Location, Modules,
+    ast::{self, DMutType},
     compiler::error::{
         InternalCompilationError, InvalidSubscriptDefinitionKind, SubscriptDefinitionSubject,
     },
@@ -10,9 +11,10 @@ use crate::{
     module::{
         LocalFunctionId, LocalSubscriptId, Module, ModuleEnv, ProjectionKey, ProjectionOrigin,
         SubscriptDefinition as ModuleSubscriptDefinition, SubscriptMember as ModuleSubscriptMember,
-        SubscriptMemberKind, SubscriptSignature, TypeDefId, Visibility, YieldProvenance, id::Id,
+        SubscriptMemberFunctionKind, SubscriptMemberKind, TypeDefId, Visibility, YieldProvenance,
+        id::Id,
     },
-    types::r#type::{Type, TypeKind},
+    types::r#type::{SubscriptArgType, Type, TypeKind},
 };
 
 pub(super) fn predeclare_subscripts(
@@ -226,33 +228,53 @@ fn validate_pending_subscript_signature(
     Ok(())
 }
 
+/// The functions that a member body of `subscript` is: one, of both members for a `ref mut`
+/// body, unless the members take an argument differently, as `&access` does: each member then
+/// has its own function, built from the same body.
+pub(super) fn subscript_member_function_kinds(
+    subscript: &ast::DSubscriptDefinition,
+    member: &ast::SubscriptMember<ast::Desugared>,
+) -> Vec<SubscriptMemberFunctionKind> {
+    let kind =
+        SubscriptMemberFunctionKind::from_mode(member.mode.ref_member, member.mode.mut_member);
+    if kind == SubscriptMemberFunctionKind::RefMut && subscript.members_take_args_differently() {
+        vec![
+            SubscriptMemberFunctionKind::Ref,
+            SubscriptMemberFunctionKind::Mut,
+        ]
+    } else {
+        vec![kind]
+    }
+}
+
+/// The function of kind `kind` of the body `member` of `subscript`. An argument that the members
+/// take according to the access is taken as the member of the function takes it.
 pub(super) fn synthetic_subscript_member_function(
     subscript: &ast::DSubscriptDefinition,
     member: &ast::SubscriptMember<ast::Desugared>,
+    kind: SubscriptMemberFunctionKind,
 ) -> ast::DModuleFunction {
-    let suffix = member_function_suffix(member);
-    let args = if let Some((receiver_ty, receiver_span)) = subscript.projection_receiver {
-        let mut args = subscript.args.clone();
-        let receiver_arg = args
-            .first_mut()
-            .expect("projection subscript receiver binding should be validated before emission");
-        let receiver_kind = if member.mode.mut_member {
-            SubscriptMemberKind::Mut
-        } else {
-            SubscriptMemberKind::Ref
+    let member_kind = kind.passing_member();
+    let mut args = subscript.args.clone();
+    for (index, arg) in args.iter_mut().enumerate() {
+        if !subscript.takes_by_access(index) {
+            continue;
+        }
+        // `self` has the type of the receiver.
+        let (ty, span) = match arg.ty {
+            Some((_, ty, span)) => (ty, span),
+            None => subscript
+                .projection_receiver
+                .expect("an argument taken according to the access has a type"),
         };
-        let receiver_mut_ty =
-            SubscriptSignature::projection_receiver_member_mutability(receiver_kind);
-        receiver_arg.ty = Some((Some(receiver_mut_ty), receiver_ty, receiver_span));
-        args
-    } else {
-        subscript.args.clone()
-    };
+        let mut_ty = SubscriptArgType::access(ty).mut_ty(member_kind);
+        arg.ty = Some((Some(DMutType::Mode(mut_ty)), ty, span));
+    }
     ast::DModuleFunction {
         visibility: Visibility::Module,
         name: (
-            format!("$subscript${}${suffix}", subscript.name.0).into(),
-            member.span,
+            format!("$subscript${}${}", subscript.name.0, kind.keyword()).into(),
+            subscript.name.1,
         ),
         generic_params: subscript.generic_params.clone(),
         args,
@@ -264,16 +286,6 @@ pub(super) fn synthetic_subscript_member_function(
         body: member.body,
         span: member.span,
         doc: subscript.doc.clone(),
-    }
-}
-
-fn member_function_suffix(member: &ast::SubscriptMember<ast::Desugared>) -> &'static str {
-    if member.mode.ref_member && member.mode.mut_member {
-        "ref_mut"
-    } else if member.mode.ref_member {
-        "ref"
-    } else {
-        "mut"
     }
 }
 

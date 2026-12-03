@@ -276,7 +276,7 @@ Function: ModuleFunction = {
 }
 
 SubscriptDefinition: SubscriptDefinition = {
-    <doc:DOC_COMMENT*> <visibility:Visibility> <l:@L> "subscript" <header:SubscriptHeader> <al:@L> "(" <args:ModuleFunctionArgs> ")" <ret:SpFnRet<"P">?> <where_clause:RequirementClause?> <ar:@R> "{" <members:SubscriptMember*> "}" <r:@R> => {
+    <doc:DOC_COMMENT*> <visibility:Visibility> <l:@L> "subscript" <header:SubscriptHeader> <al:@L> "(" <args:SubscriptArgs> ")" <ret:SpFnRet<"P">?> <where_clause:RequirementClause?> <ar:@R> "{" <members:SubscriptMember*> "}" <r:@R> => {
         let where_clause = where_clause.unwrap_or((vec![], WhereClauseKind::Partial));
         SubscriptDefinition {
             visibility,
@@ -373,6 +373,31 @@ ModuleFunctionArgs: Vec<ModuleFunctionArg> = {
     }).collect(),
 }
 
+// The parameters of a subscript, which can also be passed according to the access.
+SubscriptArgs: Vec<ModuleFunctionArg> = {
+    Sep<SubscriptArg, ",">,
+}
+
+SubscriptArg: ModuleFunctionArg = {
+    <is_mut:"mut"?> <name:Sp<UIdentifier>> <ty:SubscriptArgAscription?> =>
+        ModuleFunctionArg { name, ty, mut_binding: is_mut.is_some() },
+}
+
+SubscriptArgAscription: MutTypeTypeSpan = {
+    RefMutTypeAscription,
+    ":" <l:@L> <access:AccessPassing> <ty:HoledType> <r:@R> => (Some(access), ty, span(l, r, source_id)),
+}
+
+// `&access`: `access` is a keyword only there, in the parameters of a subscript and of a
+// subscript type.
+AccessPassing: MutType = {
+    "&" <l:@L> <kw:Identifier> <r:@R> =>? if kw == "access" {
+        Ok(MutType::Access)
+    } else {
+        error("expected `mut`, `?` or `access`".into(), span(l, r, source_id))
+    },
+}
+
 TraitMethodArgs: Vec<TraitMethodArg> = {
     Sep<TraitMethodArg, ",">,
 }
@@ -450,7 +475,7 @@ FunctionType<P, R, F>: Type = {
 
 // The type of a first-class subscript: its signature, then its members.
 SubscriptType<P, F>: Type = {
-    "subscript" "(" <args:Sep<ArgType<P, "", "F">, ",">> ")" "->" <ret:Sp<SubscriptRetType<P>>> <members:SubscriptTypeMembers<P, F>> =>?
+    "subscript" "(" <args:Sep<SubscriptArgType<P>, ",">> ")" "->" <ret:Sp<SubscriptRetType<P>>> <members:SubscriptTypeMembers<P, F>> =>?
         nested_type(Type::subscript_type(SubscriptType::new(args, ret, members.0, members.1))),
 }
 
@@ -531,6 +556,11 @@ ArgType<P, R, F>: FnArgType = {
     <l:@L> "&" "mut" <t:Sp<Type<P, R, F>>> <r:@R> => FnArgType::new(t, Some(MutType::Mut), span(l, r, source_id)),
     <l:@L> "&" "?" <t:Sp<Type<P, R, F>>> <r:@R> if P !=  "" => FnArgType::new(t, Some(MutType::Infer), span(l, r, source_id)),
     <t:Sp<Type<P, R, F>>> => { let span = t.1; FnArgType::new(t, None, span) },
+}
+
+SubscriptArgType<P>: FnArgType = {
+    ArgType<P, "", "F">,
+    <l:@L> <access:AccessPassing> <t:Sp<Type<P, "", "F">>> <r:@R> => FnArgType::new(t, Some(access), span(l, r, source_id)),
 }
 
 PlaceholderType: Type = {

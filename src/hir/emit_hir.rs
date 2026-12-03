@@ -63,7 +63,10 @@ use crate::{
             EmitFunctionInput, EmitFunctionKind, EmitTraitCtx, SubscriptMemberAttachment,
             emit_function_group, emit_impl_methods,
         },
-        emit_subscripts::{predeclare_subscripts, synthetic_subscript_member_function},
+        emit_subscripts::{
+            predeclare_subscripts, subscript_member_function_kinds,
+            synthetic_subscript_member_function,
+        },
         emit_value_impl::{add_value_layout_getters, emit_auto_value_impls},
         impl_schedule::ImplSchedule,
     },
@@ -733,27 +736,24 @@ impl<'a> ModuleImplementationEmission<'a> {
 
 fn subscript_member_attachments(
     subscript_id: LocalSubscriptId,
-    member: &ast::SubscriptMember<ast::Desugared>,
+    kind: SubscriptMemberFunctionKind,
     provenance: YieldProvenance,
+    span: Location,
 ) -> Vec<SubscriptMemberAttachment> {
-    let mut attachments = Vec::with_capacity(2);
-    if member.mode.ref_member {
-        attachments.push(SubscriptMemberAttachment {
+    let members = match kind {
+        SubscriptMemberFunctionKind::Ref => &[false][..],
+        SubscriptMemberFunctionKind::Mut => &[true],
+        SubscriptMemberFunctionKind::RefMut => &[false, true],
+    };
+    members
+        .iter()
+        .map(|&is_mut_member| SubscriptMemberAttachment {
             subscript_id,
-            is_mut_member: false,
+            is_mut_member,
             provenance,
-            span: member.span,
-        });
-    }
-    if member.mode.mut_member {
-        attachments.push(SubscriptMemberAttachment {
-            subscript_id,
-            is_mut_member: true,
-            provenance,
-            span: member.span,
-        });
-    }
-    attachments
+            span,
+        })
+        .collect()
 }
 
 fn subscript_member_provenance(
@@ -851,48 +851,47 @@ fn module_implementation_emissions<'a>(
 ) -> Vec<ModuleImplementationEmission<'a>> {
     scc.implementations
         .iter()
-        .map(|implementation| match *implementation {
+        .flat_map(|implementation| match *implementation {
             ast::ModuleImplementationAstIndex::Function(index) => {
-                ModuleImplementationEmission::Function {
+                vec![ModuleImplementationEmission::Function {
                     function: &source.functions[index.as_index()],
                     trait_default: trait_defaults.get(&index).copied(),
-                }
+                }]
             }
             ast::ModuleImplementationAstIndex::SubscriptMember { subscript, member } => {
                 let subscript_def = &source.subscripts[subscript.as_index()];
                 let member_def = &subscript_def.members[member.as_index()];
+                let subscript_id = subscript_ids[subscript.as_index()];
                 let provenance = subscript_member_provenance(member_def, desugared_arena);
-                ModuleImplementationEmission::SubscriptMember {
-                    subscript: subscript_def,
-                    function: b(synthetic_subscript_member_function(
-                        subscript_def,
-                        member_def,
-                    )),
-                    kind: EmitFunctionKind::SubscriptMember {
-                        subscript_id: subscript_ids[subscript.as_index()],
-                        subscript_name: subscript_def.name.0,
-                        projection_key: subscript_def.projection_receiver.map(
-                            |(receiver_ty, _)| {
-                                ProjectionKey::nominal_for_receiver_ty(
-                                    receiver_ty,
-                                    subscript_def.name.0,
-                                )
-                                .expect("projection subscript receiver should be a named type")
-                            },
+                let projection_key = subscript_def.projection_receiver.map(|(receiver_ty, _)| {
+                    ProjectionKey::nominal_for_receiver_ty(receiver_ty, subscript_def.name.0)
+                        .expect("projection subscript receiver should be a named type")
+                });
+                subscript_member_function_kinds(subscript_def, member_def)
+                    .into_iter()
+                    .map(|kind| ModuleImplementationEmission::SubscriptMember {
+                        subscript: subscript_def,
+                        function: b(synthetic_subscript_member_function(
+                            subscript_def,
+                            member_def,
+                            kind,
+                        )),
+                        kind: EmitFunctionKind::SubscriptMember {
+                            subscript_id,
+                            subscript_name: subscript_def.name.0,
+                            projection_key,
+                            member_function_kind: kind,
+                            provenance,
+                            requires_mutable_yield: kind != SubscriptMemberFunctionKind::Ref,
+                        },
+                        attachments: subscript_member_attachments(
+                            subscript_id,
+                            kind,
+                            provenance,
+                            member_def.span,
                         ),
-                        member_function_kind: SubscriptMemberFunctionKind::from_mode(
-                            member_def.mode.ref_member,
-                            member_def.mode.mut_member,
-                        ),
-                        provenance,
-                        requires_mutable_yield: member_def.mode.mut_member,
-                    },
-                    attachments: subscript_member_attachments(
-                        subscript_ids[subscript.as_index()],
-                        member_def,
-                        provenance,
-                    ),
-                }
+                    })
+                    .collect()
             }
         })
         .collect()

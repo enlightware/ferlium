@@ -109,8 +109,8 @@ use crate::{
         mutability::MutType,
         trait_solver::alpha_canonicalize_types_with_instantiation,
         r#type::{
-            CallImplType, CallResultConvention, FnArgType, FnType, SubscriptMemberType,
-            SubscriptType, Type, TypeKind, TypeVar,
+            CallImplType, CallResultConvention, FnArgType, FnType, SubscriptArgType,
+            SubscriptMemberType, SubscriptType, Type, TypeKind, TypeVar,
         },
         type_inference::substitution::InstSubst,
         type_like::TypeLike,
@@ -2404,11 +2404,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 "Projection evidence for field \"{field_name}\" should contain the selected member"
             )
         });
-        let mut inst_fn_args = subscript_ty.args.clone();
-        if access_mode.mut_member() {
-            inst_fn_args[0].mut_ty = MutType::mutable();
-        }
-        let passing = if access_mode.mut_member() {
+        let inst_fn_args = subscript_ty.member_args(access_mode);
+        let passing = if inst_fn_args[0].mut_ty.is_mutable() {
             ArgConvention::MutableRef
         } else {
             ArgConvention::Let
@@ -2460,7 +2457,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             })
         };
         let subscript_ty = SubscriptType::new(
-            vec![FnArgType::new_by_val(child_ty)],
+            vec![SubscriptArgType::access(child_ty)],
             node_ty,
             member(&field_use.ty.ref_member),
             member(&field_use.ty.mut_member),

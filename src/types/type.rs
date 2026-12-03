@@ -720,20 +720,113 @@ impl SubscriptMemberType {
     }
 }
 
+/// An argument of a subscript type: its type, and how each member takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SubscriptArgType {
+    pub ty: Type,
+    /// How the `ref` member takes the argument.
+    pub ref_mut_ty: MutType,
+    /// How the `mut` member takes the argument.
+    pub mut_mut_ty: MutType,
+}
+
+impl SubscriptArgType {
+    /// An argument that both members take as `mut_ty` says, as `T` or `&mut T`.
+    pub fn uniform(ty: Type, mut_ty: MutType) -> Self {
+        Self {
+            ty,
+            ref_mut_ty: mut_ty,
+            mut_mut_ty: mut_ty,
+        }
+    }
+
+    /// An argument that each member takes according to its access, `&access T`: by value to
+    /// the `ref` member and `&mut` to the `mut` member.
+    pub fn access(ty: Type) -> Self {
+        Self {
+            ty,
+            ref_mut_ty: SubscriptMemberKind::Ref.access(),
+            mut_mut_ty: SubscriptMemberKind::Mut.access(),
+        }
+    }
+
+    /// Whether each member takes this argument according to its access.
+    pub fn is_access(&self) -> bool {
+        *self == Self::access(self.ty)
+    }
+
+    /// How the member `kind` takes this argument.
+    pub fn mut_ty(&self, kind: SubscriptMemberKind) -> MutType {
+        match kind {
+            SubscriptMemberKind::Ref => self.ref_mut_ty,
+            SubscriptMemberKind::Mut => self.mut_mut_ty,
+        }
+    }
+
+    /// This argument as the member `kind` takes it.
+    pub fn member(&self, kind: SubscriptMemberKind) -> FnArgType {
+        FnArgType::new(self.ty, self.mut_ty(kind))
+    }
+
+    fn local_cmp(&self, other: &Self) -> Ordering {
+        self.ty
+            .local_cmp(&other.ty)
+            .then(self.ref_mut_ty.cmp(&other.ref_mut_ty))
+            .then(self.mut_mut_ty.cmp(&other.mut_mut_ty))
+    }
+}
+
+impl From<FnArgType> for SubscriptArgType {
+    fn from(arg: FnArgType) -> Self {
+        Self::uniform(arg.ty, arg.mut_ty)
+    }
+}
+
 /// First-class type of a subscript/projection capability.
 ///
 /// This is intentionally distinct from `FnType`: a subscript is selected and
 /// consumed as a place-producing projection capability, not called as an
 /// ordinary function.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, new)]
+///
+/// Build it with [`Self::new`], which gives it one form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubscriptType {
-    pub args: Vec<FnArgType>,
+    pub args: Vec<SubscriptArgType>,
     pub ret: Type,
     pub ref_member: Option<SubscriptMemberType>,
     pub mut_member: Option<SubscriptMemberType>,
 }
 
 impl SubscriptType {
+    /// A member that the type does not have takes the arguments as the one that it has, or by
+    /// value if it has none, so that how a type passes its arguments shows only through its
+    /// members.
+    pub fn new(
+        mut args: Vec<SubscriptArgType>,
+        ret: Type,
+        ref_member: Option<SubscriptMemberType>,
+        mut_member: Option<SubscriptMemberType>,
+    ) -> Self {
+        match (&ref_member, &mut_member) {
+            (Some(_), None) => args
+                .iter_mut()
+                .for_each(|arg| arg.mut_mut_ty = arg.ref_mut_ty),
+            (None, Some(_)) => args
+                .iter_mut()
+                .for_each(|arg| arg.ref_mut_ty = arg.mut_mut_ty),
+            (None, None) => args
+                .iter_mut()
+                .for_each(|arg| *arg = SubscriptArgType::uniform(arg.ty, MutType::constant())),
+            (Some(_), Some(_)) => {}
+        }
+        Self {
+            args,
+            ret,
+            ref_member,
+            mut_member,
+        }
+    }
+
     /// Check the type of a subscript of this signature against `TYPE_HEIGHT_LIMIT` and
     /// `TYPE_SIZE_LIMIT`, as `FnType::check_limits` does.
     pub fn check_limits(&self) -> Result<(), TypeLimitExceeded> {
@@ -754,8 +847,23 @@ impl SubscriptType {
         }
     }
 
+    /// The kinds of the members that this type has.
+    pub(crate) fn member_kinds(&self) -> impl Iterator<Item = SubscriptMemberKind> + use<> {
+        [
+            (SubscriptMemberKind::Ref, self.ref_member.is_some()),
+            (SubscriptMemberKind::Mut, self.mut_member.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, present)| present.then_some(kind))
+    }
+
+    /// The arguments as the member `kind` takes them.
+    pub fn member_args(&self, kind: SubscriptMemberKind) -> Vec<FnArgType> {
+        self.args.iter().map(|arg| arg.member(kind)).collect()
+    }
+
     fn local_cmp(&self, other: &Self) -> Ordering {
-        compare_by(&self.args, &other.args, FnArgType::local_cmp)
+        compare_by(&self.args, &other.args, SubscriptArgType::local_cmp)
             .then(self.ret.local_cmp(&other.ret))
             .then(self.ref_member.cmp(&other.ref_member))
             .then(self.mut_member.cmp(&other.mut_member))
@@ -847,7 +955,8 @@ impl TypeLike for FnType {
 impl TypeLike for SubscriptType {
     fn visit(&self, visitor: &mut impl TypeInnerVisitor) {
         self.args.iter().for_each(|arg| {
-            visitor.visit_mut_ty(arg.mut_ty);
+            visitor.visit_mut_ty(arg.ref_mut_ty);
+            visitor.visit_mut_ty(arg.mut_mut_ty);
             arg.ty.visit(visitor)
         });
         self.ret.visit(visitor);
@@ -857,25 +966,25 @@ impl TypeLike for SubscriptType {
     }
 
     fn map(&self, f: &mut impl TypeMapper) -> Self {
-        Self {
-            args: self
-                .args
+        Self::new(
+            self.args
                 .iter()
-                .map(|arg| FnArgType {
+                .map(|arg| SubscriptArgType {
                     ty: arg.ty.map(f),
-                    mut_ty: f.map_mut_type(arg.mut_ty),
+                    ref_mut_ty: f.map_mut_type(arg.ref_mut_ty),
+                    mut_mut_ty: f.map_mut_type(arg.mut_mut_ty),
                 })
                 .collect(),
-            ret: self.ret.map(f),
-            ref_member: self.ref_member.as_ref().map(|member| SubscriptMemberType {
+            self.ret.map(f),
+            self.ref_member.as_ref().map(|member| SubscriptMemberType {
                 effects: f.map_effect_type(&member.effects),
                 result_convention: member.result_convention,
             }),
-            mut_member: self.mut_member.as_ref().map(|member| SubscriptMemberType {
+            self.mut_member.as_ref().map(|member| SubscriptMemberType {
                 effects: f.map_effect_type(&member.effects),
                 result_convention: member.result_convention,
             }),
-        }
+        )
     }
 
     fn fill_with_input_effect_vars(&self, vars: &mut FxHashSet<EffectVar>) {
@@ -1080,27 +1189,48 @@ fn fmt_subscript_type_with_qualified_name_env(
     })
 }
 
+/// Write the signature of a subscript type. An argument that both members take alike is written
+/// as one of a function, one taken according to the access as `&access T`, and any other as
+/// `&(ref: m, mut: m) T`, with the mode of each member.
 fn fmt_subscript_type_signature(
     subscript: &SubscriptType,
     f: &mut fmt::Formatter,
     mut fmt_arg: impl FnMut(&FnArgType, &mut fmt::Formatter) -> fmt::Result,
-    mut fmt_ret: impl FnMut(Type, &mut fmt::Formatter) -> fmt::Result,
+    mut fmt_ty: impl FnMut(Type, &mut fmt::Formatter) -> fmt::Result,
 ) -> fmt::Result {
     write!(f, "subscript(")?;
     for (i, arg) in subscript.args.iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
         }
-        fmt_arg(arg, f)?;
+        if arg.ref_mut_ty == arg.mut_mut_ty {
+            fmt_arg(&arg.member(SubscriptMemberKind::Ref), f)?;
+            continue;
+        }
+        if arg.is_access() {
+            write!(f, "&access ")?;
+        } else {
+            let mode = |mut_ty: MutType| match mut_ty {
+                MutType::Variable(var) => var.to_string(),
+                MutType::Resolved(value) => value.to_string(),
+            };
+            write!(
+                f,
+                "&(ref: {}, mut: {}) ",
+                mode(arg.ref_mut_ty),
+                mode(arg.mut_mut_ty)
+            )?;
+        }
+        fmt_ty(arg.ty, f)?;
     }
     write!(f, ") -> ")?;
     // The members after a function or subscript type would read as its own.
     if subscript.ret.is_function() || subscript.ret.is_subscript() {
         write!(f, "(")?;
-        fmt_ret(subscript.ret, f)?;
+        fmt_ty(subscript.ret, f)?;
         write!(f, ")")
     } else {
-        fmt_ret(subscript.ret, f)
+        fmt_ty(subscript.ret, f)
     }
 }
 
@@ -3762,8 +3892,10 @@ impl TypeUniverse {
             }
             Subscript(subscript) => {
                 for arg in &subscript.args {
-                    if let Some(var) = arg.mut_ty.as_variable() {
-                        summary.free_mut_vars.insert(*var);
+                    for mut_ty in [arg.ref_mut_ty, arg.mut_mut_ty] {
+                        if let Some(var) = mut_ty.as_variable() {
+                            summary.free_mut_vars.insert(*var);
+                        }
                     }
                     self.fold_child(arg.ty, summary, visited, &mut lookup);
                 }
@@ -4010,7 +4142,7 @@ mod tests {
 
     fn test_ref_subscript_type(arg: Type, ret: Type) -> SubscriptType {
         SubscriptType::new(
-            vec![FnArgType::new_by_val(arg)],
+            vec![FnArgType::new_by_val(arg).into()],
             ret,
             Some(test_subscript_member(
                 SubscriptResultConvention::AddressorPlace,
@@ -4021,7 +4153,7 @@ mod tests {
 
     fn test_ref_mut_subscript_type(arg: Type, ret: Type) -> SubscriptType {
         SubscriptType::new(
-            vec![FnArgType::new_by_val(arg)],
+            vec![FnArgType::new_by_val(arg).into()],
             ret,
             Some(test_subscript_member(
                 SubscriptResultConvention::AddressorPlace,
@@ -4186,7 +4318,7 @@ mod tests {
     fn subscript_type_without_mut_member_does_not_satisfy_mut_capability() {
         let actual = Type::subscript_type(test_ref_subscript_type(int_type(), bool_type()));
         let expected = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(int_type())],
+            vec![FnArgType::new_by_val(int_type()).into()],
             bool_type(),
             None,
             Some(test_subscript_member(
@@ -4207,7 +4339,7 @@ mod tests {
     fn subscript_type_tracks_member_effect_variables() {
         let effect_var = EffectVar::new(0);
         let subscript_ty = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(int_type())],
+            vec![FnArgType::new_by_val(int_type()).into()],
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_variable(effect_var),
@@ -4226,7 +4358,7 @@ mod tests {
     #[test]
     fn subscript_type_member_effects_are_checked_independently() {
         let actual = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(int_type())],
+            vec![FnArgType::new_by_val(int_type()).into()],
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Read),
@@ -4238,7 +4370,7 @@ mod tests {
             )),
         ));
         let ref_only_expected = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(int_type())],
+            vec![FnArgType::new_by_val(int_type()).into()],
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Read),
@@ -4257,7 +4389,7 @@ mod tests {
             .unwrap();
 
         let wrong_ref_expected = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(int_type())],
+            vec![FnArgType::new_by_val(int_type()).into()],
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Write),
@@ -4283,7 +4415,7 @@ mod tests {
         let ret_var = TypeVar::new(1);
         let effect_var = EffectVar::new(0);
         let subscript_ty = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(Type::variable(arg_var))],
+            vec![FnArgType::new_by_val(Type::variable(arg_var)).into()],
             Type::variable(ret_var),
             Some(SubscriptMemberType::new(
                 EffType::single_variable(effect_var),
@@ -4959,7 +5091,7 @@ mod tests {
         };
         let subscript = |effects, convention| {
             TypeKind::Subscript(b(SubscriptType::new(
-                vec![FnArgType::new_by_val(root)],
+                vec![FnArgType::new_by_val(root).into()],
                 root,
                 Some(SubscriptMemberType::new(effects, convention)),
                 None,

@@ -64,8 +64,8 @@ use crate::{
         trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{
             ArgumentId, CallImplType, CallResultConvention, FnArgType, FnType, NativeType,
-            SubscriptMemberType, SubscriptResultConvention, SubscriptType, TyVarKey, Type,
-            TypeInstSubst, TypeKind, TypeVar,
+            SubscriptArgType, SubscriptMemberType, SubscriptResultConvention, SubscriptType,
+            TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
         },
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, TypeMapper},
@@ -831,12 +831,18 @@ impl TypeInference {
         let Some(members) = self.group_subscripts.get(&subscript) else {
             return;
         };
-        let member_tys = [&subscript_ty.ref_member, &subscript_ty.mut_member];
-        for (function, member_ty) in members.iter().zip(member_tys.into_iter().flatten()) {
+        let member_tys = [
+            (SubscriptMemberKind::Ref, &subscript_ty.ref_member),
+            (SubscriptMemberKind::Mut, &subscript_ty.mut_member),
+        ];
+        let member_tys = member_tys
+            .into_iter()
+            .filter_map(|(kind, member_ty)| Some((kind, member_ty.as_ref()?)));
+        for (function, (kind, member_ty)) in members.iter().zip(member_tys) {
             self.group_references.push(GroupReference {
                 function: *function,
                 fn_ty: FnType::new(
-                    subscript_ty.args.clone(),
+                    subscript_ty.member_args(kind),
                     subscript_ty.ret,
                     member_ty.effects.clone(),
                 ),
@@ -3327,7 +3333,7 @@ impl TypeInference {
                         }
                     };
                     (
-                        subscript_ty.args.clone(),
+                        subscript_ty.member_args(member_kind),
                         subscript_ty.ret,
                         member_ty.effects.clone(),
                         CallResultConvention::Subscript(member_ty.result_convention),
@@ -3348,13 +3354,37 @@ impl TypeInference {
                     };
                     let declared = [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut]
                         .map(|kind| (kind, declared(kind)));
-                    let (params, ret) = match known_ty {
-                        Some(subscript_ty) => (subscript_ty.args.clone(), subscript_ty.ret),
-                        None => (
-                            self.open_params(args.len(), data.name.1),
-                            self.fresh_type_var_ty(),
-                        ),
+                    // An argument that the members of a known type take differently has an
+                    // open mode, which the member that the access takes decides.
+                    let (subscript_args, ret) = match known_ty {
+                        Some(subscript_ty) => {
+                            let subscript_args = subscript_ty
+                                .args
+                                .iter()
+                                .enumerate()
+                                .map(|(argument, arg)| {
+                                    if arg.ref_mut_ty == arg.mut_mut_ty {
+                                        *arg
+                                    } else {
+                                        let argument = ArgumentId::from_index(argument);
+                                        let mode = self.open_mode(argument, data.name.1);
+                                        SubscriptArgType::uniform(arg.ty, mode)
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            (subscript_args, subscript_ty.ret)
+                        }
+                        None => {
+                            let params = self.open_params(args.len(), data.name.1);
+                            let subscript_args = params.into_iter().map(From::from).collect();
+                            (subscript_args, self.fresh_type_var_ty())
+                        }
                     };
+                    // Both members take each argument alike here.
+                    let params = subscript_args
+                        .iter()
+                        .map(|arg| arg.member(SubscriptMemberKind::Ref))
+                        .collect();
                     let member_effects = self.fresh_effect_var_ty();
                     let member = SubscriptMemberType::new(
                         member_effects.clone(),
@@ -3374,7 +3404,7 @@ impl TypeInference {
                             current: subscript_value_ty,
                             current_span: data.name.1,
                             expected: Type::subscript_type(SubscriptType::new(
-                                params.clone(),
+                                subscript_args.clone(),
                                 ret,
                                 ref_member,
                                 mut_member,
@@ -3596,7 +3626,8 @@ impl TypeInference {
         }
         let member_ty = Self::select_subscript_member_type(&subscript_ty, mode, field)?;
 
-        let arg_ty = subscript_ty.args[0];
+        let inst_fn_args = subscript_ty.member_args(mode);
+        let arg_ty = inst_fn_args[0];
         self.add_argument_type_constraint(
             receiver.ty,
             env.ir_arena[receiver.node].span,
@@ -3610,20 +3641,8 @@ impl TypeInference {
             arg_ty.mut_ty,
             field.1,
         );
-        if matches!(mode, SubscriptMemberKind::Mut) {
-            self.add_mut_be_at_least_constraint(
-                receiver.mut_ty,
-                env.ir_arena[receiver.node].span,
-                MutType::mutable(),
-                field.1,
-            );
-        }
 
         let mut args_node_ids = vec![receiver.node];
-        let mut inst_fn_args = subscript_ty.args.clone();
-        if matches!(mode, SubscriptMemberKind::Mut) {
-            inst_fn_args[0].mut_ty = MutType::mutable();
-        }
         let inst_fn_ty = FnType::new(inst_fn_args, subscript_ty.ret, member_ty.effects.clone());
         self.record_group_member_reference(subscript_id, function, &inst_fn_ty, field.1);
         let receiver_effects = env.ir_arena[receiver.node].effects.clone();
@@ -4067,7 +4086,7 @@ impl TypeInference {
                     field,
                     field_span,
                     SubscriptType::new(
-                        vec![FnArgType::new_by_val(field_receiver_ty)],
+                        vec![SubscriptArgType::access(field_receiver_ty)],
                         element_ty,
                         ref_member,
                         mut_member,
@@ -7907,15 +7926,22 @@ impl TypeInference {
     fn open_params(&mut self, count: usize, call_span: Location) -> Vec<FnArgType> {
         (0..count)
             .map(|argument| {
-                let mode = self.fresh_mut_var();
-                self.open_modes.push(OpenMode {
-                    mode,
-                    call_span,
-                    argument: ArgumentId::from_index(argument),
-                });
-                FnArgType::new(self.fresh_type_var_ty(), MutType::variable(mode))
+                let mode = self.open_mode(ArgumentId::from_index(argument), call_span);
+                FnArgType::new(self.fresh_type_var_ty(), mode)
             })
             .collect()
+    }
+
+    /// The open mode of the argument `argument` of the call at `call_span`, see
+    /// [`Self::open_modes`].
+    fn open_mode(&mut self, argument: ArgumentId, call_span: Location) -> MutType {
+        let mode = self.fresh_mut_var();
+        self.open_modes.push(OpenMode {
+            mode,
+            call_span,
+            argument,
+        });
+        MutType::variable(mode)
     }
 
     fn add_mut_be_at_least_constraint(

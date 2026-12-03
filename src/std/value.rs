@@ -4219,7 +4219,7 @@ mod tests {
         let concrete = Type::nullary_function_by_val(Type::unit());
         let generic = Type::function_by_val([Type::variable_id(0)], Type::variable_id(1));
         let subscript = Type::subscript_type(SubscriptType::new(
-            vec![FnArgType::new_by_val(Type::variable_id(0))],
+            vec![FnArgType::new_by_val(Type::variable_id(0)).into()],
             Type::variable_id(1),
             Some(SubscriptMemberType::new(
                 EffType::empty(),

@@ -95,7 +95,7 @@ Function {
 }
 
 SubscriptDef {
-    visibility kw<'subscript'> subscriptHeader '(' identifierWithOptTypeArgs ')' fnRet? requirementClause? '{' SubscriptMember* '}'
+    visibility kw<'subscript'> subscriptHeader '(' subscriptArgs ')' fnRet? requirementClause? '{' SubscriptMember* '}'
 }
 
 subscriptHeader {
@@ -273,7 +273,14 @@ tupleOrFnTypeNoRecord {
 
 // The type of a first-class subscript: its signature, then its members.
 subscriptType {
-    kw<'subscript'> '(' (argTypeNoRecord ',')* argTypeNoRecord? ')' '->' subscriptRetType subscriptTypeMembers
+    kw<'subscript'> '(' (subscriptArgType ',')* subscriptArgType? ')' '->' subscriptRetType subscriptTypeMembers
+}
+
+// A parameter of a subscript or of a subscript type can be passed according to the access:
+// `access` is a keyword only after `&` there.
+subscriptArgType {
+    '&' (kw<'mut'> | contextualKw<'access'>) TypeNoRecordVariant
+    | TypeNoRecordVariant
 }
 
 // A function or subscript type takes parentheses there: the members after it would read as its own.
@@ -724,6 +731,22 @@ identifierWithOptTypeArgs {
 
 identifierWithOptTypeArg {
     kw<'mut'>? Identifier RefMutTypeAscription?
+}
+
+subscriptArgs {
+    (subscriptArg ',')* subscriptArg?
+}
+
+subscriptArg {
+    kw<'mut'>? Identifier SubscriptArgTypeAscription?
+}
+
+SubscriptArgTypeAscription {
+    TypeOp { ':' } subscriptArgPassing? TypeAllowRecordVariant
+}
+
+subscriptArgPassing {
+    '&' (kw<'mut'> | '?' | contextualKw<'access'>)
 }
 
 traitMethodArgs {

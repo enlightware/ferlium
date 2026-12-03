@@ -3,7 +3,7 @@
 
 use super::{
     SnapshotError, SnapshotTypeGraphBuilder, SnapshotTypeId, semantic::SnapshotConstraint,
-    type_graph::SnapshotFnArgType,
+    type_graph::SnapshotSubscriptArgType,
 };
 use crate::{
     Location,
@@ -11,13 +11,13 @@ use crate::{
         ProjectionEntry, ProjectionKey, ProjectionReceiverKey, SubscriptDefinition,
         SubscriptMember, SubscriptSignature, SubscriptSignatureState, TypeDefId, id::Id,
     },
-    types::r#type::{FnArgType, Type},
+    types::r#type::{SubscriptArgType, Type},
 };
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotSubscript {
-    args: Vec<SnapshotFnArgType>,
+    args: Vec<SnapshotSubscriptArgType>,
     ret: SnapshotTypeId,
     generic_params: Vec<(String, Location)>,
     generic_effect_params: Vec<(String, Location)>,
@@ -43,20 +43,6 @@ pub(crate) struct SnapshotProjection {
     entry: ProjectionEntry,
 }
 
-fn capture_args(
-    args: &[FnArgType],
-    graph: &mut SnapshotTypeGraphBuilder<'_>,
-) -> Result<Vec<SnapshotFnArgType>, SnapshotError> {
-    args.iter()
-        .map(|arg| {
-            Ok(SnapshotFnArgType {
-                ty: graph.capture(arg.ty)?,
-                mut_ty: arg.mut_ty,
-            })
-        })
-        .collect()
-}
-
 fn live_type(types: &[Type], id: SnapshotTypeId) -> Result<Type, SnapshotError> {
     types
         .get(id.as_index())
@@ -64,9 +50,12 @@ fn live_type(types: &[Type], id: SnapshotTypeId) -> Result<Type, SnapshotError> 
         .ok_or(SnapshotError::InvalidTypeReference(id.as_u32()))
 }
 
-fn live_args(args: &[SnapshotFnArgType], types: &[Type]) -> Result<Vec<FnArgType>, SnapshotError> {
+fn live_args(
+    args: &[SnapshotSubscriptArgType],
+    types: &[Type],
+) -> Result<Vec<SubscriptArgType>, SnapshotError> {
     args.iter()
-        .map(|arg| Ok(FnArgType::new(live_type(types, arg.ty)?, arg.mut_ty)))
+        .map(|arg| arg.materialize(|id| live_type(types, id)))
         .collect()
 }
 
@@ -79,7 +68,7 @@ impl SnapshotSubscript {
             .resolved_signature()
             .ok_or(SnapshotError::PendingSubscriptInSnapshot)?;
         Ok(Self {
-            args: capture_args(&signature.args, graph)?,
+            args: graph.capture_subscript_args(&signature.args)?,
             ret: graph.capture(signature.ret)?,
             generic_params: signature
                 .generic_params

@@ -11,7 +11,7 @@ use super::{
     expr::{Expr, ForLoopData, MapLiteralEntry, PatternConstraintData},
     module::TraitDefinition,
     patterns::{LetBindingPattern, LetPatternKind, TypeConstraint, TypeDef},
-    types::{PMutType, PType, TypeAlias},
+    types::{DMutType, PMutType, PType, TypeAlias},
 };
 use crate::{
     Location,
@@ -20,9 +20,7 @@ use crate::{
     format::{FormatWith, write_identifier_list},
     module::ModuleEnv,
     types::{
-        mutability::{FormatInFnArg, MutType as IrMutType},
-        never::Never,
-        r#type::Type as IrType,
+        mutability::FormatInFnArg, never::Never, r#type::Type as IrType,
         type_scheme::PubTypeConstraint,
     },
 };
@@ -143,7 +141,7 @@ impl Phase for Desugared {
     type LetPatternContent = LetBindingPattern;
     type PatternConstraint = B<PatternConstraintData>;
     type Type = IrType;
-    type MutType = IrMutType;
+    type MutType = DMutType;
     type LetTyAscriptionComplete = bool;
     type WhereClause = PubTypeConstraint;
     type TraitInModule = Never;

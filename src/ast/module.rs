@@ -7,10 +7,10 @@ use derive_new::new;
 use ustr::Ustr;
 
 use super::{
-    Attribute, Desugared, ExprArena, ExprId, ExprVisitor, FormatWithIndent, GenericParams,
-    MutTypeTypeSpan, PFnArgType, PFnEffects, PTypeConstraint, PTypeSpan, Parsed, Phase,
-    TypeConstraintEffectOutput, TypeConstraintInput, TypeConstraintOutput, TypeSpan, UseTree,
-    UstrSpan, VisitExpr, expr::ErrorCollector, format_effect_binding_value,
+    Attribute, DMutType, Desugared, ExprArena, ExprId, ExprVisitor, FormatWithIndent,
+    GenericParams, MutTypeTypeSpan, PFnArgType, PFnEffects, PTypeConstraint, PTypeSpan, Parsed,
+    Phase, TypeConstraintEffectOutput, TypeConstraintInput, TypeConstraintOutput, TypeSpan,
+    UseTree, UstrSpan, VisitExpr, expr::ErrorCollector, format_effect_binding_value,
 };
 use crate::{
     Location,
@@ -137,6 +137,21 @@ pub struct SubscriptDefinition<P: Phase> {
 
 pub type PSubscriptDefinition = SubscriptDefinition<Parsed>;
 pub type DSubscriptDefinition = SubscriptDefinition<Desugared>;
+
+impl DSubscriptDefinition {
+    /// Whether the members take the argument at `index` according to the access: `self` of a
+    /// subscript of a type, and a parameter written `&access T`.
+    pub fn takes_by_access(&self, index: usize) -> bool {
+        (index == 0 && self.projection_receiver.is_some())
+            || matches!(self.args[index].ty, Some((Some(DMutType::Access), _, _)))
+    }
+
+    /// Whether the members take an argument differently: each member then has its own
+    /// function, of its own passing.
+    pub fn members_take_args_differently(&self) -> bool {
+        (0..self.args.len()).any(|index| self.takes_by_access(index))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TraitMethodArg {

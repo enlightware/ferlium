@@ -11,7 +11,7 @@ use ustr::Ustr;
 use super::emit_subscripts::attach_subscript_member;
 use crate::{
     FxHashMap, FxHashSet, Location, Modules,
-    ast::{self, DExprArena, DModuleFunctionArg, WhereClauseKind},
+    ast::{self, DExprArena, DModuleFunctionArg, DMutType, WhereClauseKind},
     compiler::{
         CompilationCapabilities,
         diagnostics::CompilationWarning,
@@ -61,7 +61,8 @@ use crate::{
             EvidencePlan, ReductionLeaves, TraitSolver, is_written_leaf, trait_solver_from_module,
         },
         r#type::{
-            CallResultConvention, FnArgType, FnType, Type, TypeDisplayEnv, TypeInstSubst, TypeVar,
+            CallResultConvention, FnArgType, FnType, SubscriptArgType, Type, TypeDisplayEnv,
+            TypeInstSubst, TypeVar,
         },
         type_constraints::named_type_constraints_in_types,
         type_inference::{
@@ -403,7 +404,7 @@ fn subscript_signature_from_source(
 ) -> SubscriptSignature {
     let (args, arg_names) = if let Some((receiver_ty, _)) = subscript.projection_receiver {
         (
-            vec![FnArgType::new_by_val(map_annotation_type(
+            vec![SubscriptArgType::access(map_annotation_type(
                 ty_inf,
                 receiver_ty,
                 annotation_subst,
@@ -422,15 +423,20 @@ fn subscript_signature_from_source(
             subscript
                 .args
                 .iter()
-                .map(|arg| {
-                    if let Some((mut_ty, ty, _)) = arg.ty {
-                        let mut_ty = mut_ty
-                            .map(|mut_ty| map_annotation_mut_type(ty_inf, mut_ty, annotation_subst))
-                            .unwrap_or_else(MutType::constant);
-                        FnArgType::new(map_annotation_type(ty_inf, ty, annotation_subst), mut_ty)
-                    } else {
-                        ty_inf.fresh_fn_arg()
+                .map(|arg| match arg.ty {
+                    Some((mut_ty, ty, _)) => {
+                        let ty = map_annotation_type(ty_inf, ty, annotation_subst);
+                        match mut_ty {
+                            None => SubscriptArgType::uniform(ty, MutType::constant()),
+                            Some(DMutType::Mode(mut_ty)) => {
+                                let mut_ty =
+                                    map_annotation_mut_type(ty_inf, mut_ty, annotation_subst);
+                                SubscriptArgType::uniform(ty, mut_ty)
+                            }
+                            Some(DMutType::Access) => SubscriptArgType::access(ty),
+                        }
                     }
+                    None => ty_inf.fresh_fn_arg().into(),
                 })
                 .collect(),
             subscript.args.iter().map(|arg| arg.name.0).collect(),
@@ -455,7 +461,12 @@ fn subscript_signature_from_source(
 
 /// What the members of a subscript have in common once published: their type generics, their
 /// arguments, their result and their requirements.
-type PublishedSubscript = (Vec<TypeVar>, Vec<FnArgType>, Type, Vec<PubTypeConstraint>);
+type PublishedSubscript = (
+    Vec<TypeVar>,
+    Vec<SubscriptArgType>,
+    Type,
+    Vec<PubTypeConstraint>,
+);
 
 /// Gives a subscript the signature of one of its members, as it is published. The members of a
 /// subscript are bodies of one signature: `published` is what the member seen before has, if
@@ -465,15 +476,14 @@ type PublishedSubscript = (Vec<TypeVar>, Vec<FnArgType>, Type, Vec<PubTypeConstr
 fn update_subscript_signature_from_member_definition(
     output: &mut Module,
     subscript_id: LocalSubscriptId,
-    projection_receiver: bool,
+    subscript: &ast::DSubscriptDefinition,
     member_definition: &CallableDefinition,
     published: &mut FxHashMap<LocalSubscriptId, PublishedSubscript>,
     span: Location,
 ) -> Result<(), InternalCompilationError> {
-    let mut signature = SubscriptSignature::from_callable_definition(member_definition);
-    if projection_receiver {
-        signature.normalize_projection_receiver();
-    }
+    let signature = SubscriptSignature::from_callable_definition(member_definition, |index| {
+        subscript.takes_by_access(index)
+    });
     let common = (
         member_definition.ty_scheme.ty_quantifiers.clone(),
         signature.args.clone(),
@@ -509,7 +519,7 @@ struct SharedSubscriptSignature {
     first: usize,
     /// The arguments and the result that the bodies are inferred against, when the group has its
     /// shapes.
-    baseline: Option<(Vec<FnArgType>, Type)>,
+    baseline: Option<(Vec<SubscriptArgType>, Type)>,
 }
 
 struct DivergingReturnDefaultingInputs<'ctx, I> {
@@ -2913,7 +2923,7 @@ where
                 if let Some((mut_ty, ty, _)) = &arg.ty {
                     let mut mapper = AnnotationTypeMapper::new(ty_inf, Some(&annotation_subst));
                     let mut_ty = match mut_ty {
-                        Some(mut_ty) => mapper.map_mut_type(*mut_ty),
+                        Some(mut_ty) => mapper.map_mut_type(mut_ty.function_mode()),
                         None => MutType::constant(),
                     };
                     let ty = ty.map(&mut mapper);
@@ -2933,7 +2943,6 @@ where
         };
         if let EmitFunctionKind::SubscriptMember {
             subscript_id,
-            projection_key,
             requires_mutable_yield,
             ..
         } = kind
@@ -2959,14 +2968,14 @@ where
             annotation_subst = shared_signature.annotation_subst.clone();
             explicit_root_tys = shared_signature.explicit_root_tys.clone();
             let signature = shared_signature.signature.clone();
-            output.subscripts[subscript_id.as_index()].set_inferring_signature(signature.clone());
             let member_kind = if requires_mutable_yield {
                 SubscriptMemberKind::Mut
             } else {
                 SubscriptMemberKind::Ref
             };
-            args_ty = signature.member_args(projection_key.is_some(), member_kind);
+            args_ty = signature.member_args(member_kind);
             ret_ty_ty = signature.ret;
+            output.subscripts[subscript_id.as_index()].set_inferring_signature(signature);
         }
         let subst = with_undeclared_requirement_effects(
             Cow::Borrowed(&annotation_subst),
@@ -3023,43 +3032,47 @@ where
         if let GroupMode::Settle { shapes, .. } = mode {
             // The shape gives the types, and the places of the effects to infer.
             let shape = &shapes[local_fns.len()];
-            let shared = match kind {
-                EmitFunctionKind::SubscriptMember { subscript_id, .. } => {
-                    subscript_signatures.get_mut(&subscript_id)
-                }
-                EmitFunctionKind::Normal => None,
+            let mut baseline = || {
+                let signature = baseline_signature(
+                    shape,
+                    &mut group_instance,
+                    &explicit_root_tys,
+                    &written_effects,
+                    *span,
+                    ty_inf,
+                );
+                (signature.args, signature.ret)
             };
-            let (mut args, ret) = match shared.as_ref().and_then(|shared| shared.baseline.clone()) {
+            let (args, ret) = match kind {
                 // The bodies of a subscript have one signature, the effects of its types too.
-                Some(signature) => signature,
-                None => {
-                    let signature = baseline_signature(
-                        shape,
-                        &mut group_instance,
-                        &explicit_root_tys,
-                        &written_effects,
-                        *span,
-                        ty_inf,
-                    );
-                    (signature.args, signature.ret)
+                EmitFunctionKind::SubscriptMember {
+                    subscript_id,
+                    requires_mutable_yield,
+                    ..
+                } => {
+                    let subscript = input
+                        .subscript
+                        .expect("a body of a subscript has its source subscript");
+                    let shared = subscript_signatures
+                        .get_mut(&subscript_id)
+                        .expect("a body of a subscript has its shared signature");
+                    let (args, ret) = shared.baseline.get_or_insert_with(|| {
+                        let (args, ret) = baseline();
+                        let args = SubscriptSignature::args_from_member(&args, |index| {
+                            subscript.takes_by_access(index)
+                        });
+                        (args, ret)
+                    });
+                    let member_kind = if requires_mutable_yield {
+                        SubscriptMemberKind::Mut
+                    } else {
+                        SubscriptMemberKind::Ref
+                    };
+                    let args = args.iter().map(|arg| arg.member(member_kind)).collect();
+                    (args, *ret)
                 }
+                EmitFunctionKind::Normal => baseline(),
             };
-            if let Some(shared) = shared {
-                shared.baseline.get_or_insert_with(|| (args.clone(), ret));
-            }
-            if let EmitFunctionKind::SubscriptMember {
-                projection_key: Some(_),
-                requires_mutable_yield,
-                ..
-            } = kind
-            {
-                let member_kind = if requires_mutable_yield {
-                    SubscriptMemberKind::Mut
-                } else {
-                    SubscriptMemberKind::Ref
-                };
-                SubscriptSignature::set_projection_receiver_mutability(&mut args, member_kind);
-            }
             fn_type = FnType::new(args, ret, effects.clone());
             body_tys.push(fn_type.clone());
             reference_schemes.push(reference_scheme(shape));
@@ -3224,22 +3237,10 @@ where
         let module_id = output.module_id();
         let mut group_subscripts = FxHashMap::default();
         for (subscript_id, shared) in &subscript_signatures {
-            let (mut args, ret) = shared
+            let (args, ret) = shared
                 .baseline
                 .clone()
                 .expect("the bodies of a subscript have their signature");
-            if matches!(
-                function_kinds[shared.first],
-                EmitFunctionKind::SubscriptMember {
-                    projection_key: Some(_),
-                    ..
-                }
-            ) {
-                SubscriptSignature::set_projection_receiver_mutability(
-                    &mut args,
-                    SubscriptMemberKind::Ref,
-                );
-            }
             let subscript = &mut output.subscripts[subscript_id.as_index()];
             let members = [&subscript.ref_member, &subscript.mut_member]
                 .into_iter()
@@ -5483,7 +5484,9 @@ where
             update_subscript_signature_from_member_definition(
                 output,
                 subscript_id,
-                projection_key.is_some(),
+                input
+                    .subscript
+                    .expect("a body of a subscript has its source subscript"),
                 &definition,
                 &mut published_subscripts,
                 input.function.span,

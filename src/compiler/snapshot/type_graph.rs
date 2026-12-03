@@ -10,8 +10,9 @@ use crate::{
         effects::{EffType, Effect},
         mutability::MutType,
         r#type::{
-            BareNativeTypeB, FnArgType, FnType, NamedType, NativeType, SubscriptMemberType,
-            SubscriptResultConvention, SubscriptType, Type, TypeKind, TypeVar, store_types,
+            BareNativeTypeB, FnArgType, FnType, NamedType, NativeType, SubscriptArgType,
+            SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type, TypeKind, TypeVar,
+            store_types,
         },
     },
 };
@@ -33,6 +34,27 @@ pub(crate) struct SnapshotFnArgType {
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotSubscriptArgType {
+    pub(crate) ty: SnapshotTypeId,
+    pub(crate) ref_mut_ty: MutType,
+    pub(crate) mut_mut_ty: MutType,
+}
+
+impl SnapshotSubscriptArgType {
+    pub(crate) fn materialize(
+        &self,
+        ty: impl FnOnce(SnapshotTypeId) -> Result<Type, SnapshotError>,
+    ) -> Result<SubscriptArgType, SnapshotError> {
+        Ok(SubscriptArgType {
+            ty: ty(self.ty)?,
+            ref_mut_ty: self.ref_mut_ty,
+            mut_mut_ty: self.mut_mut_ty,
+        })
+    }
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotFnType {
     pub(crate) args: Vec<SnapshotFnArgType>,
     pub(crate) ret: SnapshotTypeId,
@@ -50,7 +72,7 @@ pub(crate) struct SnapshotSubscriptMemberType {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotSubscriptType {
-    pub(crate) args: Vec<SnapshotFnArgType>,
+    pub(crate) args: Vec<SnapshotSubscriptArgType>,
     pub(crate) ret: SnapshotTypeId,
     pub(crate) ref_member: Option<SnapshotSubscriptMemberType>,
     pub(crate) mut_member: Option<SnapshotSubscriptMemberType>,
@@ -141,7 +163,7 @@ impl<'a> SnapshotTypeGraphBuilder<'a> {
         subscript: &SubscriptType,
     ) -> Result<SnapshotSubscriptType, SnapshotError> {
         Ok(SnapshotSubscriptType {
-            args: self.capture_args(&subscript.args)?,
+            args: self.capture_subscript_args(&subscript.args)?,
             ret: self.capture(subscript.ret)?,
             ref_member: subscript.ref_member.as_ref().map(Self::capture_member),
             mut_member: subscript.mut_member.as_ref().map(Self::capture_member),
@@ -157,6 +179,21 @@ impl<'a> SnapshotTypeGraphBuilder<'a> {
                 Ok(SnapshotFnArgType {
                     ty: self.capture(arg.ty)?,
                     mut_ty: arg.mut_ty,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn capture_subscript_args(
+        &mut self,
+        args: &[SubscriptArgType],
+    ) -> Result<Vec<SnapshotSubscriptArgType>, SnapshotError> {
+        args.iter()
+            .map(|arg| {
+                Ok(SnapshotSubscriptArgType {
+                    ty: self.capture(arg.ty)?,
+                    ref_mut_ty: arg.ref_mut_ty,
+                    mut_mut_ty: arg.mut_mut_ty,
                 })
             })
             .collect()
@@ -294,7 +331,11 @@ impl SnapshotTypeGraph {
                     ))),
                     SnapshotTypeKind::Subscript(subscript) => {
                         TypeKind::Subscript(b(SubscriptType::new(
-                            subscript.args.iter().map(arg).collect::<Result<_, _>>()?,
+                            subscript
+                                .args
+                                .iter()
+                                .map(|arg| arg.materialize(local))
+                                .collect::<Result<_, _>>()?,
                             local(subscript.ret)?,
                             subscript.ref_member.as_ref().map(member),
                             subscript.mut_member.as_ref().map(member),

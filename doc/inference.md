@@ -120,12 +120,15 @@ generic inside.
 
 The access bodies of a subscript are bodies of one signature, so they are inferred together, also
 when neither names the other, and are published with the same types and requirements. They differ
-by the effect that each performs. A subscript used as a value has that one signature, and gives its
-evidence to whichever body the use then takes.
+by the effect that each performs, and by how each takes an `&access` parameter: by value in `ref`,
+as a mutable place in `mut`. A `ref mut` body with such a parameter is built and checked once for
+each member. A subscript used as a value has that one signature, and gives its evidence to
+whichever body the use then takes.
 A field that a type declares as a subscript is a use of that subscript, with its requirements and
 its effects, also when the type of the receiver is found after the access: the access is then
 what it would be with the receiver known, and it keeps the instance of the subscript that
-inference made for it, as a use by name does.
+inference made for it, as a use by name does. Its receiver is `&access`, as that of a structural
+field is.
 While its bodies are inferred, a subscript has the types of that inference: a use of it by the
 group that its bodies are of, by name, as a field or as a value, takes the types of its signature
 as they are, as a use of a function of the group does, and gets its evidence once the group is
@@ -231,9 +234,12 @@ The structural solver in `src/types/type_inference/unify.rs` uses three relation
 
 Function subtyping is contravariant in arguments and covariant in results and effects. An argument
 the actual callee may mutate requires a mutable contract and an invariant type. Read-only arguments
-remain contravariant even when the expected contract permits mutation. The same rules apply to
-subscript arguments. Named type arguments use exact equality: without variance analysis, a parameter
-might occur in an argument or mutable position in its definition.
+remain contravariant even when the expected contract permits mutation. Named type arguments use
+exact equality: without variance analysis, a parameter might occur in an argument or mutable
+position in its definition.
+
+Each member of a subscript tells how it takes each argument. Subtyping of subscripts applies the
+argument rules above to each member that the expected type has.
 
 Subscript results are covariant only when the expected capability does not expose a mutable
 member. A mutable result permits replacing the stored value, so its complete type, including nested

@@ -141,6 +141,60 @@ fn formats_subscript_member_body_with_nested_indentation() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn formats_access_parameters_as_written() {
+    let (module, _, arena) = parse_module_and_expr(
+        indoc! { r#"
+            subscript pick(xs: &access [int], t: subscript(&access [int]) -> int ref mut) -> int {
+                ref mut {
+                    xs
+                }
+            }
+        "# },
+        SourceId::from_index(1),
+        true,
+    )
+    .expect("access parameters should parse");
+    let session = TestSession::new();
+
+    let rendered = ModuleDisplay::new(&module, &arena)
+        .format_with(&session.std_module_env())
+        .to_string();
+
+    assert!(
+        rendered.contains(
+            "subscript pick(xs: &access [int], t: subscript(&access [int]) -> int ref mut) -> int"
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn access_is_a_keyword_only_after_ampersand_in_subscript_parameters() {
+    let mut session = experimental_session();
+    let value = session.run(indoc! { r#"
+        fn twice(access: int) -> int {
+            let access = access * 2;
+            access
+        }
+        let access = { access: 3 };
+        twice(access.access)
+    "# });
+    assert_val_eq!(value, int(6));
+    // A function takes no parameter according to the access.
+    for source in [
+        "fn f(xs: &access [int]) -> int { xs[0] }\n()",
+        "fn f(t: (&access [int]) -> int) { () }\n()",
+    ] {
+        match session.fail_compilation(source).into_inner() {
+            CompilationErrorImpl::ParsingFailed(_) => {}
+            other => panic!("expected `{source}` not to parse, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn parses_unary_named_subscript_access() {
     let (_module, expr, arena) =
         parse_module_and_expr("value->[cell]", SourceId::from_index(1), true)
@@ -1403,10 +1457,14 @@ fn subscript_member_function_names_are_generated() {
         .to_string();
     let module_name = module.path().to_string();
 
-    assert!(
-        rendered.contains("Pixel.x::ref_mut#subscript:"),
-        "expected generated addressor projection subscript member name:\n{rendered}"
-    );
+    // A body of both members of a subscript of a type is a function per member, as each takes
+    // `self` its own way.
+    for member in ["ref", "mut"] {
+        assert!(
+            rendered.contains(&format!("Pixel.x::{member}#subscript:")),
+            "expected generated addressor projection subscript member name:\n{rendered}"
+        );
+    }
     assert!(
         rendered.contains("Secret.value::ref#subscript:"),
         "expected generated yielded projection subscript member name:\n{rendered}"
@@ -5325,6 +5383,134 @@ fn shared_ref_mut_subscript_member_serves_reads_and_writes() {
     "# });
 
     assert_val_eq!(value, expected_tuple([int(5), int(7), int(22)]));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn access_parameter_is_read_by_value_and_written_mutably() {
+    // `first` has its own bodies, `head` one body of both members, built for each.
+    let value = experimental_session().run(indoc! { r#"
+        subscript first(xs: &access [int]) -> int {
+            ref { xs[0] }
+            mut { xs[0] }
+        }
+        subscript head(xs: &access [int]) -> int {
+            ref mut { xs[0] }
+        }
+        fn read(xs: [int]) -> int { xs->[first] * 10 + xs->[head] }
+        fn write(xs: &mut [int]) {
+            xs->[first] = 9;
+            xs->[head] += 1
+        }
+        let mut values = [1, 2];
+        let fixed = [5, 6];
+        write(values);
+        (read(values), read(fixed), values)
+    "# });
+
+    assert_val_eq!(
+        value,
+        expected_tuple([int(110), int(55), expected_array_infer([int(10), int(2)])])
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn one_local_given_to_two_access_parameters() {
+    let source = |access: &str| {
+        formatdoc! { r#"
+            subscript pick(xs: &access [int], ys: &access [int]) -> int {{
+                ref {{ let n = xs[0] + ys[1]; yield n }}
+                mut {{ xs[0] }}
+            }}
+            let mut values = [1, 2];
+            {access}
+        "# }
+    };
+    // A read takes both by value.
+    let value = experimental_session().run(&source("values->[pick](values)"));
+    assert_val_eq!(value, int(3));
+    // A write takes both as `&mut`, and they overlap.
+    experimental_session()
+        .fail_compilation(&source("values->[pick](values) = 5"))
+        .expect_mutable_paths_overlap();
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn shared_body_writing_an_access_parameter_is_refused_for_the_ref_member() {
+    experimental_session()
+        .fail_compilation(indoc! { r#"
+            subscript bump(xs: &access [int]) -> int {
+                ref mut {
+                    xs[0] += 1;
+                    xs[0]
+                }
+            }
+            let mut values = [1, 2];
+            values->[bump] = 5
+        "# })
+        .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+}
+
+/// How a subscript type passes its arguments shows only through its members, so types without
+/// any member are one type, whatever they come from. Choosing between two subscripts that give
+/// places of that type keeps the member that writes.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn subscript_types_without_members_are_one_type() {
+    let value = experimental_session().run(indoc! { r#"
+        subscript read(v: int) -> int { ref { let n = v; yield n } }
+        subscript write(v: int) -> int { mut { let mut n = v; yield n } }
+        subscript read_place(v: &mut int) -> int { ref { v } }
+        subscript write_place(v: &mut int) -> int { mut { v } }
+        subscript left(v: int) -> _ {
+            mut { let mut n = if true { read } else { write }; yield n }
+        }
+        subscript right(v: int) -> _ {
+            mut { let mut n = if true { read_place } else { write_place }; yield n }
+        }
+        fn go(choice: bool) -> int {
+            let mut chosen = if choice { left } else { right };
+            0->[chosen] = if choice { read } else { write };
+            1
+        }
+        go(true) + go(false)
+    "# });
+    assert_val_eq!(value, int(2));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_access_through_a_subscript_value_passes_as_its_static_type_says() {
+    // `first` fits both types. Through the first, a read takes an immutable array; through the
+    // second, the `ref` member takes the array as `&mut`, so even a read asks a mutable one.
+    let prelude = indoc! { r#"
+        subscript first(xs: &access [int]) -> int {
+            ref { xs[0] }
+            mut { xs[0] }
+        }
+        fn peek(xs: [int], t: subscript([int]) -> int ref) -> int { xs->[t] }
+    "# };
+    let value = experimental_session().run(&formatdoc! { r#"
+        {prelude}
+        fn get(xs: &mut [int], t: subscript(&mut [int]) -> int ref mut) -> int {{ xs->[t] }}
+        fn set(xs: &mut [int], t: subscript(&mut [int]) -> int ref mut) {{ xs->[t] = 7 }}
+        let mut values = [1, 2];
+        set(values, first);
+        (peek(values, first), get(values, first), values)
+    "# });
+    assert_val_eq!(
+        value,
+        expected_tuple([int(7), int(7), expected_array_infer([int(7), int(2)])])
+    );
+    experimental_session()
+        .fail_compilation(&formatdoc! { r#"
+            {prelude}
+            fn get(xs: [int], t: subscript(&mut [int]) -> int ref mut) -> int {{ xs->[t] }}
+            get([1, 2], first)
+        "# })
+        .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
 }
 
 #[test]

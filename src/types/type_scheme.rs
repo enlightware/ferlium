@@ -37,7 +37,7 @@ use crate::{
         r#trait::Trait,
         trait_solver::TraitSolver,
         r#type::{
-            FnArgType, SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type,
+            SubscriptArgType, SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type,
             TypeDisplayEnv, TypeInstSubst, TypeVar,
         },
         type_inference::{
@@ -307,7 +307,7 @@ impl PubTypeConstraint {
             field,
             field_span: InstantiableLocation::new(field_span),
             subscript_ty: SubscriptType::new(
-                vec![FnArgType::new_by_val(receiver_ty)],
+                vec![SubscriptArgType::access(receiver_ty)],
                 ret_ty,
                 Some(member.clone()),
                 Some(member),

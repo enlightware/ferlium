@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::ast::DMutType;
 use crate::compiler::error::{
     AttributeTarget, CompilationErrorImpl, InvalidAttributeKind, InvalidRecursiveTypeKind,
     UnsafeFeature,
@@ -9,7 +10,7 @@ use crate::compiler::error::{
 use crate::std::{array::array_type_def, value::NO_DERIVE_VALUE_ATTRIBUTE};
 use crate::types::never::reject_reserved_name;
 use crate::types::r#type::{
-    BareNativeTypeB, NamedType, PRIVATE_REPR_ATTRIBUTE, SubscriptMemberType,
+    BareNativeTypeB, NamedType, PRIVATE_REPR_ATTRIBUTE, SubscriptArgType, SubscriptMemberType,
     SubscriptResultConvention, SubscriptType, TypeAliasEntry, TypeDef as HirTypeDef, TypeKind,
     store_types,
 };
@@ -268,7 +269,7 @@ impl<'a, 'm> RecursiveTypeBuilder<'a, 'm> {
         &mut self,
         fn_type: &ast::PFnType,
     ) -> Result<FnType, InternalCompilationError> {
-        let (args, ret) = self.desugar_signature(&fn_type.args, &fn_type.ret)?;
+        let (args, ret) = self.desugar_signature(&fn_type.args, &fn_type.ret, desugar_fn_arg)?;
         let effects = desugar_fn_effects(&fn_type.effects, None)?;
         Ok(FnType::new(args, ret, effects))
     }
@@ -277,26 +278,27 @@ impl<'a, 'm> RecursiveTypeBuilder<'a, 'm> {
         &mut self,
         subscript_type: &ast::PSubscriptType,
     ) -> Result<SubscriptType, InternalCompilationError> {
-        let (args, ret) = self.desugar_signature(&subscript_type.args, &subscript_type.ret)?;
+        let (args, ret) = self.desugar_signature(
+            &subscript_type.args,
+            &subscript_type.ret,
+            desugar_subscript_arg,
+        )?;
         desugar_subscript_members(subscript_type, args, ret, None)
     }
 
-    /// Desugar the argument and return types of a function or subscript type.
-    fn desugar_signature(
+    /// Desugar the argument and return types of a function or subscript type, each argument
+    /// with `arg`.
+    fn desugar_signature<A>(
         &mut self,
         args: &[ast::PFnArgType],
         ret: &ast::TypeSpan<Parsed>,
-    ) -> Result<(Vec<FnArgType>, Type), InternalCompilationError> {
+        arg: impl Fn(Type, Option<ast::PMutType>) -> A,
+    ) -> Result<(Vec<A>, Type), InternalCompilationError> {
         let args = args
             .iter()
-            .map(|arg| {
-                let ty = self.desugar_type(&arg.ty.0, arg.ty.1, false, None)?;
-                let mut_ty = match arg.mut_ty {
-                    Some(ast::PMutType::Mut) => MutType::mutable(),
-                    Some(ast::PMutType::Infer) => MutType::variable_id(0),
-                    None => MutType::constant(),
-                };
-                Ok(FnArgType::new(ty, mut_ty))
+            .map(|written| {
+                let ty = self.desugar_type(&written.ty.0, written.ty.1, false, None)?;
+                Ok(arg(ty, written.mut_ty))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let ret = self.desugar_type(&ret.0, ret.1, false, None)?;
@@ -764,15 +766,7 @@ impl ast::PFnArgType {
             generic_eff_params,
             modules_used,
         )?;
-        let mut_ty = match self.mut_ty {
-            Some(mut_ty) => match mut_ty {
-                ast::PMutType::Mut => MutType::mutable(),
-                // if placeholder, always emit variable id 0 that will be replaced by fresh variables in type inference
-                ast::PMutType::Infer => MutType::variable_id(0),
-            },
-            None => MutType::constant(),
-        };
-        Ok(FnArgType::new(ty, mut_ty))
+        Ok(desugar_fn_arg(ty, self.mut_ty))
     }
 }
 
@@ -809,6 +803,7 @@ impl ast::PFnType {
             generic_ty_params,
             generic_eff_params,
             modules_used,
+            desugar_fn_arg,
         )?;
         let effects = desugar_fn_effects(&self.effects, generic_eff_params)?;
         Ok(FnType::new(args, ret, effects))
@@ -830,29 +825,35 @@ impl ast::PSubscriptType {
             generic_ty_params,
             generic_eff_params,
             modules_used,
+            desugar_subscript_arg,
         )?;
         desugar_subscript_members(self, args, ret, generic_eff_params)
     }
 }
 
-/// Desugar the argument and return types of a function or subscript type.
-fn desugar_signature_with_ty_and_eff_params(
+/// Desugar the argument and return types of a function or subscript type, each argument with
+/// `arg`.
+fn desugar_signature_with_ty_and_eff_params<A>(
     args: &[ast::PFnArgType],
     ret: &ast::TypeSpan<Parsed>,
     env: &ModuleEnv<'_>,
     generic_ty_params: &GenericTyParams,
     generic_eff_params: Option<&GenericEffParams>,
     modules_used: &mut FxHashSet<ModuleId>,
-) -> Result<(Vec<FnArgType>, Type), InternalCompilationError> {
+    arg: impl Fn(Type, Option<ast::PMutType>) -> A,
+) -> Result<(Vec<A>, Type), InternalCompilationError> {
     let args = args
         .iter()
-        .map(|arg| {
-            arg.desugar_with_ty_and_eff_params(
+        .map(|written| {
+            let ty = written.ty.0.desugar_with_ty_and_eff_params(
+                written.ty.1,
+                false,
                 env,
                 generic_ty_params,
                 generic_eff_params,
                 modules_used,
-            )
+            )?;
+            Ok(arg(ty, written.mut_ty))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let ret = ret.0.desugar_with_ty_and_eff_params(
@@ -866,12 +867,39 @@ fn desugar_signature_with_ty_and_eff_params(
     Ok((args, ret))
 }
 
+/// The passing written as `mut_ty` on a parameter.
+fn desugar_mut_ty(mut_ty: ast::PMutType) -> DMutType {
+    match mut_ty {
+        ast::PMutType::Mut => DMutType::Mode(MutType::mutable()),
+        // A placeholder is variable 0, which type inference replaces by fresh variables.
+        ast::PMutType::Infer => DMutType::Mode(MutType::variable_id(0)),
+        ast::PMutType::Access => DMutType::Access,
+    }
+}
+
+/// An argument of a function type, of type `ty`, passed as `mut_ty` says.
+fn desugar_fn_arg(ty: Type, mut_ty: Option<ast::PMutType>) -> FnArgType {
+    let mut_ty = mut_ty.map_or(MutType::constant(), |mut_ty| {
+        desugar_mut_ty(mut_ty).function_mode()
+    });
+    FnArgType::new(ty, mut_ty)
+}
+
+/// An argument of a subscript type, of type `ty`, passed as `mut_ty` says.
+fn desugar_subscript_arg(ty: Type, mut_ty: Option<ast::PMutType>) -> SubscriptArgType {
+    match mut_ty.map(desugar_mut_ty) {
+        None => SubscriptArgType::uniform(ty, MutType::constant()),
+        Some(DMutType::Mode(mut_ty)) => SubscriptArgType::uniform(ty, mut_ty),
+        Some(DMutType::Access) => SubscriptArgType::access(ty),
+    }
+}
+
 /// The subscript type of the desugared signature `args` and `ret`, with the members written in
 /// `subscript_type`. A written member is a yielded one, which every member of its kind
 /// satisfies.
 fn desugar_subscript_members(
     subscript_type: &ast::PSubscriptType,
-    args: Vec<FnArgType>,
+    args: Vec<SubscriptArgType>,
     ret: Type,
     generic_eff_params: Option<&GenericEffParams>,
 ) -> Result<SubscriptType, InternalCompilationError> {
@@ -1256,11 +1284,7 @@ impl PModuleFunctionArg {
             .ty
             .map(|(mut_ty, ty, span)| {
                 Ok((
-                    mut_ty.map(|m| match m {
-                        ast::PMutType::Mut => MutType::mutable(),
-                        // if placeholder, always emit variable id 0 that will be replaced by fresh variables in type inference
-                        ast::PMutType::Infer => MutType::variable_id(0),
-                    }),
+                    mut_ty.map(desugar_mut_ty),
                     ty.desugar_with_ty_and_eff_params(
                         span,
                         false,

@@ -66,8 +66,9 @@ use crate::{
         trait_solver::application_key,
         r#type::{
             ArgumentId, BareNativeType, CallResultConvention, FnArgType, LocalTypeAliasId,
-            NativeType, SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type,
-            TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeDisplayEnv, TypeKind, TypeVar,
+            NativeType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
+            SubscriptType, Type, TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeDisplayEnv,
+            TypeKind, TypeVar,
         },
         type_like::TypeLike,
         type_scheme::{PubTypeConstraint, TypeScheme, extra_parameters_from_constraints},
@@ -243,12 +244,21 @@ impl SubscriptMemberFunctionKind {
             Self::RefMut => "ref_mut",
         }
     }
+
+    /// The member whose passing of the arguments the function takes: a function of both
+    /// members takes that of the `mut` one, as both take each argument alike then.
+    pub fn passing_member(self) -> SubscriptMemberKind {
+        match self {
+            Self::Ref => SubscriptMemberKind::Ref,
+            Self::Mut | Self::RefMut => SubscriptMemberKind::Mut,
+        }
+    }
 }
 
 /// Shared, effect-free signature for a subscript bundle.
 #[derive(Debug, Clone)]
 pub struct SubscriptSignature {
-    pub args: Vec<FnArgType>,
+    pub args: Vec<SubscriptArgType>,
     pub ret: Type,
     pub generic_params: Vec<UstrSpan>,
     pub generic_effect_params: Vec<UstrSpan>,
@@ -275,10 +285,14 @@ pub(crate) enum SubscriptSignatureState {
 }
 
 impl SubscriptSignature {
-    /// Build the shared subscript signature from a concrete member definition.
-    pub fn from_callable_definition(definition: &CallableDefinition) -> Self {
+    /// Build the shared subscript signature from a concrete member definition, see
+    /// [`Self::args_from_member`].
+    pub fn from_callable_definition(
+        definition: &CallableDefinition,
+        takes_by_access: impl Fn(usize) -> bool,
+    ) -> Self {
         Self {
-            args: definition.ty_scheme.ty.args.clone(),
+            args: Self::args_from_member(&definition.ty_scheme.ty.args, takes_by_access),
             ret: definition.ty_scheme.ty.ret,
             generic_params: definition.generic_params.clone(),
             generic_effect_params: definition.generic_effect_params.clone(),
@@ -288,42 +302,28 @@ impl SubscriptSignature {
         }
     }
 
-    /// Return member-call arguments, applying the projection receiver mutability rule.
-    pub fn member_args(
-        &self,
-        projection_receiver: bool,
-        member_kind: SubscriptMemberKind,
-    ) -> Vec<FnArgType> {
-        let mut args = self.args.clone();
-        if projection_receiver {
-            Self::set_projection_receiver_mutability(&mut args, member_kind);
-        }
-        args
+    /// The arguments of a subscript from those of one of its members: both members take each
+    /// argument as that member does, but those that `takes_by_access` tells, which they take
+    /// according to the access.
+    pub fn args_from_member(
+        args: &[FnArgType],
+        takes_by_access: impl Fn(usize) -> bool,
+    ) -> Vec<SubscriptArgType> {
+        args.iter()
+            .enumerate()
+            .map(|(index, arg)| {
+                if takes_by_access(index) {
+                    SubscriptArgType::access(arg.ty)
+                } else {
+                    SubscriptArgType::from(*arg)
+                }
+            })
+            .collect()
     }
 
-    /// Projection signatures are canonicalized with a const receiver.
-    pub fn normalize_projection_receiver(&mut self) {
-        if let Some(receiver) = self.args.first_mut() {
-            receiver.mut_ty = MutType::constant();
-        }
-    }
-
-    /// Mut projection members receive `&mut self`; ref members receive `self`.
-    pub fn projection_receiver_member_mutability(member_kind: SubscriptMemberKind) -> MutType {
-        match member_kind {
-            SubscriptMemberKind::Ref => MutType::constant(),
-            SubscriptMemberKind::Mut => MutType::mutable(),
-        }
-    }
-
-    /// Apply the projection receiver mutability rule to a member argument list.
-    pub fn set_projection_receiver_mutability(
-        args: &mut [FnArgType],
-        member_kind: SubscriptMemberKind,
-    ) {
-        if let Some(receiver) = args.first_mut() {
-            receiver.mut_ty = Self::projection_receiver_member_mutability(member_kind);
-        }
+    /// The arguments as the member `kind` takes them.
+    pub fn member_args(&self, kind: SubscriptMemberKind) -> Vec<FnArgType> {
+        self.args.iter().map(|arg| arg.member(kind)).collect()
     }
 }
 
@@ -409,7 +409,7 @@ impl SubscriptDefinition {
     /// anew.
     pub(crate) fn set_shaped_signature(
         &mut self,
-        args: Vec<FnArgType>,
+        args: Vec<SubscriptArgType>,
         ret: Type,
         member_effects: impl Fn(LocalFunctionId) -> EffType,
     ) {
@@ -984,9 +984,13 @@ impl Module {
             .as_ref()
             .or(mutable.as_ref())
             .expect("native member needs an entry");
-        let mut signature = SubscriptSignature::from_callable_definition(&first.definition);
-        assert_eq!(signature.args.len(), 1, "native members take one receiver");
-        signature.normalize_projection_receiver();
+        assert_eq!(
+            first.definition.ty_scheme.ty.args.len(),
+            1,
+            "native members take one receiver"
+        );
+        // The receiver is taken according to the access.
+        let signature = SubscriptSignature::from_callable_definition(&first.definition, |_| true);
         let receiver = signature.args[0].ty;
         assert!(
             matches!(&*receiver.data(), TypeKind::Native(native) if native.arguments.is_empty()),
@@ -1061,7 +1065,8 @@ impl Module {
             function.definition.result_convention,
             CallResultConvention::ADDRESSOR_PLACE
         );
-        let signature = SubscriptSignature::from_callable_definition(&function.definition);
+        let signature =
+            SubscriptSignature::from_callable_definition(&function.definition, |_| false);
         let canonical_identity = format!(
             "subscript={}; member={}; args={:?}; return={:?}; effects={:?}; result={:?}; provenance={:?}",
             name,

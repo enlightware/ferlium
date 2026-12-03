@@ -17,7 +17,8 @@ use ferlium::{
     hir::value::{LiteralValue, Value},
     hir::{ENodeArena, ENodeId, NodeKind},
     module::{
-        ConcreteTraitImplKey, Module, ShowModuleWithOptions, TraitDictionaryEntry, YieldProvenance,
+        ConcreteTraitImplKey, Module, ShowModuleWithOptions, SubscriptMemberKind,
+        TraitDictionaryEntry, YieldProvenance,
     },
     std::{core_traits_names::VALUE_TRAIT_NAME, std_module},
     types::effects::{EffType, PrimitiveEffect, effect, effects, no_effects},
@@ -748,7 +749,12 @@ fn array_index_is_registered_as_source_addressor_subscript() {
         "expected generated array_index subscript member name, got {function_name}"
     );
     let signature = subscript.expect_resolved_signature();
-    assert_eq!(signature.args, array_index.definition.ty_scheme.ty.args);
+    for kind in [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut] {
+        assert_eq!(
+            signature.member_args(kind),
+            array_index.definition.ty_scheme.ty.args
+        );
+    }
     assert_eq!(signature.ret, array_index.definition.ty_scheme.ty.ret);
     assert_eq!(signature.arg_names, array_index.definition.arg_names);
     assert_eq!(
@@ -793,7 +799,12 @@ fn buffer_slot_is_registered_as_native_addressor_subscript() {
         "expected generated buffer_slot subscript member name, got {function_name}"
     );
     let signature = subscript.expect_resolved_signature();
-    assert_eq!(signature.args, buffer_slot.definition.ty_scheme.ty.args);
+    for kind in [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut] {
+        assert_eq!(
+            signature.member_args(kind),
+            buffer_slot.definition.ty_scheme.ty.args
+        );
+    }
     assert_eq!(signature.ret, buffer_slot.definition.ty_scheme.ty.ret);
     assert_eq!(signature.arg_names, buffer_slot.definition.arg_names);
     assert_eq!(

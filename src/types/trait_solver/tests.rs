@@ -252,15 +252,15 @@ fn improvement_head_filter_never_discards_a_successful_same_type_match() {
         (ustr::ustr("End"), Type::unit()),
         (ustr::ustr("Next"), Type::new_local(0)),
     ])])[0];
-    let subscript = Type::subscript_type(SubscriptType {
-        args: vec![FnArgType::new_by_val(var(0))],
-        ret: var(1),
-        ref_member: Some(SubscriptMemberType::new(
+    let subscript = Type::subscript_type(SubscriptType::new(
+        vec![FnArgType::new_by_val(var(0)).into()],
+        var(1),
+        Some(SubscriptMemberType::new(
             EffType::empty(),
             SubscriptResultConvention::AddressorPlace,
         )),
-        mut_member: None,
-    });
+        None,
+    ));
     let types = vec![
         var(0),
         var(1),

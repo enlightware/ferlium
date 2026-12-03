@@ -7,8 +7,8 @@ use crate::{
     types::effects::EffType,
     types::mutability::MutType,
     types::r#type::{
-        FnArgType, FnType, NamedType, NativeType, SubscriptMemberType, SubscriptType,
-        TYPE_HEIGHT_LIMIT, Type, TypeKind, TypeLimitExceeded, store_types,
+        FnArgType, FnType, NamedType, NativeType, SubscriptArgType, SubscriptMemberType,
+        SubscriptType, TYPE_HEIGHT_LIMIT, Type, TypeKind, TypeLimitExceeded, store_types,
     },
     types::type_like::TypeLike,
     types::type_mapper::{SimpleInstantiationMapper, TypeMapper},
@@ -410,7 +410,15 @@ fn map_subscript_type_rec(
     output: &mut Vec<TypeKind>,
     seen: &mut FxHashMap<Type, u32>,
 ) -> SubscriptType {
-    let args = map_fn_arg_types_rec(&subscript.args, mapper, output, seen);
+    let args = subscript
+        .args
+        .iter()
+        .map(|arg| SubscriptArgType {
+            ty: map_type_rec(arg.ty, mapper, output, seen),
+            ref_mut_ty: mapper.map_mut_type(arg.ref_mut_ty),
+            mut_mut_ty: mapper.map_mut_type(arg.mut_mut_ty),
+        })
+        .collect();
     let ret = map_type_rec(subscript.ret, mapper, output, seen);
     SubscriptType::new(
         args,
@@ -473,7 +481,17 @@ fn substitute_subscript_type_rec(
     substituer: &mut impl TypeSubstituer,
     graph: &mut SubstitutionGraph,
 ) -> Result<SubscriptType, TypeLimitExceeded> {
-    let args = substitute_fn_arg_types_rec(&subscript.args, substituer, graph)?;
+    let args = subscript
+        .args
+        .iter()
+        .map(|arg| {
+            Ok(SubscriptArgType {
+                ty: substitute_type_rec(arg.ty, substituer, graph)?,
+                ref_mut_ty: substituer.substitute_mut_type(arg.ref_mut_ty),
+                mut_mut_ty: substituer.substitute_mut_type(arg.mut_mut_ty),
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let ret = substitute_type_rec(subscript.ret, substituer, graph)?;
     Ok(SubscriptType::new(
         args,

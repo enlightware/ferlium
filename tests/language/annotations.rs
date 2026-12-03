@@ -695,3 +695,92 @@ fn annotations_show_the_type_a_mutable_local_ends_with() {
         "expected the widened type of `f`, got: {annotated}"
     );
 }
+
+/// The members of a subscript are functions made of the same source: the hints that they share
+/// are given once, and those that differ tell their member.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_of_the_members_of_a_subscript_are_given_once() {
+    for (src, expected) in [
+        (
+            "subscript head(xs: &access [int]) -> int { ref mut { let i = 0; xs[i] } }",
+            "subscript head(xs: &access [int]) -> int ! fallible { ref mut { let i: int = 0; xs[i] } }",
+        ),
+        (
+            "subscript head(xs: &mut [int]) -> int { ref { let i = 0; xs[i] } mut { let j = 0; xs[j] } }",
+            "subscript head(xs: &mut [int]) -> int ! fallible { ref { let i: int = 0; xs[i] } mut { let j: int = 0; xs[j] } }",
+        ),
+        (
+            "subscript head(xs: &access [int]) -> int { ref mut { let f = |x| x + 1; xs[f(-1)] } }",
+            "subscript head(xs: &access [int]) -> int ! fallible { ref mut { let f: (int) -> int = |x: int| -> int x + 1; xs[f(-1)] } }",
+        ),
+        (
+            "subscript head(xs: &access _) -> int { ref mut { xs[0] } }",
+            "subscript head(xs: &access _ ⇨ &access [int]) -> int ! fallible { ref mut { xs[0] } }",
+        ),
+        (
+            "subscript head<T>(xs: &access [T]) -> T { ref mut { xs[0] } }",
+            "subscript head<T>(xs: &access [T]) -> T ! fallible where T: Value { ref mut { xs[0] } }",
+        ),
+        (
+            "subscript pick<T>(v: &access (T, int)) -> T { ref { v.0 } mut { panic(\"no\"); v.0 } }",
+            "subscript pick<T>(v: &access (T, int)) -> T mut ! fallible where T: Value { ref { v.0 } mut { panic(msg: \"no\"); v.0 } }",
+        ),
+        // The effects come before a written `where` clause.
+        (
+            "subscript pick(v: &access (int, int)) -> int where nothing { ref { v.0 } mut { panic(\"no\"); v.0 } }",
+            "subscript pick(v: &access (int, int)) -> int mut ! fallible where nothing { ref { v.0 } mut { panic(msg: \"no\"); v.0 } }",
+        ),
+        // An inferred type parameter, which the members share, follows the name.
+        (
+            "subscript head(xs: &access [_]) { ref { xs[0] } mut { xs[0] } }",
+            "subscript head<A>(xs: &access [_] ⇨ &access [A]) -> A ! fallible where A: Value { ref { xs[0] } mut { xs[0] } }",
+        ),
+        (
+            "subscript head(xs: &mut [int], f) -> int { ref mut { xs[f(0)] } }",
+            "subscript head<A ! e₀>(xs: &mut [int], f: (A) -> int ! e₀) -> int ! (fallible, e₀) where A: Num + Value { ref mut { xs[f(0)] } }",
+        ),
+        (
+            "struct P { x: int } subscript P.h(self) -> int { ref { self.x } mut { panic(\"no\"); self.x } }",
+            "struct P { x: int } subscript P.h(self) -> int mut ! fallible { ref { self.x } mut { panic(msg: \"no\"); self.x } }",
+        ),
+    ] {
+        let mut compiler = IdeCompiler::new();
+        compiler.set_allow_experimental(true);
+        assert!(compiler.compile(src).is_none(), "{src}");
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
+}
+
+/// The effects of a function are shown also where its written return type needs no hint.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_show_effects_beside_a_written_generic_return_type() {
+    for (src, expected) in [
+        (
+            "fn f<T>(x: T) -> T { panic(\"no\"); x }",
+            "fn f<T>(x: T) -> T ! fallible { panic(msg: \"no\"); x }",
+        ),
+        (
+            "fn f<T>(x: T, g: (T) -> T) -> T { g(x) }",
+            "fn f<T ! e₀>(x: T, g: (T) -> T ⇨ (T) -> T ! e₀) -> T ! e₀ { g(x) }",
+        ),
+        // Before a written `where` clause.
+        (
+            "fn f<T>(x: T) -> T where T: Value { panic(\"no\"); x }",
+            "fn f<T>(x: T) -> T ! fallible where T: Value",
+        ),
+        (
+            "fn f<T>(x: T) -> int where T: Value { panic(\"no\"); 1 }",
+            "fn f<T>(x: T) -> int ! fallible where T: Value",
+        ),
+        (
+            "fn f<T>(x: T) -> _ where T: Value { panic(\"no\"); x }",
+            "fn f<T, B>(x: T) -> _ ⇨ B ! fallible where T: Value",
+        ),
+    ] {
+        let mut compiler = compile_source(src);
+        let annotated = annotated_ide_source(&mut compiler, src);
+        assert!(annotated.starts_with(expected), "{annotated}");
+    }
+}

@@ -14,7 +14,10 @@ use crate::{
     containers::{B, b},
     format::{FormatWith, write_identifier, write_identifier_list, write_with_separator},
     module::{ModuleEnv, Visibility},
-    types::{mutability::FormatInFnArg, r#type::Type as IrType},
+    types::{
+        mutability::{FormatInFnArg, MutType as IrMutType},
+        r#type::Type as IrType,
+    },
 };
 
 pub type TypeSpan<P> = (<P as Phase>::Type, Location);
@@ -94,18 +97,54 @@ pub type PMutTypeTypeSpan = MutTypeTypeSpan<Parsed>;
 pub enum PMutType {
     Mut,
     Infer,
+    /// `&access`, which only the parameters of a subscript and of a subscript type admit.
+    Access,
 }
 impl Display for PMutType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PMutType::Mut => write!(f, "mut"),
             PMutType::Infer => write!(f, "?"),
+            PMutType::Access => write!(f, "access"),
         }
     }
 }
 impl FormatInFnArg for PMutType {
     fn format_in_fn_arg(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "&{self} ")
+    }
+}
+
+/// How a parameter is passed, as written and desugared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DMutType {
+    /// As a mode, resolved or to infer.
+    Mode(IrMutType),
+    /// According to the access, `&access`: by value to the `ref` member of a subscript and
+    /// `&mut` to its `mut` member. Only a parameter of a subscript is passed so.
+    Access,
+}
+impl DMutType {
+    pub fn is_variable(&self) -> bool {
+        matches!(self, Self::Mode(mut_ty) if mut_ty.is_variable())
+    }
+
+    /// The mode of a parameter of a function, which is never passed according to the access.
+    pub fn function_mode(self) -> IrMutType {
+        match self {
+            Self::Mode(mut_ty) => mut_ty,
+            Self::Access => {
+                panic!("only a parameter of a subscript is passed according to the access")
+            }
+        }
+    }
+}
+impl FormatInFnArg for DMutType {
+    fn format_in_fn_arg(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Mode(mut_ty) => mut_ty.format_in_fn_arg(f),
+            Self::Access => write!(f, "&access "),
+        }
     }
 }
 

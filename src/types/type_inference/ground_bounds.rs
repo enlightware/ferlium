@@ -14,13 +14,14 @@ use std::mem;
 
 use crate::{
     FxHashMap, FxHashSet, cached_primitive_ty,
+    module::SubscriptMemberKind,
     parser::location::Location,
     types::{
         effects::EffType,
         mutability::MutType,
         r#type::{
-            FnArgType, SubscriptMemberType, SubscriptResultConvention, Type, TypeKind,
-            TypeLimitExceeded, store_types,
+            FnArgType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
+            SubscriptType, Type, TypeKind, TypeLimitExceeded, store_types,
         },
         type_like::TypeLike,
     },
@@ -105,6 +106,14 @@ pub(super) enum BoundError {
 }
 
 type EffectMeet<'a> = Option<&'a mut dyn FnMut(&EffType, &EffType) -> EffType>;
+
+/// The members of two subscript types and of their bound.
+#[derive(Clone, Copy)]
+struct SubscriptMembers<'a> {
+    left: &'a [SubscriptMemberKind],
+    right: &'a [SubscriptMemberKind],
+    bound: &'a [SubscriptMemberKind],
+}
 
 /// The exact lattice bound: `None` means the join is unrepresentable, while a
 /// binary meet always has a result. Reject unknowns even in identical inputs:
@@ -353,6 +362,137 @@ impl Product<'_> {
         Some(())
     }
 
+    /// The bound of the arguments of two subscript types, each related on the members that
+    /// the expected type has, as `unify_type_structure` does.
+    fn subscript_args(
+        &mut self,
+        left: &mut [SubscriptArgType],
+        right: &[SubscriptArgType],
+        members: SubscriptMembers<'_>,
+        operation: BoundOperation,
+    ) -> Option<()> {
+        use SubscriptMemberKind::*;
+        let mutable = |arg: &SubscriptArgType, kind| arg.mut_ty(kind) == MutType::mutable();
+        let in_left = |kind| members.left.contains(&kind);
+        let in_right = |kind| members.right.contains(&kind);
+        for (left, right) in left.iter_mut().zip(right) {
+            let modes = [
+                left.ref_mut_ty,
+                left.mut_mut_ty,
+                right.ref_mut_ty,
+                right.mut_mut_ty,
+            ];
+            if modes.iter().any(MutType::is_variable) {
+                self.unresolved = true;
+                return None;
+            }
+            let (ty, modes) = match operation {
+                // In each member, the bound takes the argument mutably if either side does. A
+                // side that takes it mutably in a member of the bound fixes its type, which the
+                // other side accepts, see `shares_mutable_args`.
+                BoundOperation::Join => {
+                    let left_mut = members.bound.iter().any(|&kind| mutable(left, kind));
+                    let right_mut = members.bound.iter().any(|&kind| mutable(right, kind));
+                    let ty = if left_mut {
+                        left.ty
+                    } else if right_mut {
+                        right.ty
+                    } else {
+                        self.request(left.ty, right.ty, BoundOperation::Meet)
+                    };
+                    let modes = [Ref, Mut].map(|kind| mutable(left, kind) || mutable(right, kind));
+                    (ty, modes)
+                }
+                // In each member, the bound takes the argument mutably at most as each side that
+                // has the member does, and then has the type of these sides. So a member of both
+                // sides takes it mutably only if they have the same type, and a member of one
+                // side only if the type of that side accepts the type of the other.
+                BoundOperation::Meet => {
+                    let cap = |kind| {
+                        (in_left(kind) || in_right(kind))
+                            && (!in_left(kind) || mutable(left, kind))
+                            && (!in_right(kind) || mutable(right, kind))
+                    };
+                    if left.ty == right.ty {
+                        (left.ty, [Ref, Mut].map(cap))
+                    } else {
+                        let left_only = |kind| in_left(kind) && !in_right(kind);
+                        let right_only = |kind| in_right(kind) && !in_left(kind);
+                        let left_mut = [Ref, Mut]
+                            .into_iter()
+                            .any(|kind| left_only(kind) && cap(kind));
+                        let right_mut = [Ref, Mut]
+                            .into_iter()
+                            .any(|kind| right_only(kind) && cap(kind));
+                        if (left_mut || right_mut)
+                            && (!left.ty.is_constant() || !right.ty.is_constant())
+                        {
+                            self.unresolved = true;
+                            return None;
+                        }
+                        let keep_left = left_mut && ground_subtype(right.ty, left.ty);
+                        let keep_right = right_mut && ground_subtype(left.ty, right.ty);
+                        let ty = if keep_left {
+                            left.ty
+                        } else if keep_right {
+                            right.ty
+                        } else {
+                            self.request(left.ty, right.ty, BoundOperation::Join)
+                        };
+                        let modes = [Ref, Mut].map(|kind| {
+                            cap(kind)
+                                && ((keep_left && left_only(kind))
+                                    || (keep_right && right_only(kind)))
+                        });
+                        (ty, modes)
+                    }
+                }
+            };
+            *left = SubscriptArgType {
+                ty,
+                ref_mut_ty: modes[0].into(),
+                mut_mut_ty: modes[1].into(),
+            };
+        }
+        Some(())
+    }
+
+    /// Whether a join of two subscript types can have the member `kind`: an argument that a
+    /// side takes mutably there fixes its type, which the other side must accept, as for a
+    /// function. `None` if that is not known yet.
+    fn shares_mutable_args(
+        &mut self,
+        left: &[SubscriptArgType],
+        right: &[SubscriptArgType],
+        kind: SubscriptMemberKind,
+    ) -> Option<bool> {
+        for (left, right) in left.iter().zip(right) {
+            let (left_mode, right_mode) = (left.mut_ty(kind), right.mut_ty(kind));
+            if left_mode.is_variable() || right_mode.is_variable() {
+                self.unresolved = true;
+                return None;
+            }
+            let left_mut = left_mode == MutType::mutable();
+            let right_mut = right_mode == MutType::mutable();
+            if !(left_mut || right_mut) || left.ty == right.ty {
+                continue;
+            }
+            if !left.ty.is_constant() || !right.ty.is_constant() {
+                self.unresolved = true;
+                return None;
+            }
+            let shared = match (left_mut, right_mut) {
+                (true, true) => false,
+                (true, false) => ground_subtype(left.ty, right.ty),
+                _ => ground_subtype(right.ty, left.ty),
+            };
+            if !shared {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn effect_bound(
         &mut self,
         left: &EffType,
@@ -427,43 +567,14 @@ impl Product<'_> {
                 left.effects = self.effect_bound(&left.effects, &right.effects, operation)?;
             }
             (Subscript(left), Subscript(right)) => {
-                self.args(&mut left.args, &right.args, operation)?;
+                if left.args.len() != right.args.len() {
+                    return None;
+                }
+                let left_members = left.member_kinds().collect::<Vec<_>>();
+                let right_members = right.member_kinds().collect::<Vec<_>>();
+                let left_writable = left.mut_member.is_some();
+                let right_writable = right.mut_member.is_some();
                 let same_result = left.ret == right.ret;
-                left.ret = match operation {
-                    BoundOperation::Meet
-                        if left.mut_member.is_some() || right.mut_member.is_some() =>
-                    {
-                        // A lower bound must retain every required mutable
-                        // member, whose result storage type is fixed exactly.
-                        let fixed = if left.mut_member.is_some() {
-                            left.ret
-                        } else {
-                            right.ret
-                        };
-                        if !same_result && (!left.ret.is_constant() || !right.ret.is_constant()) {
-                            self.unresolved = true;
-                            return None;
-                        }
-                        let compatible = if left.mut_member.is_some() && right.mut_member.is_some()
-                        {
-                            same_result
-                        } else {
-                            ground_subtype(
-                                fixed,
-                                if left.mut_member.is_some() {
-                                    right.ret
-                                } else {
-                                    left.ret
-                                },
-                            )
-                        };
-                        if !compatible {
-                            return None;
-                        }
-                        fixed
-                    }
-                    _ => self.request(left.ret, right.ret, operation),
-                };
                 left.ref_member =
                     self.member_bound(&left.ref_member, &right.ref_member, operation)?;
                 left.mut_member = if operation == BoundOperation::Join && !same_result {
@@ -472,6 +583,54 @@ impl Product<'_> {
                 } else {
                     self.member_bound(&left.mut_member, &right.mut_member, operation)?
                 };
+                if operation == BoundOperation::Join {
+                    // Nor can a member through which the sides cannot share an argument.
+                    use SubscriptMemberKind::*;
+                    if left.ref_member.is_some()
+                        && !self.shares_mutable_args(&left.args, &right.args, Ref)?
+                    {
+                        left.ref_member = None;
+                    }
+                    if left.mut_member.is_some()
+                        && !self.shares_mutable_args(&left.args, &right.args, Mut)?
+                    {
+                        left.mut_member = None;
+                    }
+                }
+                let members = SubscriptMembers {
+                    left: &left_members,
+                    right: &right_members,
+                    bound: &left.member_kinds().collect::<Vec<_>>(),
+                };
+                self.subscript_args(&mut left.args, &right.args, members, operation)?;
+                left.ret = match operation {
+                    BoundOperation::Meet if left_writable || right_writable => {
+                        // A lower bound must retain every required mutable
+                        // member, whose result storage type is fixed exactly.
+                        let fixed = if left_writable { left.ret } else { right.ret };
+                        if !same_result && (!left.ret.is_constant() || !right.ret.is_constant()) {
+                            self.unresolved = true;
+                            return None;
+                        }
+                        let compatible = if left_writable && right_writable {
+                            same_result
+                        } else {
+                            ground_subtype(fixed, if left_writable { right.ret } else { left.ret })
+                        };
+                        if !compatible {
+                            return None;
+                        }
+                        fixed
+                    }
+                    _ => self.request(left.ret, right.ret, operation),
+                };
+                // Built anew, as a type that lacks a member is built.
+                **left = SubscriptType::new(
+                    mem::take(&mut left.args),
+                    left.ret,
+                    left.ref_member.take(),
+                    left.mut_member.take(),
+                );
             }
             // Nominal parameters (including effects) are invariant. Equal
             // ground types were handled by request before constructing a state.
@@ -959,7 +1118,7 @@ mod tests {
             for read in members {
                 for write in members {
                     let ty = Type::subscript_type(SubscriptType::new(
-                        vec![FnArgType::new_by_val(int_type())],
+                        vec![FnArgType::new_by_val(int_type()).into()],
                         ret,
                         to_member(read),
                         to_member(write),
@@ -1034,6 +1193,105 @@ mod tests {
                 }
                 for c in 0..universe.len() {
                     assert!(!relation[a][b] || !relation[b][c] || relation[a][c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ground_bounds_subscript_arguments_match_per_member_model() {
+        // Each member takes the argument by value or mutably, and the argument is related on
+        // the members that the expected type has. The arguments are
+        // those of the callable model; the result and what a present member gives are fixed.
+        let arguments = [
+            (Type::never(), 0_u8),
+            (int_type(), 1),
+            (bool_type(), 2),
+            (Type::nullary_function_by_val(Type::never()), 4),
+            (Type::nullary_function_by_val(int_type()), 12),
+            (Type::nullary_function_by_val(bool_type()), 20),
+        ];
+        let member = SubscriptMemberType::new(no_effects(), SubscriptResultConvention::YieldedOnce);
+        let flags = [[false, false], [false, true], [true, false], [true, true]];
+        let mut universe = vec![(Type::never(), None)];
+        for (arg, read) in arguments {
+            for modes in flags {
+                for members in flags {
+                    let ty = Type::subscript_type(SubscriptType::new(
+                        vec![SubscriptArgType {
+                            ty: arg,
+                            ref_mut_ty: modes[0].into(),
+                            mut_mut_ty: modes[1].into(),
+                        }],
+                        int_type(),
+                        members[0].then(|| member.clone()),
+                        members[1].then(|| member.clone()),
+                    ));
+                    // A member that a type lacks takes the arguments as the other: the same
+                    // type may come several times.
+                    if universe.iter().all(|(other, _)| *other != ty) {
+                        universe.push((ty, Some((read, modes, members))));
+                    }
+                }
+            }
+        }
+        let subset = |left, right| left & right == left;
+        let relation: Vec<Vec<_>> = universe
+            .iter()
+            .map(|(_, actual)| {
+                universe
+                    .iter()
+                    .map(|(_, expected)| match (actual, expected) {
+                        (None, _) => true,
+                        (_, None) => false,
+                        (Some((ar, am, ah)), Some((er, em, eh))) => {
+                            let used = |k: usize| eh[k];
+                            (0..2).all(|k| !used(k) || ah[k])
+                                && (0..2).all(|k| !used(k) || !am[k] || em[k])
+                                && subset(*er, *ar)
+                                && ((0..2).all(|k| !used(k) || !am[k]) || subset(*ar, *er))
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let indices: FxHashMap<_, _> = universe
+            .iter()
+            .enumerate()
+            .map(|(i, (ty, _))| (*ty, i))
+            .collect();
+        for (a, &(left, _)) in universe.iter().enumerate() {
+            for (b, &(right, _)) in universe.iter().enumerate() {
+                assert_eq!(
+                    ground_subtype(left, right),
+                    relation[a][b],
+                    "{left:?} <: {right:?}"
+                );
+                for op in [BoundOperation::Join, BoundOperation::Meet] {
+                    let candidates: Vec<_> = (0..universe.len())
+                        .filter(|&c| match op {
+                            BoundOperation::Join => relation[a][c] && relation[b][c],
+                            BoundOperation::Meet => relation[c][a] && relation[c][b],
+                        })
+                        .collect();
+                    let result = bound(left, right, op);
+                    if let Some(result) = result {
+                        let r = indices[&result];
+                        assert!(
+                            candidates.contains(&r),
+                            "invalid {op:?}: {left:?}, {right:?}"
+                        );
+                        assert!(
+                            candidates.iter().all(|&c| match op {
+                                BoundOperation::Join => relation[r][c],
+                                BoundOperation::Meet => relation[c][r],
+                            }),
+                            "non-extremal {op:?}: {left:?}, {right:?}"
+                        );
+                    } else {
+                        assert!(candidates.is_empty(), "missing {op:?}: {left:?}, {right:?}");
+                    }
+                    assert_eq!(result, bound(right, left, op));
                 }
             }
         }

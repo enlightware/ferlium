@@ -80,6 +80,27 @@ values->[first]
 When reads and writes need different implementations, write separate `ref` and `mut` bodies.
 As with functions, ordinary subscript parameter and result types may be inferred, and `_` can be used as a placeholder annotation.
 
+A parameter of a subscript can also be passed according to the access, written `&access`.
+A read then takes it by value, and a write takes it as `&mut`:
+
+```ferlium,experimental
+subscript first(values: &access [int]) -> int {
+    ref mut {
+        values[0]
+    }
+}
+
+fn read(values: [int]) -> int {
+    values->[first]
+}
+
+let mut values = [10, 20];
+values->[first] += 1;
+read(values)
+```
+
+The `self` parameter of a custom projection is passed so.
+
 Array indexing is implemented through the same subscript mechanism, and it composes with custom and named subscripts.
 
 In an assignment, custom subscript code runs after the right-hand side.
@@ -185,6 +206,8 @@ get(values, first)
 
 A subscript type asks for the members it lists, and a subscript with more members is accepted: `get` only reads through `slot`, and takes `first`, which can also write.
 Writing through `slot` in `get` would be rejected, as its type has no `mut` member.
+
+A parameter passed according to the access is written `&access` in a subscript type too, as `subscript(&access [int]) -> int ref mut`.
 
 A parameter that receives a subscript needs such a type when the subscript takes an argument as `&mut`, as `first` does.
 Without a type, the parameter is taken to be a subscript that takes each of its arguments by value.

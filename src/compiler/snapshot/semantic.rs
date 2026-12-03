@@ -501,7 +501,7 @@ impl SnapshotSubscriptType {
         Ok(SubscriptType::new(
             self.args
                 .iter()
-                .map(|arg| Ok(FnArgType::new(ty(types, arg.ty)?, arg.mut_ty)))
+                .map(|arg| arg.materialize(|id| ty(types, id)))
                 .collect::<Result<_, SnapshotError>>()?,
             ty(types, self.ret)?,
             self.ref_member.as_ref().map(member),

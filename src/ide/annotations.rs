@@ -11,10 +11,13 @@ use crate::{
     CompilationOutput, CompilerSession, SourceId, ast,
     format::{FormatWith, format_generic_param_list},
     hir::{ENode, ENodeArena, ENodeId, NodeKind},
-    module::{ELocalDecl as LocalDecl, ModuleEnv, id::Id},
+    module::{ELocalDecl as LocalDecl, Module, ModuleEnv, SubscriptMemberKind, id::Id},
     types::{
         effects::EffectVar,
-        r#type::{FnType, Type, TypeDisplayEnv, TypeVar, display_effect_binding_value_with_env},
+        r#type::{
+            FnType, SubscriptArgType, Type, TypeDisplayEnv, TypeVar,
+            display_effect_binding_value_with_env,
+        },
         type_scheme::TypeScheme,
         type_scheme_display::TypeSchemeConstraintRenderMode,
     },
@@ -58,8 +61,11 @@ pub(super) fn display_annotations(
     let env = ModuleEnv::new(module, session.raw_modules());
     let mut annotations = vec![];
 
+    let members = subscript_member_functions(module);
+
     // Function and expression bodies.
-    for function in module.iter_functions() {
+    let mut bodies = Vec::new();
+    for (index, function) in module.iter_functions().enumerate() {
         let spans = match &function.spans {
             Some(spans) => spans,
             None => continue,
@@ -88,15 +94,25 @@ pub(super) fn display_annotations(
                 constraint_mode,
                 &hidden_effect_vars,
             );
+            let mut hints = Vec::new();
             variable_type_annotations(
                 &module.hir_arena,
                 script_fn.entry_node_id,
-                &mut annotations,
+                &mut hints,
                 &function.locals,
                 &type_env,
             );
+            bodies.push(FunctionHints {
+                source: spans.span,
+                member: members.get(&index).map(|(kind, _)| *kind),
+                hints,
+                ret_end: spans.span.end_usize(),
+                after_ret: [None, None],
+                constraints: None,
+            });
         }
     }
+    merge_hints(bodies, src, &mut annotations);
     if let Some(expr) = &module_and_expr.expr {
         let function = module.get_function_by_id(*expr).unwrap();
         let script = function.code.as_script().unwrap();
@@ -125,6 +141,7 @@ pub(super) fn display_annotations(
         })
         .collect::<FxHashSet<_>>();
     // Function signatures.
+    let mut signatures = Vec::new();
     for (index, function) in module.iter_functions().enumerate() {
         if default_functions.contains(&index) {
             continue;
@@ -136,6 +153,8 @@ pub(super) fn display_annotations(
         if spans.span.source_id != source_id {
             continue;
         }
+        let mut hints = Vec::new();
+        let member = members.get(&index);
         let ty_scheme = &function.definition.ty_scheme;
         let ty_var_names =
             ty_scheme.display_ty_var_names_with_source_params(&function.definition.generic_params);
@@ -177,7 +196,7 @@ pub(super) fn display_annotations(
                 })
                 .collect::<Vec<_>>();
             add_generic_quantifier_annotations(
-                &mut annotations,
+                &mut hints,
                 src,
                 spans.name,
                 &function.definition.generic_params,
@@ -186,20 +205,30 @@ pub(super) fn display_annotations(
                 &inserted_effect_quantifiers,
             );
         }
-        for ((name_span, ty_span), arg_ty) in spans
+        for (arg_index, ((name_span, ty_span), arg_ty)) in spans
             .args
             .iter()
             .zip(&function.definition.ty_scheme.ty.args)
+            .enumerate()
         {
             if let Some((ty_span, ty_constant)) = ty_span {
                 if !ty_constant {
-                    let rendered = arg_ty.format_with(&type_env).to_string();
-                    if src[ty_span.as_range()].trim() != rendered {
-                        annotations.push((ty_span.end_usize(), format!(" ⇨ {rendered}")));
+                    let source = src[ty_span.as_range()].trim();
+                    let mut rendered = arg_ty.format_with(&type_env).to_string();
+                    // An argument that the members take according to the access is written so,
+                    // unless it is `self`, whatever the function of one member takes.
+                    if member.is_some_and(|(_, args)| args[arg_index].is_access()) {
+                        if !source.starts_with('&') {
+                            continue;
+                        }
+                        rendered = format!("&access {}", arg_ty.ty.format_with(&type_env));
+                    }
+                    if source != rendered {
+                        hints.push((ty_span.end_usize(), format!(" ⇨ {rendered}")));
                     }
                 }
             } else {
-                annotations.push((
+                hints.push((
                     name_span.end_usize(),
                     format!(": {}", arg_ty.format_with(&type_env)),
                 ));
@@ -209,81 +238,35 @@ pub(super) fn display_annotations(
             type_env.displayed_effects(&function.definition.ty_scheme.ty.effects);
         let displayed_effects =
             display_effect_binding_value_with_env(&displayed_effect_set, &type_env);
-        let byte_src = src.as_bytes();
-        let past_args_index = spans.args_span.end_usize();
-        let start_space = if past_args_index > 0 && byte_src[past_args_index - 1] == b' ' {
-            ""
-        } else {
-            " "
+        let ret_ty = function.definition.ty_scheme.ty.ret;
+        let rendered_ret = ret_ty.format_with(&type_env).to_string();
+        let ret = match spans.ret_ty {
+            Some((_, true)) => None,
+            Some((ret_span, false)) => (src[ret_span.as_range()].trim() != rendered_ret)
+                .then(|| format!("⇨ {rendered_ret}")),
+            None => Some(format!("-> {rendered_ret}")),
         };
-        let mut annotation = if displayed_effect_set.is_empty() {
-            if let Some((ret_span, ty_constant)) = spans.ret_ty {
-                if !ty_constant {
-                    let rendered = function
-                        .definition
-                        .ty_scheme
-                        .ty
-                        .ret
-                        .format_with(&type_env)
-                        .to_string();
-                    (src[ret_span.as_range()].trim() != rendered)
-                        .then(|| format!("{start_space}⇨ {rendered}"))
-                } else {
-                    None
-                }
-            } else {
-                Some(format!(
-                    "{start_space}-> {}",
-                    function.definition.ty_scheme.ty.ret.format_with(&type_env)
-                ))
-            }
-        } else if let Some((ret_span, ty_constant)) = spans.ret_ty {
-            if !ty_constant {
-                let rendered = function
-                    .definition
-                    .ty_scheme
-                    .ty
-                    .ret
-                    .format_with(&type_env)
-                    .to_string();
-                (src[ret_span.as_range()].trim() != rendered)
-                    .then(|| format!("{start_space}⇨ {rendered} ! {displayed_effects}"))
-            } else {
-                Some(format!("{start_space}! {displayed_effects}"))
-            }
-        } else {
-            Some(format!(
-                "{start_space}-> {} ! {}",
-                function.definition.ty_scheme.ty.ret.format_with(&type_env),
-                displayed_effects
-            ))
-        };
-        if !function.definition.ty_scheme.is_just_type_and_effects() {
-            let constraints = function
-                .definition
-                .ty_scheme
-                .display_constraints_with_mode(&type_env, constraint_mode)
-                .to_string();
-            if !constraints.is_empty() {
-                annotation = Some(format!(
-                    "{}{}{}",
-                    annotation.as_ref().map_or("", |v| v),
-                    annotation.as_ref().map_or(start_space, |_| " "),
-                    constraints
-                ));
-            }
-        }
-        if let Some(mut annotation) = annotation {
-            let end_space = if past_args_index < byte_src.len() && byte_src[past_args_index] == b' '
-            {
-                ""
-            } else {
-                " "
-            };
-            annotation.push_str(end_space);
-            annotations.push((past_args_index, annotation));
-        }
+        let effects = (!displayed_effect_set.is_empty()).then(|| format!("! {displayed_effects}"));
+        let constraints = (!ty_scheme.is_just_type_and_effects())
+            .then(|| {
+                ty_scheme
+                    .display_constraints_with_mode(&type_env, constraint_mode)
+                    .to_string()
+            })
+            .filter(|constraints| !constraints.is_empty());
+        signatures.push(FunctionHints {
+            source: spans.args_span,
+            member: member.map(|(kind, _)| *kind),
+            hints,
+            ret_end: spans
+                .ret_ty
+                .map_or(spans.args_span, |(ret_span, _)| ret_span)
+                .end_usize(),
+            after_ret: [ret, effects],
+            constraints,
+        });
     }
+    merge_hints(signatures, src, &mut annotations);
 
     // Return type of the expression, if any.
     if let Some(expr) = &module_and_expr.expr {
@@ -324,6 +307,152 @@ pub(super) fn display_annotations(
     // }
 
     annotations
+}
+
+/// The functions of `module` that are one member of a subscript, by their index: the member, and
+/// the arguments of the subscript.
+fn subscript_member_functions(
+    module: &Module,
+) -> FxHashMap<usize, (SubscriptMemberKind, &[SubscriptArgType])> {
+    let mut functions = FxHashMap::default();
+    for index in 0..module.subscript_count() {
+        let subscript = module
+            .get_subscript_by_id(Id::from_index(index))
+            .expect("a subscript of the module");
+        let Some(signature) = subscript.resolved_signature() else {
+            continue;
+        };
+        for (kind, member) in [
+            (SubscriptMemberKind::Ref, &subscript.ref_member),
+            (SubscriptMemberKind::Mut, &subscript.mut_member),
+        ] {
+            if let Some(member) = member {
+                functions.insert(
+                    member.function.as_index(),
+                    (kind, signature.args.as_slice()),
+                );
+            }
+        }
+    }
+    functions
+}
+
+/// The hints of a function for the part of it written at `source`.
+struct FunctionHints {
+    source: Location,
+    /// The member of a subscript that the function is.
+    member: Option<SubscriptMemberKind>,
+    hints: Vec<(usize, String)>,
+    /// The end of the return type, or of `source` if none is written.
+    ret_end: usize,
+    /// What follows the return type: the inferred type, and the effects.
+    after_ret: [Option<String>; 2],
+    /// What follows `source`, which ends with the written constraints.
+    constraints: Option<String>,
+}
+
+/// Adds to `annotations` the hints of `functions`. Functions made of one source, as the members of
+/// a subscript are, give the hints that they share once, and tell the others by their member.
+fn merge_hints(functions: Vec<FunctionHints>, src: &str, annotations: &mut Vec<(usize, String)>) {
+    let mut groups = Vec::<Vec<FunctionHints>>::new();
+    let mut group_of = FxHashMap::default();
+    for function in functions {
+        let group = *group_of.entry(function.source).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(function);
+    }
+    for mut group in groups {
+        if let [function] = &mut group[..] {
+            annotations.append(&mut function.hints);
+        } else {
+            merge_group_hints(&group, annotations);
+        }
+        let mut part = |hint: &dyn Fn(&mut FunctionHints) -> &mut Option<String>| {
+            let hints = group.iter_mut().map(|f| hint(f).take().unwrap_or_default());
+            let hints = hints.collect();
+            merge_member_hints(&group, hints)
+        };
+        let after_ret = [0, 1].map(|index| part(&|function| &mut function.after_ret[index]));
+        let constraints = part(&|function| &mut function.constraints);
+        let (ret_end, end) = (group[0].ret_end, group[0].source.end_usize());
+        let [ret, effects] = after_ret;
+        if ret_end == end {
+            push_hint_after(annotations, src, end, &[ret, effects, constraints]);
+        } else {
+            push_hint_after(annotations, src, ret_end, &[ret, effects]);
+            push_hint_after(annotations, src, end, &[constraints]);
+        }
+    }
+}
+
+/// Adds the hints within the sources of the functions of `group`.
+fn merge_group_hints(group: &[FunctionHints], annotations: &mut Vec<(usize, String)>) {
+    let mut seen = FxHashSet::default();
+    let positions = group.iter().flat_map(|function| &function.hints);
+    for pos in positions.map(|hint| hint.0) {
+        if !seen.insert(pos) {
+            continue;
+        }
+        let hints = group
+            .iter()
+            .map(|function| {
+                let hints = function.hints.iter().filter(|hint| hint.0 == pos);
+                hints.map(|hint| hint.1.as_str()).collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        if hints.iter().all(|other| *other == hints[0]) {
+            annotations.extend(hints[0].iter().map(|hint| (pos, hint.to_string())));
+        } else {
+            let hints = hints.iter().map(|hints| hints.concat()).collect();
+            annotations.push((pos, merge_member_hints(group, hints)));
+        }
+    }
+}
+
+/// Adds the `parts` that are not empty as one hint at `pos`, set apart from what is around it.
+fn push_hint_after(
+    annotations: &mut Vec<(usize, String)>,
+    src: &str,
+    pos: usize,
+    parts: &[String],
+) {
+    let parts = parts.iter().filter(|part| !part.is_empty());
+    let hint = parts.map(String::as_str).collect::<Vec<_>>().join(" ");
+    if hint.is_empty() {
+        return;
+    }
+    let start = if src[..pos].ends_with(' ') { "" } else { " " };
+    let end = if src[pos..].starts_with(' ') { "" } else { " " };
+    annotations.push((pos, format!("{start}{hint}{end}")));
+}
+
+/// The hints of the functions of `group` at one position as one hint: told by their member where
+/// they differ.
+fn merge_member_hints(group: &[FunctionHints], hints: Vec<String>) -> String {
+    if hints.iter().all(|hint| *hint == hints[0]) {
+        return hints.into_iter().next().unwrap_or_default();
+    }
+    let start = if hints.iter().any(|hint| hint.starts_with([' ', ':'])) {
+        " "
+    } else {
+        ""
+    };
+    let labelled = group
+        .iter()
+        .zip(&hints)
+        .filter(|(_, hint)| !hint.is_empty())
+        .map(|(function, hint)| {
+            let hint = hint.trim();
+            let space = if hint.starts_with(':') { "" } else { " " };
+            match function.member {
+                Some(member) => format!("{}{space}{hint}", member.keyword()),
+                None => hint.to_string(),
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("{start}{}", labelled.join(" "))
 }
 
 fn annotation_type_display_env<'a, 'm>(

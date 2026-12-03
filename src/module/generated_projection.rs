@@ -209,7 +209,8 @@ impl Module {
             "Compiler-generated projection subscript for field {}.",
             key.field
         ));
-        let signature = SubscriptSignature::from_callable_definition(&definition);
+        // Its one argument, the receiver, is taken according to the access.
+        let signature = SubscriptSignature::from_callable_definition(&definition, |_| true);
         let function_name = {
             let qualified_name_env = QualifiedNameEnv::new_from_module(self, modules);
             let readable_subscript_name =

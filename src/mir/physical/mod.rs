@@ -4368,7 +4368,8 @@ mod tests {
         let mut module = Module::new(module_id, path.clone());
         let function = NativeOptionalFnN::from_rust(Some::<isize>, option_type(int_type()))
             .description(["value"], "test optional subscript member", no_effects());
-        let signature = SubscriptSignature::from_callable_definition(&function.definition);
+        let signature =
+            SubscriptSignature::from_callable_definition(&function.definition, |_| false);
         let function = module.add_function(ustr("optional_member"), function);
         let mut subscript = SubscriptDefinition::resolved(signature);
         subscript.ref_member = Some(SubscriptMember {

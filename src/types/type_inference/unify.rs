@@ -48,7 +48,7 @@ use crate::{
         recursive_equation::{RecursiveEquationError, try_intern_recursive_equation},
         trait_solver::{ConstraintAssumptions, DeclaredFieldUse, TraitSolver, output_effect_fits},
         r#type::{
-            ArgumentId, FnArgType, FnType, SubscriptMemberType, SubscriptResultConvention,
+            ArgumentId, FnType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
             SubscriptType, TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
         },
         type_inference::substitution::InstSubst,
@@ -1637,17 +1637,21 @@ impl UnifiedTypeInference {
                         sub_or_same,
                     }));
                 }
+                // The members that the expected type has are those that can be used: each
+                // relates the passing of the arguments as a function does.
                 for ((index, cur_arg), exp_arg) in cur.args.iter().enumerate().zip(exp.args.iter())
                 {
                     // Contravariance of argument types.
-                    self.unify_mut_must_be_at_least_or_equal(
-                        exp_arg.mut_ty,
-                        expected_span,
-                        cur_arg.mut_ty,
-                        current_span,
-                        MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
-                        sub_or_same,
-                    )?;
+                    for kind in exp.member_kinds() {
+                        self.unify_mut_must_be_at_least_or_equal(
+                            exp_arg.mut_ty(kind),
+                            expected_span,
+                            cur_arg.mut_ty(kind),
+                            current_span,
+                            MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
+                            sub_or_same,
+                        )?;
+                    }
                     self.unify_sub_or_same_type(
                         exp_arg.ty,
                         current_span,
@@ -1659,15 +1663,18 @@ impl UnifiedTypeInference {
                     // As for functions, write-back depends on the actual callee's access,
                     // not on the expected contract permitting mutable access.
                     if sub_or_same != SameType {
-                        self.relate_write_back(
-                            cur_arg.mut_ty,
-                            cur_arg.ty,
-                            current_span,
-                            exp_arg.ty,
-                            expected_span,
-                            sub_or_same,
-                            active,
-                        )?;
+                        let modes = exp.member_kinds().map(|kind| cur_arg.mut_ty(kind));
+                        for mode in modes.dedup() {
+                            self.relate_write_back(
+                                mode,
+                                cur_arg.ty,
+                                current_span,
+                                exp_arg.ty,
+                                expected_span,
+                                sub_or_same,
+                                active,
+                            )?;
+                        }
                     }
                 }
                 self.unify_subscript_member_effects(
@@ -1902,7 +1909,7 @@ impl UnifiedTypeInference {
         let member =
             SubscriptMemberType::new(no_effects(), SubscriptResultConvention::AddressorPlace);
         Ok(Some(SubscriptType::new(
-            vec![FnArgType::new_by_val(receiver_ty)],
+            vec![SubscriptArgType::access(receiver_ty)],
             field_ty,
             Some(member.clone()),
             Some(member),
@@ -2900,14 +2907,22 @@ impl UnifiedTypeInference {
                 incoming_arg.ty,
                 incoming_span,
             )?;
-            self.unify_mut_must_be_at_least_or_equal(
-                existing_arg.mut_ty,
-                existing_span,
-                incoming_arg.mut_ty,
-                incoming_span,
-                MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
-                SubOrSameType::SameTypeWithSubEffects,
-            )?;
+            // The requirements are merged into one, see
+            // `merge_projection_subscript_member_requirements`: a member of both takes each
+            // argument alike in both.
+            let shared = existing
+                .member_kinds()
+                .filter(|&kind| incoming.member(kind).is_some());
+            for kind in shared {
+                self.unify_mut_must_be_at_least_or_equal(
+                    existing_arg.mut_ty(kind),
+                    existing_span,
+                    incoming_arg.mut_ty(kind),
+                    incoming_span,
+                    MutabilityMustBeContext::FnTypeArg(ArgumentId::from_index(index)),
+                    SubOrSameType::SameTypeWithSubEffects,
+                )?;
+            }
         }
         self.unify_same_type_with_sub_effects(
             existing.ret,
@@ -3158,31 +3173,33 @@ impl UnifiedTypeInference {
                         }
                     }
                     let mut functions = functions.iter();
-                    let mut body = |member: &Option<SubscriptMemberType>| {
-                        member.as_ref().map(|member| {
-                            let function = *functions
-                                .next()
-                                .expect("each body of a subscript of the group has its function");
-                            (function, member.effects.clone())
-                        })
+                    let mut function = || {
+                        *functions
+                            .next()
+                            .expect("each body of a subscript of the group has its function")
                     };
-                    let ref_body = body(&actual.ref_member);
-                    let mut_body = body(&actual.mut_member);
+                    let ref_body = actual.ref_member.as_ref();
+                    let ref_body = ref_body.map(|member| (function(), &member.effects));
+                    let mut_body = actual.mut_member.as_ref();
+                    let mut_body = mut_body.map(|member| (function(), &member.effects));
                     for (owner, span, mutable) in sites {
-                        let Some((function, effects)) =
-                            (if mutable { &mut_body } else { &ref_body }).clone()
-                        else {
+                        let (kind, body) = if mutable {
+                            (SubscriptMemberKind::Mut, mut_body)
+                        } else {
+                            (SubscriptMemberKind::Ref, ref_body)
+                        };
+                        let Some((function, effects)) = body else {
                             continue;
                         };
-                        let mut args = actual.args.clone();
-                        if mutable {
-                            args[0].mut_ty = MutType::mutable();
-                        }
                         self.field_references.push((
                             owner,
                             GroupReference {
                                 function,
-                                fn_ty: FnType::new(args, actual.ret, effects),
+                                fn_ty: FnType::new(
+                                    actual.member_args(kind),
+                                    actual.ret,
+                                    effects.clone(),
+                                ),
                                 span,
                             },
                         ));
@@ -4042,12 +4059,26 @@ impl TypeMapper for FreshEffects<'_> {
     }
 }
 
+/// Merges two requirements of one projection, whose arguments and results are the same types.
+/// A member that only `incoming` has comes with how it takes the arguments.
 fn merge_projection_subscript_member_requirements(
     existing: &mut SubscriptType,
     incoming: SubscriptType,
 ) {
-    merge_subscript_member_requirement(&mut existing.ref_member, incoming.ref_member);
-    merge_subscript_member_requirement(&mut existing.mut_member, incoming.mut_member);
+    let mut args = mem::take(&mut existing.args);
+    for (arg, incoming_arg) in args.iter_mut().zip(&incoming.args) {
+        if existing.ref_member.is_none() && incoming.ref_member.is_some() {
+            arg.ref_mut_ty = incoming_arg.ref_mut_ty;
+        }
+        if existing.mut_member.is_none() && incoming.mut_member.is_some() {
+            arg.mut_mut_ty = incoming_arg.mut_mut_ty;
+        }
+    }
+    let mut ref_member = existing.ref_member.take();
+    let mut mut_member = existing.mut_member.take();
+    merge_subscript_member_requirement(&mut ref_member, incoming.ref_member);
+    merge_subscript_member_requirement(&mut mut_member, incoming.mut_member);
+    *existing = SubscriptType::new(args, existing.ret, ref_member, mut_member);
 }
 
 fn merge_subscript_member_requirement(
@@ -4128,7 +4159,10 @@ mod never_tests {
     use super::*;
     use crate::{
         std::{logic::bool_type, math::int_type},
-        types::effects::{PrimitiveEffect, effect},
+        types::{
+            effects::{PrimitiveEffect, effect},
+            r#type::FnArgType,
+        },
     };
 
     fn relate(
@@ -4283,7 +4317,10 @@ mod callable_subtyping_tests {
     use super::*;
     use crate::{
         std::{logic::bool_type, math::int_type},
-        types::effects::{PrimitiveEffect::Fallible, effect},
+        types::{
+            effects::{PrimitiveEffect::Fallible, effect},
+            r#type::FnArgType,
+        },
     };
 
     fn accepting(
@@ -4295,7 +4332,7 @@ mod callable_subtyping_tests {
         let args = vec![FnArgType::new(arg, mutable.into())];
         if subscript {
             Type::subscript_type(SubscriptType::new(
-                args,
+                args.into_iter().map(SubscriptArgType::from).collect(),
                 Type::unit(),
                 Some(SubscriptMemberType::new(
                     effects,
@@ -4456,7 +4493,7 @@ mod callable_subtyping_tests {
             let member = SubscriptMemberType::new(no_effects(), convention);
             let accessor = |ret, writable: bool| {
                 Type::subscript_type(SubscriptType::new(
-                    vec![FnArgType::new_by_val(Type::unit())],
+                    vec![FnArgType::new_by_val(Type::unit()).into()],
                     ret,
                     Some(member.clone()),
                     writable.then(|| member.clone()),
