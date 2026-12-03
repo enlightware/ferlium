@@ -160,6 +160,9 @@ struct Hoist {
 #[derive(Default)]
 struct PlaceRoots {
     registers: FxHashMap<ValueId, Root>,
+    /// The roots that a place with no known root may be in: those whose address is stored, or
+    /// given to an operation that lends a place.
+    lent: FxHashSet<Root>,
 }
 
 impl PlaceRoots {
@@ -190,7 +193,12 @@ impl PlaceRoots {
             let mut changed = false;
             for block in func.blocks() {
                 for operation in func.block(block).operations() {
-                    if !matches!(operation.kind, OperationKind::Subfield { .. }) {
+                    if !matches!(
+                        operation.kind,
+                        OperationKind::Subfield { .. }
+                            | OperationKind::AddressOffset { .. }
+                            | OperationKind::AddressOffsetPlace { .. }
+                    ) {
                         continue;
                     }
                     let (Some(result), Some(root)) =
@@ -205,6 +213,33 @@ impl PlaceRoots {
                 break;
             }
         }
+        for block in func.blocks() {
+            let basic = func.block(block);
+            let invoked = match &basic.terminator().kind {
+                TerminatorKind::Invoke { operation, .. } => Some(operation),
+                _ => None,
+            };
+            for operation in basic.operations().iter().chain(invoked) {
+                let lent: &[mir::Value] = match &operation.kind {
+                    OperationKind::Store => &operation.operands[..1],
+                    OperationKind::Call { ty, .. } if !ty.returns_place() => &[],
+                    OperationKind::Call { .. } | OperationKind::Project { .. } => {
+                        &operation.operands
+                    }
+                    _ => &[],
+                };
+                for operand in lent {
+                    if let mir::Value::Parameter(id) = operand
+                        && func.parameters()[id.as_index()].is_value()
+                    {
+                        continue;
+                    }
+                    if let Some(root) = roots.root_of(operand) {
+                        roots.lent.insert(root);
+                    }
+                }
+            }
+        }
         roots
     }
 
@@ -213,6 +248,23 @@ impl PlaceRoots {
             mir::Value::Register(id) => self.registers.get(id).copied(),
             mir::Value::Parameter(id) => Some(Root::Parameter(*id)),
             _ => None,
+        }
+    }
+
+    /// Records that `site` writes to `place`, which may be in any lent root if its own is unknown.
+    fn record_write(
+        &self,
+        place: &mir::Value,
+        site: OperationSite,
+        writes: &mut FxHashMap<Root, Vec<OperationSite>>,
+    ) {
+        match self.root_of(place) {
+            Some(root) => writes.entry(root).or_default().push(site),
+            None => {
+                for &root in &self.lent {
+                    writes.entry(root).or_default().push(site);
+                }
+            }
         }
     }
 }
@@ -1037,13 +1089,12 @@ fn writes_in(
                 roots,
                 &mut writes,
             );
-        } else if let TerminatorKind::Yield { place, .. } = &basic.terminator().kind
-            && let Some(root) = roots.root_of(place)
-        {
-            writes.entry(root).or_default().push(OperationSite {
+        } else if let TerminatorKind::Yield { place, .. } = &basic.terminator().kind {
+            let site = OperationSite {
                 block,
                 index: OperationIndex::from_index(basic.operations().len()),
-            });
+            };
+            roots.record_write(place, site, &mut writes);
         }
     }
     writes
@@ -1055,11 +1106,7 @@ fn record_writes(
     roots: &PlaceRoots,
     writes: &mut FxHashMap<Root, Vec<OperationSite>>,
 ) {
-    let mut write = |value: &mir::Value| {
-        if let Some(root) = roots.root_of(value) {
-            writes.entry(root).or_default().push(site);
-        }
-    };
+    let mut write = |value: &mir::Value| roots.record_write(value, site, writes);
     match &operation.kind {
         OperationKind::Call { metadata, .. } => {
             let Some(call) = dataflow::call_operands(operation) else {

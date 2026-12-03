@@ -44,6 +44,75 @@ fn generic_array_literals_retain_composite_element_layouts() {
     );
 }
 
+/// A call can return a place in an argument that it takes by value, and the caller can write there.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_write_through_a_returned_place_is_not_lost() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(
+            r#"
+        let mut x = [1, 2, 3];
+        x[0] = 55;
+        f"{x}" == "[55, 2, 3]"
+    "#
+        ),
+        bool(true)
+    );
+    assert_val_eq!(
+        session.run(
+            r#"
+        #[inline(never)] fn first(x: [int]) -> int { x[0] }
+        fn compute() -> (int, int) {
+            let mut x = [1, 2, 3];
+            let before = first(x);
+            x[0] = 50;
+            (before, first(x))
+        }
+        compute()
+    "#
+        ),
+        expected_tuple([int(1), int(50)])
+    );
+}
+
+/// A call in a loop is not moved out of it when the loop writes to its argument through a place
+/// that a subscript returned.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_write_through_a_returned_place_is_seen_by_the_calls_of_a_loop() {
+    for mode in ["&mut", "&access"] {
+        let mut session = TestSession::new();
+        session.session_mut().set_allow_experimental(true);
+        assert_val_eq!(
+            session.run(&format!(
+                r#"
+        subscript first(x: {mode} (int, int)) -> int {{ ref mut {{ x.0 }} }}
+        #[inline(never)] fn read(x: (int, int)) -> int {{ x.0 }}
+        #[inline(never)] fn compute(n: int) -> int {{
+            let mut x = (1, 2);
+            let mut sum = 0;
+            let mut i = 0;
+            loop {{
+                if not (i < n) {{
+                    break
+                }};
+                sum = sum + read(x);
+                x->[first] = sum;
+                i = i + 1
+            }};
+            sum
+        }}
+        let mut counts = [4];
+        array_append(counts, 5);
+        compute(counts[0])
+    "#
+            )),
+            int(8)
+        );
+    }
+}
+
 /// Keeps a place-lowering snapshot focused on the functions the test wrote.
 ///
 /// Indexing an array of a composite element type needs a concrete `Value` dictionary for that

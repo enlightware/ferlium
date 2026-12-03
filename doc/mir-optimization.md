@@ -319,8 +319,9 @@ actually fails is refused, so a failure the program may observe is never folded 
 **Escape rules decide whether anything folds at all.** A first version escaped every place reaching a
 call, which is safe and useless — every argument place in `2 + 3` is a call argument. What matters is
 the convention: `Let` is immutable and non-escaping by the language's own contract, a `MutableRef`
-argument escapes, and a call's result place is killed rather than escaped. Everything else is a
-whitelist; an operation with no transfer function escapes its place operands.
+argument escapes, and a call's result place is killed rather than escaped. A call that returns a place
+is an exception: its caller may write through that place, so all its arguments escape. Everything else
+is a whitelist; an operation with no transfer function escapes its place operands.
 
 **Compile-time evaluation is a separate engine** (`mir::const_eval`) with its own tight budget and
 its own poisoning domain, reading *raw* bodies. Natives are the main path, not a special case: in

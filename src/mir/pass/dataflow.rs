@@ -1645,14 +1645,15 @@ pub(crate) fn escaping_roots(
             // Source and destination ownership are modelled above; the remaining operand is a
             // materialized integer extent, not evidence or a place that can escape.
             OperationKind::MoveBytes { .. } | OperationKind::MoveRange { .. } => {}
-            OperationKind::Call { .. } => match call_operands(operation) {
+            OperationKind::Call { ty, .. } => match call_operands(operation) {
                 // A `Let` argument is immutable and non-escaping by the language's own convention,
                 // and the callee reads its function value and evidence by reference. What a call
                 // does change is its result place, which the transfer function kills. Anything the
-                // callee may write through — a `MutableRef` argument — escapes.
+                // callee may write through — a `MutableRef` argument — escapes, as does anything
+                // that the place a call returns may be in: the caller may write through that place.
                 Some(call) => {
                     for (operand, convention) in &call.arguments {
-                        if matches!(convention, ArgConvention::MutableRef)
+                        if (matches!(convention, ArgConvention::MutableRef) || ty.returns_place())
                             && !mutations_modelled(operation)
                         {
                             escape_operand(operand, escaped);
