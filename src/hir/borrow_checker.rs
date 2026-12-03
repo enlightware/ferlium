@@ -1447,28 +1447,23 @@ fn check_elaborated_place_return_root(
             span: arena[node_id].span,
         }));
     };
-    let valid = match origin {
-        PlaceOrigin::Direct {
-            local,
-            through_projection,
-        } => {
-            Some(local.as_index()) == base_parameter_index
-                && (through_projection
-                    || locals
-                        .get(local.as_index())
-                        .is_some_and(|local| local.mut_ty.is_mutable()))
-        }
-        PlaceOrigin::Addressor(local) => Some(local.as_index()) == base_parameter_index,
-    };
-    if valid {
-        Ok(())
+    let kind = if Some(origin.local().as_index()) != base_parameter_index {
+        InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter
+    } else if let PlaceOrigin::Direct {
+        local,
+        through_projection: false,
+    } = origin
+        && !locals[local.as_index()].mut_ty.is_mutable()
+    {
+        InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue
     } else {
-        Err(internal_compilation_error!(InvalidSubscriptDefinition {
-            subject,
-            kind: InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter,
-            span: arena[node_id].span,
-        }))
-    }
+        return Ok(());
+    };
+    Err(internal_compilation_error!(InvalidSubscriptDefinition {
+        subject,
+        kind,
+        span: arena[node_id].span,
+    }))
 }
 
 fn elaborated_returned_place_origin(arena: &ENodeArena, node_id: ENodeId) -> Option<PlaceOrigin> {

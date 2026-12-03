@@ -486,17 +486,24 @@ fn addressor_subscript_rejects_addressor_rooted_in_non_base_parameter() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn addressor_subscript_rejects_generic_parameter_return_root() {
+fn addressor_subscript_rejects_whole_parameter_taken_by_value() {
+    for (parameter, body) in [
+        ("value: A", "ref { value }"),
+        ("value: &access A", "ref { value }"),
+        ("value: &access A", "ref mut { value }"),
+        ("value: &access A", "ref mut { return value }"),
+    ] {
+        assert_invalid_subscript_definition(
+            &format!("subscript cell<A>({parameter}) -> A {{ {body} }}"),
+            SubscriptDefinitionSubject::SubscriptMember(ustr("cell")),
+            InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue,
+        );
+    }
     assert_invalid_subscript_definition(
-        indoc! { r#"
-            subscript cell<A>(value: A) -> A {
-                ref {
-                    value
-                }
-            }
-        "# },
-        SubscriptDefinitionSubject::SubscriptMember(ustr("cell")),
-        InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter,
+        "struct Cell { value: int }
+         subscript Cell.whole(self) -> Cell { ref { self } }",
+        SubscriptDefinitionSubject::SubscriptMember(ustr("whole")),
+        InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue,
     );
 }
 

@@ -811,6 +811,7 @@ pub enum InvalidSubscriptDefinitionKind {
     AddressorReturnMustBePlace,
     AddressorReturnMustBeCallerRooted,
     AddressorReturnMustBeRootedInBaseParameter,
+    AddressorReturnsWholeParameterTakenByValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -894,6 +895,9 @@ impl InvalidSubscriptDefinitionKind {
             }
             Self::AddressorReturnMustBeRootedInBaseParameter => {
                 format!("{subject} must return a place derived from its first parameter")
+            }
+            Self::AddressorReturnsWholeParameterTakenByValue => {
+                format!("{subject} cannot return the whole of a parameter that it takes by value")
             }
         }
     }
