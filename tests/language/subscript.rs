@@ -2855,7 +2855,7 @@ fn first_class_yielded_subscript_parameter_is_inferred_and_runs_epilogue() {
             }
         }
 
-        fn bump(accessor: subscript(&mut _) -> _ mut) -> int {
+        fn bump(accessor) -> int {
             let mut slot = 5;
             slot->[accessor] += 7;
             slot
@@ -2907,7 +2907,7 @@ fn first_class_addressor_subscript_parameter_assignment_is_inferred() {
             }
         }
 
-        fn set_first(slot: subscript(&mut _) -> _ mut) -> int {
+        fn set_first(slot) -> int {
             let mut values = [5];
             values->[slot] = 8;
             values[0]
@@ -2938,8 +2938,8 @@ fn first_class_subscript_parameters_can_be_chosen_before_mutation() {
 
         fn bump_chosen(
             values: &mut [int],
-            left: subscript(&mut _) -> _ mut,
-            right: subscript(&mut _) -> _ mut,
+            left,
+            right,
             use_left,
         ) {
             if use_left {
@@ -5513,6 +5513,94 @@ fn an_access_through_a_subscript_value_passes_as_its_static_type_says() {
         .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
 }
 
+/// The receiver of an access through a subscript of unknown type is taken by value by a read
+/// and as `&mut` by a write, unless what is known of the subscript says otherwise.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_subscript_of_unknown_type_takes_its_receiver_as_the_access_asks() {
+    let prelude = indoc! { r#"
+        subscript first(xs: &access [int]) -> int {
+            ref { xs[0] }
+            mut { xs[0] }
+        }
+        subscript save(v: int, out: &mut int) -> int {
+            mut {
+                let mut local = v;
+                yield local;
+                out = local;
+            }
+        }
+        subscript local(v: int) -> int {
+            mut {
+                let mut local = v;
+                yield local;
+            }
+        }
+        fn by_value(t: subscript(int) -> int mut) { 0->[t] = 1 }
+    "# };
+    for (body, expected) in [
+        (
+            "fn peek(t, xs: [int]) -> int { xs->[t] } peek(first, [4, 5])",
+            4,
+        ),
+        (
+            "fn bump(t, xs: &mut [int]) { xs->[t] += 1 }
+             let mut xs = [4, 5]; bump(first, xs); xs[0]",
+            5,
+        ),
+        // One parameter written on two receivers.
+        (
+            "fn set(t, xs: &mut [int], ys: &mut [int]) { xs->[t] = 1; ys->[t] = 2 }
+             let mut xs = [4]; let mut ys = [5]; set(first, xs, ys); xs[0] * 10 + ys[0]",
+            12,
+        ),
+        // A subscript given to the variable, or a type that it must have, decides.
+        (
+            "let t = save; let x = 3; let mut out = 1; x->[t](out) = 9; out",
+            9,
+        ),
+        (
+            "let mut t = save; let x = 3; let mut out = 1; x->[t](out) = 9; out",
+            9,
+        ),
+        (
+            "fn set(t) -> int { let x = 3; x->[t] = 2; by_value(t); x } set(local)",
+            3,
+        ),
+        (
+            "fn set(t) -> int { by_value(t); let x = 3; x->[t] = 2; x } set(local)",
+            3,
+        ),
+        (
+            "fn set(t) -> int { let mut u = t; let x = 3; x->[u] = 2; by_value(u); x } set(local)",
+            3,
+        ),
+        (
+            "fn set(t: subscript(_) -> _ mut, x: int) -> int { x->[t] = 1; x } set(local, 3)",
+            3,
+        ),
+        // A member that takes its receiver by value fits too.
+        (
+            "fn bump(t, x: &mut int) { x->[t] += 1 } let mut x = 4; bump(local, x); x",
+            4,
+        ),
+    ] {
+        let value = experimental_session().run(&format!("{prelude}{body}"));
+        assert_val_eq!(value, int(expected), "{body}");
+    }
+    for body in [
+        "fn set(t, xs: [int]) { xs->[t] = 1 }",
+        "fn set(t, xs: &mut [int], ys: [int]) { xs->[t] = 1; ys->[t] = 2 }",
+        "fn set(t) { [1]->[t] = 2 }",
+        "let mut t = first; let xs = [4]; xs->[t] = 8",
+        "fn set(t) { let mut x = 3; x->[t](x) = 9 } set(save)",
+    ] {
+        experimental_session()
+            .fail_compilation(&format!("{prelude}{body}"))
+            .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+    }
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn parameterized_named_subscript_instantiates_at_use_sites() {
@@ -6180,7 +6268,7 @@ fn mutable_subscript_result_cannot_widen_stored_callback() {
                 slot = 1;
             }
         }
-        fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut int) {
+        fn replace_with(accessor, slot: &mut int) {
             slot->[accessor] = answer;
         }
         let mut slot = 0;
@@ -6205,7 +6293,7 @@ fn mutable_subscript_result_preserves_callback_effects() {
         subscript cell(slot: &mut Slot) -> Pure {
             ref mut { slot.0 }
         }
-        fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut Slot) {
+        fn replace_with(accessor, slot: &mut Slot) {
             slot->[accessor] = fail;
         }
         let mut slot = Slot(answer);
@@ -6271,7 +6359,7 @@ fn mutable_subscript_result_replaces_matching_callback_types() {
                  fn answer() -> int {{ 42 }}
                  fn replacement() -> int {{ 43 }}
                  subscript cell(slot: &mut Slot) -> Pure {{ {body} }}
-                 fn replace_with(accessor: subscript(&mut _) -> _ mut, slot: &mut Slot) {{
+                 fn replace_with(accessor, slot: &mut Slot) {{
                      slot->[accessor] = replacement;
                  }}
                  let mut slot = Slot(answer);
@@ -6306,7 +6394,7 @@ fn first_class_subscript_value_passes_captured_hidden_evidence() {
                 number->[accessor]
             }
 
-            fn write_with(accessor: subscript(&mut _) -> _ mut) -> int {
+            fn write_with(accessor) -> int {
                 let mut number = 5;
                 number->[accessor] = 8;
                 number

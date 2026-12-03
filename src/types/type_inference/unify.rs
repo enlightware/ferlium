@@ -89,6 +89,16 @@ pub(crate) struct OpenMode {
     pub(crate) mode: MutVar,
     pub(crate) call_span: Location,
     pub(crate) argument: ArgumentId,
+    /// The subscript whose receiver this is the mode of.
+    pub(crate) receiver_of: Option<AccessedSubscript>,
+}
+
+/// The subscript that an access goes through.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AccessedSubscript {
+    pub(crate) ty: Type,
+    /// The access, which selects the member.
+    pub(crate) access: MutType,
 }
 
 /// An inequality between two mutability variables that are both unknown: `current` is at least
@@ -555,7 +565,11 @@ impl UnifiedTypeInference {
                         }
                     }
                     (Some(current), None) => {
-                        if !current.is_mutable() {
+                        if inequality.ctx == MutabilityMustBeContext::Value
+                            && self.is_open_receiver(inequality.target)
+                        {
+                            kept.push(inequality);
+                        } else if !current.is_mutable() {
                             self.mut_unification_table
                                 .unify_var_value(inequality.target, Some(MutVal::constant()))
                                 .expect("an unknown mutability takes any value");
@@ -577,17 +591,82 @@ impl UnifiedTypeInference {
         !self.open_modes.is_empty()
     }
 
-    /// Makes `mode`, which nothing decided, by value.
-    pub(super) fn default_mode(&mut self, mode: MutVar) {
+    /// The mode that `mode` has if nothing decides it: by value, but the receiver of a write is
+    /// taken as `&mut` unless the type of the subscript says otherwise.
+    pub(super) fn mode_default(
+        &mut self,
+        mode: MutVar,
+    ) -> Result<MutVal, InternalCompilationError> {
         for open in self.open_modes.clone() {
-            if self.mut_unification_table.find(open.mode) == mode {
+            let Some(subscript) = open.receiver_of else {
+                continue;
+            };
+            if self.mut_unification_table.find(open.mode) != mode
+                || self.normalize_mut_type(subscript.access) != MutType::mutable()
+            {
+                continue;
+            }
+            if !self.takes_written_receiver_by_value(subscript.ty)? {
+                return Ok(MutVal::mutable());
+            }
+        }
+        Ok(MutVal::constant())
+    }
+
+    /// Whether what is known of the type of a subscript says that its `mut` member takes its
+    /// receiver by value: the type itself, or while it is not known, what is given for it and
+    /// what it is given for.
+    fn takes_written_receiver_by_value(
+        &mut self,
+        subscript: Type,
+    ) -> Result<bool, InternalCompilationError> {
+        let subscript = self.normalize_type(subscript)?;
+        let mut known = vec![subscript];
+        for bound in self.bounds.relations() {
+            if bound.lower == subscript {
+                known.push(bound.upper);
+            } else if bound.upper == subscript {
+                known.push(bound.lower);
+            }
+        }
+        for ty in known {
+            let ty = self.normalize_type(ty)?;
+            let data = ty.data();
+            let Some(subscript) = data.as_subscript() else {
+                continue;
+            };
+            let receiver = match (&subscript.mut_member, subscript.args.first()) {
+                (Some(_), Some(receiver)) => receiver.mut_ty(SubscriptMemberKind::Mut),
+                _ => continue,
+            };
+            if self.normalize_mut_type(receiver) == MutType::constant() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Gives `mode`, which nothing decided, the value `default`.
+    pub(super) fn default_mode(&mut self, mode: MutVar, default: MutVal) {
+        for open in self.open_modes.clone() {
+            if self.mut_unification_table.find(open.mode) == mode && !default.is_mutable() {
                 self.defaulted_arguments
                     .insert((open.call_span, open.argument));
             }
         }
         self.mut_unification_table
-            .unify_var_value(mode, Some(MutVal::constant()))
+            .unify_var_value(mode, Some(default))
             .expect("an unknown mutability takes any value");
+    }
+
+    /// Whether `mode` is the open mode of the receiver of an access, which the subscript decides
+    /// and not the place.
+    fn is_open_receiver(&mut self, mode: MutVar) -> bool {
+        let root = self.mut_unification_table.find(mode);
+        (0..self.open_modes.len()).any(|index| {
+            let open = self.open_modes[index];
+            open.receiver_of.is_some() && self.mut_unification_table.find(open.mode) == root
+        })
     }
 
     /// Whether the argument that `ctx` tells of the call at `span` takes a value only because
@@ -3368,6 +3447,21 @@ impl UnifiedTypeInference {
                     sub_or_same,
                 )?;
                 self.propagate_mut_inequalities()
+            }
+            (Resolved(current), Variable(target))
+                if sub_or_same == SubOrSameType::SubType
+                    && ctx == MutabilityMustBeContext::Value
+                    && self.is_open_receiver(target) =>
+            {
+                let var = self.mut_unification_table.new_key(Some(current));
+                self.mut_inequalities.push(MutInequality {
+                    current: var,
+                    current_span,
+                    target,
+                    target_span,
+                    ctx,
+                });
+                Ok(())
             }
             (Resolved(current), Variable(target)) => {
                 self.unify_mut_target_variable(

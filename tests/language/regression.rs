@@ -971,11 +971,11 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
     }
 }
 
-/// A subscript of unknown type takes its receiver as it takes every argument: by value unless
-/// something requires it mutable. The place of the receiver does not decide.
+/// A subscript of unknown type takes its receiver by value where it is read through and as `&mut`
+/// where it is written through. The place of the receiver does not decide.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_subscript_of_unknown_type_takes_its_receiver_by_value_unless_required() {
+fn a_subscript_of_unknown_type_takes_its_receiver_according_to_the_access() {
     let prelude = "struct P { a: int, b: int }
          struct O { p: P, c: int }
          subscript P.item(self) -> int { ref { self.a } mut { self.b } }
@@ -1008,6 +1008,12 @@ fn a_subscript_of_unknown_type_takes_its_receiver_by_value_unless_required() {
              let mut x = 4; bump(cell, x); x",
             5,
         ),
+        // Without that type, a write takes its receiver as `&mut`.
+        (
+            "fn bump(t, x: &mut int) { x->[t] += 1 }
+             let mut x = 4; bump(cell, x); x",
+            5,
+        ),
     ] {
         let source = format!("{prelude}\n{body}");
         let mut session = TestSession::new();
@@ -1015,25 +1021,6 @@ fn a_subscript_of_unknown_type_takes_its_receiver_by_value_unless_required() {
         assert_val_eq!(session.run(&source), int(expected), "{body}");
     }
 
-    // Without that type, the parameter takes a subscript whose receiver is by value: one
-    // whose receiver is `&mut` is refused, where it is given.
-    let source = format!(
-        "{prelude}
-         fn bump(t, x: &mut int) {{ x->[t] += 1 }}
-         let mut x = 4; bump(cell, x); x"
-    );
-    let mut session = TestSession::new();
-    session.allow_experimental();
-    match session.fail_compilation(&source).into_inner() {
-        CompilationErrorImpl::MutabilityMustBe { what, ctx, .. } => {
-            assert_eq!(what, MutabilityMustBeWhat::Mutable);
-            assert_eq!(
-                ctx,
-                MutabilityMustBeContext::FnTypeArg(ArgumentId::RECEIVER)
-            );
-        }
-        error => panic!("unexpected error: {error:?}"),
-    }
     let source = "pub fn through(t, x: &mut int) -> int { x->[t] }";
     let mut session = TestSession::new();
     session.allow_experimental();

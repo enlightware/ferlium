@@ -1,10 +1,11 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-//! Which open modes are by value, and when.
+//! What open modes are by default, and when.
 //!
-//! A mode that nothing requires to be mutable is by value, but only once nothing that still
-//! waits can decide it: a mode can depend on a type that depends on another mode.
+//! A mode that nothing requires to be mutable is by value, or mutable for the receiver of a
+//! write (see `mode_default`), but only once nothing that still waits can decide it: a mode can
+//! depend on a type that depends on another mode.
 
 use std::collections::VecDeque;
 
@@ -147,12 +148,12 @@ impl UnifiedTypeInference {
         self.unknowns(&[a, b])
     }
 
-    /// Makes by value the open modes that nothing waiting can decide, and returns whether any
-    /// was: it returns false only once no mode is open. To call when solving has nothing left
+    /// Gives their default to the open modes that nothing waiting can decide, and returns whether
+    /// any was: it returns false only once no mode is open. To call when solving has nothing left
     /// to do.
     ///
-    /// A mode waits for the modes that can decide it. Modes that can only decide each other are
-    /// by value together.
+    /// A mode waits for the modes that can decide it. Modes that can only decide each other get
+    /// their defaults together.
     pub(super) fn default_eligible_modes(&mut self) -> Result<bool, InternalCompilationError> {
         if !self.has_open_modes() {
             return Ok(false);
@@ -237,8 +238,12 @@ impl UnifiedTypeInference {
             .collect::<Vec<_>>();
         // Deciding is transitive, so waiting is too, and has no circle.
         assert!(!eligible.is_empty(), "some open mode waits for no other");
+        let mut defaults = Vec::with_capacity(eligible.len());
         for mode in eligible {
-            self.default_mode(mode);
+            defaults.push((mode, self.mode_default(mode)?));
+        }
+        for (mode, default) in defaults {
+            self.default_mode(mode, default);
         }
         self.propagate_mut_inequalities()?;
         Ok(true)

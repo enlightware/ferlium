@@ -94,7 +94,7 @@ use super::{
     constraints::{MutConstraint, TypeConstraint},
     effect_solver::EffectSolver,
     evidence_uses::{EvidenceUses, GivenId},
-    unify::{OpenMode, UnifiedTypeInference},
+    unify::{AccessedSubscript, OpenMode, UnifiedTypeInference},
 };
 
 /// Returns whether a trait method may only be called by compiler-generated HIR.
@@ -3367,7 +3367,14 @@ impl TypeInference {
                                         *arg
                                     } else {
                                         let argument = ArgumentId::from_index(argument);
-                                        let mode = self.open_mode(argument, data.name.1);
+                                        let subscript = AccessedSubscript {
+                                            ty: subscript_value_ty,
+                                            access: mode,
+                                        };
+                                        let receiver_of =
+                                            (argument == ArgumentId::RECEIVER).then_some(subscript);
+                                        let mode =
+                                            self.open_mode(argument, data.name.1, receiver_of);
                                         SubscriptArgType::uniform(arg.ty, mode)
                                     }
                                 })
@@ -3375,7 +3382,11 @@ impl TypeInference {
                             (subscript_args, subscript_ty.ret)
                         }
                         None => {
-                            let params = self.open_params(args.len(), data.name.1);
+                            let subscript = AccessedSubscript {
+                                ty: subscript_value_ty,
+                                access: mode,
+                            };
+                            let params = self.open_params(args.len(), data.name.1, Some(subscript));
                             let subscript_args = params.into_iter().map(From::from).collect();
                             (subscript_args, self.fresh_type_var_ty())
                         }
@@ -7115,7 +7126,8 @@ impl TypeInference {
             TypeKind::Function(fn_ty) if fn_ty.args.len() == args.len() => Some(fn_ty.args.clone()),
             _ => None,
         };
-        let args_tys = known_params.unwrap_or_else(|| self.open_params(args.len(), expr_span));
+        let args_tys =
+            known_params.unwrap_or_else(|| self.open_params(args.len(), expr_span, None));
         let modes = args_tys
             .iter()
             .map(|arg_ty| arg_ty.mut_ty)
@@ -7923,23 +7935,36 @@ impl TypeInference {
     /// The parameters of a callee whose type is not known where it is called with `count`
     /// arguments, at `call_span`: each has a type and a mode of its own, which solving types
     /// decides from what the callee turns out to be.
-    fn open_params(&mut self, count: usize, call_span: Location) -> Vec<FnArgType> {
+    fn open_params(
+        &mut self,
+        count: usize,
+        call_span: Location,
+        subscript: Option<AccessedSubscript>,
+    ) -> Vec<FnArgType> {
         (0..count)
             .map(|argument| {
-                let mode = self.open_mode(ArgumentId::from_index(argument), call_span);
+                let argument = ArgumentId::from_index(argument);
+                let receiver_of = subscript.filter(|_| argument == ArgumentId::RECEIVER);
+                let mode = self.open_mode(argument, call_span, receiver_of);
                 FnArgType::new(self.fresh_type_var_ty(), mode)
             })
             .collect()
     }
 
-    /// The open mode of the argument `argument` of the call at `call_span`, see
-    /// [`Self::open_modes`].
-    fn open_mode(&mut self, argument: ArgumentId, call_span: Location) -> MutType {
+    /// The open mode of the argument `argument` of the call at `call_span`, the receiver of
+    /// `receiver_of` if given, see [`Self::open_modes`].
+    fn open_mode(
+        &mut self,
+        argument: ArgumentId,
+        call_span: Location,
+        receiver_of: Option<AccessedSubscript>,
+    ) -> MutType {
         let mode = self.fresh_mut_var();
         self.open_modes.push(OpenMode {
             mode,
             call_span,
             argument,
+            receiver_of,
         });
         MutType::variable(mode)
     }

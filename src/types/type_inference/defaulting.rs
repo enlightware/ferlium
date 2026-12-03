@@ -1504,14 +1504,18 @@ impl UnifiedTypeInference {
             self.publish_type_bounds()?;
             let after: FxHashSet<_> = self.remaining_ty_constraints.iter().cloned().collect();
             // Publication is where solving has nothing left to do: a mode that nothing waiting
-            // can decide is by value from here, which can let more be solved.
+            // can decide has its default from here, which can let more be solved.
             if before == after {
-                if !self.default_eligible_modes()? {
+                let modes_were_open = self.has_open_modes();
+                if self.default_eligible_modes()? {
+                    // What waited for these modes is solved before anything more is published:
+                    // an application that they let answer can decide what publication would
+                    // force.
+                    self.resolve_remaining_constraints_to_fixed_point(trait_solver, arena)?;
+                } else if !modes_were_open {
                     return Ok(());
                 }
-                // What waited for these modes is solved before anything more is published: an
-                // application that they let answer can decide what publication would force.
-                self.resolve_remaining_constraints_to_fixed_point(trait_solver, arena)?;
+                // Else the last mode is known: what publication kept back for it is published.
             }
         }
     }
