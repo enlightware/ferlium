@@ -239,6 +239,42 @@ fn a_write_through_a_returned_place_changes_one_variable() {
     }
 }
 
+/// A variable is not given away to a call that also takes a place in it, returned by a subscript.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_variable_is_kept_for_a_call_that_also_takes_a_place_in_it() {
+    let mut session = TestSession::new();
+    session.session_mut().set_allow_experimental(true);
+    assert_val_eq!(
+        session.run(
+            r#"
+        #[inline(never)] fn pack(x: [[int]], row: [int]) -> ([[int]], int) { (x, row[0]) }
+        #[inline(never)] fn go(n: int) -> ([[int]], int) {
+            let a = [[n], [n]];
+            pack(a, a[0])
+        }
+        go(black_box(19)).1
+    "#
+        ),
+        int(19)
+    );
+    assert_val_eq!(
+        session.run(
+            r#"
+        struct Boxed { nums: [int] }
+        subscript items(x: &access Boxed) -> [int] { ref mut { x.nums } }
+        #[inline(never)] fn pack(x: Boxed, nums: [int]) -> (Boxed, int) { (x, nums[0]) }
+        #[inline(never)] fn go(n: int) -> (Boxed, int) {
+            let box = Boxed { nums: [n] };
+            pack(box, box->[items])
+        }
+        go(black_box(19)).1
+    "#
+        ),
+        int(19)
+    );
+}
+
 /// Keeps a place-lowering snapshot focused on the functions the test wrote.
 ///
 /// Indexing an array of a composite element type needs a concrete `Value` dictionary for that

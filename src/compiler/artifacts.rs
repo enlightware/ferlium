@@ -539,6 +539,13 @@ impl MirArtifacts {
             &mut specializations,
             module_id,
             env,
+            &|id| {
+                session
+                    .mir_artifacts_for(id.module, MirOptimization::Disabled)
+                    .map_or(AddressorSummary::UNKNOWN, |artifacts| {
+                        artifacts.addressor_summary(id.module, id.function)
+                    })
+            },
         );
 
         // Drop the copies nothing calls any more. After the owned-ABI variants above rather than

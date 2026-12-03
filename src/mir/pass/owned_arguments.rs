@@ -92,17 +92,40 @@ pub(crate) fn forward_owned_arguments(
     specializations: &mut Vec<Specialization>,
     module: ModuleId,
     env: ModuleEnv<'_>,
+    original_summary_of: &dyn Fn(FunctionId) -> AddressorSummary,
 ) {
+    // A specialization has the summary of its original.
+    let first_specialization = functions.len();
+    let originals = specializations
+        .iter()
+        .map(|specialization| specialization.original)
+        .collect::<Vec<_>>();
+    let summary_of = |id: FunctionId| {
+        let specialization = (id.module == module)
+            .then(|| id.function.as_index().checked_sub(first_specialization))
+            .flatten();
+        match specialization {
+            // A variant generated below takes ownership of arguments, which its original does not.
+            Some(index) => originals
+                .get(index)
+                .map_or(AddressorSummary::UNKNOWN, |original| {
+                    original_summary_of(*original)
+                }),
+            None => original_summary_of(id),
+        }
+    };
     // Inlining a forwarding thunk can expose the clone directly beside the aggregate that an
     // already-owned call consumes. Preserve the same ownership win even though there is no longer
     // a call boundary at the clone itself.
     for body in functions.iter_mut().flatten() {
-        if let Some(rewritten) = forward_clones_into_owned_invokes(body) {
+        if let Some(rewritten) = forward_clones_into_owned_invokes(body, &summary_of) {
             *body = rewritten;
         }
     }
     for specialization in specializations.iter_mut() {
-        if let Some(rewritten) = forward_clones_into_owned_invokes(&specialization.body) {
+        if let Some(rewritten) =
+            forward_clones_into_owned_invokes(&specialization.body, &summary_of)
+        {
             specialization.body = rewritten;
         }
     }
@@ -152,7 +175,7 @@ pub(crate) fn forward_owned_arguments(
             .map(|source| {
                 source
                     .as_ref()
-                    .and_then(|source| rewrite_caller(source.body, &mut factory))
+                    .and_then(|source| rewrite_caller(source.body, &mut factory, &summary_of))
             })
             .collect::<Vec<_>>();
         (rewritten, factory.generated_specializations)
@@ -176,12 +199,14 @@ pub(crate) fn forward_owned_arguments(
     // Caller rewriting above may itself have made the consuming invoke owned, so expose local
     // clone-to-move forwarding once more on the settled call graph.
     for body in functions.iter_mut().flatten() {
-        if let Some(rewritten) = forward_clones_into_owned_invokes(body) {
+        if let Some(rewritten) = forward_clones_into_owned_invokes(body, &summary_of) {
             *body = rewritten;
         }
     }
     for specialization in specializations.iter_mut() {
-        if let Some(rewritten) = forward_clones_into_owned_invokes(&specialization.body) {
+        if let Some(rewritten) =
+            forward_clones_into_owned_invokes(&specialization.body, &summary_of)
+        {
             specialization.body = rewritten;
         }
     }
@@ -228,58 +253,15 @@ pub(crate) fn forward_terminal_clones(
         return None;
     }
     let candidate_roots: FxHashSet<_> = candidates.iter().map(|(_, root)| *root).collect();
-    let provenance = PlaceOrigins::of(source, summary_of);
-    let roles = ValueRoles::derive(source);
-    // Reuse the terminal-cleanup proof with the shared provenance, including addressor referents.
-    let mut origins = FxHashMap::default();
-    for (_, operation) in all_operations(source) {
-        for operand in operation.operands.iter() {
-            if let mir::Value::Register(id) = operand
-                && let Some(origin) = provenance.origin_of(operand)
-                && let Root::Alloca(root) = origin.root
-                && candidate_roots.contains(&root)
-            {
-                origins.insert(*id, root);
-            }
-        }
-    }
+    let LocalAliases {
+        provenance,
+        origins,
+        escaped,
+    } = LocalAliases::of(source, &candidate_roots, summary_of);
     let aliased: FxHashSet<_> = origins
         .iter()
         .filter_map(|(alias, root)| (alias != root).then_some(*root))
         .collect();
-    let mut escaped = FxHashSet::default();
-    for (_, operation) in all_operations(source) {
-        for (position, operand) in operation.operands.iter().enumerate() {
-            if let Some(origin) = provenance.origin_of(operand)
-                && let Root::Alloca(root) = origin.root
-                && candidate_roots.contains(&root)
-                && !matches!(operation.kind, OperationKind::Move)
-                && clone_borrow::access(
-                    operation,
-                    position,
-                    &roles,
-                    source,
-                    &provenance,
-                    summary_of,
-                ) == clone_borrow::Access::Escape
-            {
-                escaped.insert(root);
-            }
-        }
-    }
-    for block in source.blocks() {
-        let terminator = source.block(block).terminator();
-        if !matches!(terminator.kind, TerminatorKind::Invoke { .. }) {
-            for operand in terminator.operands() {
-                if let Some(origin) = provenance.origin_of(operand)
-                    && let Root::Alloca(root) = origin.root
-                    && candidate_roots.contains(&root)
-                {
-                    escaped.insert(root);
-                }
-            }
-        }
-    }
     let sites = allocation_and_mark_sites(source);
     let dominance = OnceCell::new();
     let mut rewrites = Vec::new();
@@ -483,6 +465,78 @@ fn lifetime_ending_drops(
     (!drops.is_empty()).then_some(drops)
 }
 
+/// What names the storage of some local allocations.
+struct LocalAliases {
+    provenance: PlaceOrigins,
+    /// The allocation that each register points into, including a place that a call returned.
+    origins: FxHashMap<ValueId, ValueId>,
+    /// The allocations that something else may name too.
+    escaped: FxHashSet<ValueId>,
+}
+
+impl LocalAliases {
+    /// Follows the allocations in `roots` only.
+    fn of(
+        source: &Function,
+        roots: &FxHashSet<ValueId>,
+        summary_of: &dyn Fn(FunctionId) -> AddressorSummary,
+    ) -> Self {
+        let provenance = PlaceOrigins::of(source, summary_of);
+        let roles = ValueRoles::derive(source);
+        let root_of = |operand: &mir::Value| match provenance.origin_of(operand)?.root {
+            Root::Alloca(root) => roots.contains(&root).then_some(root),
+            _ => None,
+        };
+        let mut origins = FxHashMap::default();
+        let mut escaped = FxHashSet::default();
+        for (_, operation) in all_operations(source) {
+            for (position, operand) in operation.operands.iter().enumerate() {
+                let (mir::Value::Register(id), Some(root)) = (operand, root_of(operand)) else {
+                    continue;
+                };
+                origins.insert(*id, root);
+                if !matches!(operation.kind, OperationKind::Move)
+                    && clone_borrow::access(
+                        operation,
+                        position,
+                        &roles,
+                        source,
+                        &provenance,
+                        summary_of,
+                    ) == clone_borrow::Access::Escape
+                {
+                    escaped.insert(root);
+                }
+            }
+        }
+        for block in source.blocks() {
+            let terminator = source.block(block).terminator();
+            if !matches!(terminator.kind, TerminatorKind::Invoke { .. }) {
+                escaped.extend(terminator.operands().iter().filter_map(root_of));
+            }
+        }
+        Self {
+            provenance,
+            origins,
+            escaped,
+        }
+    }
+
+    /// Follows every local allocation.
+    fn of_all(source: &Function, summary_of: &dyn Fn(FunctionId) -> AddressorSummary) -> Self {
+        let roots = all_operations(source)
+            .filter(|(_, operation)| {
+                matches!(
+                    operation.kind,
+                    OperationKind::Alloca { .. } | OperationKind::RuntimeAlloc { .. }
+                )
+            })
+            .filter_map(|(_, operation)| operation.result_id())
+            .collect();
+        Self::of(source, &roots, summary_of)
+    }
+}
+
 /// Where each local allocation and stack mark is made.
 fn allocation_and_mark_sites(function: &Function) -> FxHashMap<ValueId, OperationSite> {
     let mut sites = FxHashMap::default();
@@ -506,17 +560,22 @@ fn allocation_and_mark_sites(function: &Function) -> FxHashMap<ValueId, Operatio
     sites
 }
 
-/// Syntactic admission only: a whole alloca source must also be dropped whole. Bodies without
-/// such a candidate never pay for provenance, roles or escape classification.
-fn terminal_clone_candidates(source: &Function) -> Vec<(Site, ValueId)> {
-    let dropped: FxHashSet<_> = all_operations(source)
+/// The registers that a `drop` names.
+fn dropped_registers(source: &Function) -> FxHashSet<ValueId> {
+    all_operations(source)
         .filter_map(
             |(_, operation)| match (&operation.kind, &operation.operands[..]) {
                 (OperationKind::Drop { .. }, [mir::Value::Register(root), ..]) => Some(*root),
                 _ => None,
             },
         )
-        .collect();
+        .collect()
+}
+
+/// Syntactic admission only: a whole alloca source must also be dropped whole. Bodies without
+/// such a candidate never pay for provenance, roles or escape classification.
+fn terminal_clone_candidates(source: &Function) -> Vec<(Site, ValueId)> {
+    let dropped = dropped_registers(source);
     if dropped.is_empty() {
         return Vec::new();
     }
@@ -554,11 +613,16 @@ fn terminal_clone_candidates(source: &Function) -> Vec<(Site, ValueId)> {
 /// This is the intraprocedural form of the ordinary caller/callee forwarding below. It appears
 /// after inlining a small forwarding thunk: the callee's clone now initializes a subfield in the
 /// caller, while the owned downstream call and the source's two cleanup drops remain explicit.
-fn forward_clones_into_owned_invokes(source: &Function) -> Option<Function> {
+fn forward_clones_into_owned_invokes(
+    source: &Function,
+    summary_of: &dyn Fn(FunctionId) -> AddressorSummary,
+) -> Option<Function> {
     if !may_forward_clones_into_owned_invokes(source) {
         return None;
     }
-    let origins = place_origins(source);
+    let LocalAliases {
+        origins, escaped, ..
+    } = LocalAliases::of_all(source, summary_of);
     let predecessors = predecessor_counts(source);
     let mut rewrites = Vec::new();
     let mut removed_drops = FxHashSet::default();
@@ -605,7 +669,7 @@ fn forward_clones_into_owned_invokes(source: &Function) -> Option<Function> {
                 source_root,
                 &origins,
             );
-            if !destination_is_consumed || later_use {
+            if !destination_is_consumed || later_use || escaped.contains(&source_root) {
                 continue;
             }
             let site = Site::Operation {
@@ -899,8 +963,17 @@ struct CallerRewrite {
     drops: Vec<Site>,
 }
 
-fn rewrite_caller(source: &Function, factory: &mut VariantFactory<'_>) -> Option<Function> {
-    let origins = place_origins(source);
+fn rewrite_caller(
+    source: &Function,
+    factory: &mut VariantFactory<'_>,
+    summary_of: &dyn Fn(FunctionId) -> AddressorSummary,
+) -> Option<Function> {
+    // Only a local that is dropped whole can be given away.
+    let dropped = dropped_registers(source);
+    if dropped.is_empty() {
+        return None;
+    }
+    let aliases = OnceCell::new();
     let predecessors = predecessor_counts(source);
     let call_sites = all_operations(source)
         .filter_map(|(site, operation)| {
@@ -938,14 +1011,21 @@ fn rewrite_caller(source: &Function, factory: &mut VariantFactory<'_>) -> Option
             let mir::Value::Register(root) = operand else {
                 continue;
             };
+            if !dropped.contains(root) {
+                continue;
+            }
+            let LocalAliases {
+                origins, escaped, ..
+            } = aliases.get_or_init(|| LocalAliases::of_all(source, summary_of));
             if origins.get(root) != Some(root)
+                || escaped.contains(root)
                 || operation.operands.iter().enumerate().any(|(index, other)| {
-                    index != operand_index && operand_root(other, &origins) == Some(*root)
+                    index != operand_index && operand_root(other, origins) == Some(*root)
                 })
             {
                 continue;
             }
-            let Some(drops) = terminal_drops(source, call, operand, *root, &origins, &predecessors)
+            let Some(drops) = terminal_drops(source, call, operand, *root, origins, &predecessors)
             else {
                 continue;
             };
@@ -1176,40 +1256,6 @@ fn sole_use(function: &Function, value: &mir::Value) -> Option<(Site, usize)> {
         }
     }
     found
-}
-
-fn place_origins(function: &Function) -> FxHashMap<ValueId, ValueId> {
-    let mut origins = FxHashMap::default();
-    for block in function.blocks() {
-        for operation in function.block(block).operations() {
-            let Some(result) = operation.result_id() else {
-                continue;
-            };
-            match &operation.kind {
-                OperationKind::Alloca { .. } | OperationKind::RuntimeAlloc { .. } => {
-                    origins.insert(result, result);
-                }
-                OperationKind::Subfield { .. }
-                | OperationKind::AddressOffset { .. }
-                | OperationKind::AddressOffsetPlace { .. } => {
-                    if let Some(root) = operand_root(&operation.operands[0], &origins) {
-                        origins.insert(result, root);
-                    }
-                }
-                OperationKind::Project { ty, .. } => {
-                    // A scoped accessor's exposed place is rooted in its receiver. Recording that
-                    // origin makes its eventual `end_project` (or any other later use) prevent us
-                    // from transferring the receiver while the projection is live.
-                    let visible_start = operation.operands.len() - ty.fn_ty.args.len();
-                    if let Some(root) = operand_root(&operation.operands[visible_start], &origins) {
-                        origins.insert(result, root);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    origins
 }
 
 fn operand_root(operand: &mir::Value, origins: &FxHashMap<ValueId, ValueId>) -> Option<ValueId> {
