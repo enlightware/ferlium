@@ -30,7 +30,8 @@ use crate::{
     format::FormatWith,
     hir::{
         self, CallArgument, DrivenArgument, DrivenCallId, FieldAccess as HirFieldAccess, LoopId,
-        NodeArena, NodeId, NodeKind, Project as HirProject, StoreLocal, Variant as HirVariant,
+        NodeArena, NodeId, NodeKind, Project as HirProject, StaticCallee, StoreLocal,
+        SubscriptMemberCallee, SubscriptMemberFunction, Variant as HirVariant,
         addressor_place_base_argument_index,
         borrow_checker::{BorrowContext, argument_snapshots},
         function::{ArgConvention, CallableDefinition, arg_conventions_for_args},
@@ -44,8 +45,9 @@ use crate::{
         DeferredLocalStorage, FunctionId, LocalAssignmentMode, LocalDecl, LocalDeclId,
         LocalFunctionId, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody, PendingLocalClone,
         PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex,
-        ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMember,
-        SubscriptMemberKind, TraitId, TypeDefId, TypeDefLookupResult, YieldProvenance, id::Id,
+        ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMemberKind,
+        TraitId, TypeDefId, TypeDefLookupResult, YieldProvenance, id::Id,
+        subscript_result_convention,
     },
     parser::location::Location,
     std::{
@@ -70,7 +72,7 @@ use crate::{
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, TypeMapper},
         type_scheme::{ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
-        typing_env::{LoopFrame, OpenSlide, TypingEnv},
+        typing_env::{LoopFrame, OpenSlide, SlideFailure, TypingEnv},
     },
 };
 
@@ -493,6 +495,26 @@ type SubscriptAccessBuilder<'a> = Box<
         + 'a,
 >;
 
+/// The call that an access makes through a subscript: its type, and how it gives its result.
+struct SubscriptAccessCallType {
+    fn_ty: FnType,
+    result_convention: CallResultConvention,
+    provenance: YieldProvenance,
+    /// Whether what runs after the member yielded may fail, as far as is known here.
+    slide_failure: SlideFailure,
+}
+
+/// The call of the member of a subscript named at an access, before its arguments.
+struct SubscriptMemberCall {
+    callee: SubscriptMemberCallee,
+    call_ty: SubscriptAccessCallType,
+    inst_data: hir::FnInstData,
+    function_path: Option<ast::Path>,
+    function_span: Location,
+    argument_names: Vec<Ustr>,
+    argument_name_hint_policy: UnnamedArg,
+}
+
 /// Inferred accessor call data for a named subscript projection.
 struct NamedSubscriptCall {
     node: NodeId,
@@ -501,7 +523,7 @@ struct NamedSubscriptCall {
     provenance: YieldProvenance,
     /// Whether what runs after the accessor yielded may fail, as far as is known here: whether
     /// its member may. What the accessor evaluates before calling it does not count.
-    slide_may_fail: bool,
+    slide_failure: SlideFailure,
 }
 
 /// Prepared named subscript accessor, or the pre-yield divergence that prevents one.
@@ -893,9 +915,15 @@ impl TypeInference {
 
     pub(crate) fn own_constraints_since(&mut self, start: usize, owner: LocalFunctionId) {
         for constraint in &mut self.ty_constraints[start..] {
-            // The two requirements of an access whose mode is not known are one use.
+            // The two requirements of an access whose mode is not known are one use, which
+            // one of them tells if the other requires nothing.
             let constraint = match constraint {
-                TypeConstraint::ByMode { by_value, .. } => &mut **by_value,
+                TypeConstraint::ByMode {
+                    by_value, mutable, ..
+                } => match **by_value {
+                    TypeConstraint::Holds => &mut **mutable,
+                    _ => &mut **by_value,
+                },
                 constraint => constraint,
             };
             if let TypeConstraint::Pub(constraint) = constraint {
@@ -2246,6 +2274,7 @@ impl TypeInference {
                     array_expr_mut,
                     sp(data.array),
                     data.index,
+                    MutType::constant(),
                     expr_span,
                     AccessChainUse::Ordinary,
                 )?;
@@ -2654,6 +2683,7 @@ impl TypeInference {
         array_expr_mut: MutType,
         array_span: Location,
         index: DExprId,
+        mode: MutType,
         expr_span: Location,
         chain_use: AccessChainUse,
     ) -> Result<(NodeId, Type, MutType), InternalCompilationError> {
@@ -2663,6 +2693,7 @@ impl TypeInference {
             array_expr_mut,
             array_span,
             index,
+            mode,
             expr_span,
             chain_use,
         )?;
@@ -2679,6 +2710,7 @@ impl TypeInference {
         array_expr_mut: MutType,
         array_span: Location,
         index: DExprId,
+        mode: MutType,
         expr_span: Location,
         chain_use: AccessChainUse,
     ) -> Result<(hir::Node, MutType), InternalCompilationError> {
@@ -2748,27 +2780,16 @@ impl TypeInference {
             return Ok((env.ir_arena[node].clone(), MutType::constant()));
         }
 
-        let (path, (definition, function, _module_id, runtime_arg_passing)) = {
-            let (
-                path,
-                (_subscript, member, (definition, function, module_id, runtime_arg_passing)),
-            ) = env.get_std_subscript_member(ustr("array_index"), false, expr_span)?;
-            // `array_index` is currently declared as one shared `ref mut`
-            // member, so selecting the ref slot still yields the mutable
-            // addressor place when the array expression itself is mutable.
-            let _provenance = member.provenance;
-            debug_assert_eq!(_provenance, YieldProvenance::AddressorPlace);
-            (
-                path,
-                (definition.clone(), function, module_id, runtime_arg_passing),
-            )
-        };
-        let (inst_fn_ty, inst_data, _subst) =
-            definition
-                .ty_scheme
-                .instantiate_with_fresh_vars(self, expr_span, None, env.module_env);
+        let (path, subscript_id, definition) =
+            env.get_std_subscript(ustr("array_index"), expr_span);
+        let name = (ustr("array_index"), expr_span);
+        let (callee, call_ty, inst_data) =
+            self.subscript_member_call_type(env, subscript_id, &definition, mode, name, 2)?;
+        debug_assert!(callee.members.iter().flatten().all(|member| {
+            member.result_convention == SubscriptResultConvention::AddressorPlace
+        }));
         self.add_same_type_with_sub_effects_constraint(
-            inst_fn_ty.ret,
+            call_ty.fn_ty.ret,
             expr_span,
             element_ty,
             expr_span,
@@ -2777,63 +2798,24 @@ impl TypeInference {
             &effect(PrimitiveEffect::Fallible),
             &array_effects,
             &index_effects,
-            &inst_fn_ty.effects,
+            &call_ty.fn_ty.effects,
         ]);
-        let mut argument_values = vec![array_node_id, index_node_id];
-        let visible_arg_passing = visible_arg_passing_from_runtime(
-            runtime_arg_passing.as_deref(),
-            &inst_data,
-            argument_values.len(),
-        );
-        let temp_start_index = env.cur_locals.len();
-        let prepared_arguments = self.prepare_call_arguments(
+        let call = self.build_subscript_member_call(
             env,
-            &mut argument_values,
-            &inst_fn_ty.args,
-            &definition.ty_scheme.ty.args,
-            definition.result_convention.returns_place(),
+            SubscriptMemberCall {
+                callee,
+                call_ty,
+                inst_data,
+                function_path: Some(path),
+                function_span: expr_span,
+                argument_names: vec![ustr("array"), ustr("index")],
+                argument_name_hint_policy: UnnamedArg::All,
+            },
+            vec![array_node_id, index_node_id],
+            combined_effects,
             expr_span,
-            visible_arg_passing,
         );
-        let call = NodeKind::StaticApply(b(hir::StaticApplication {
-            function,
-            function_path: Some(path),
-            function_span: expr_span,
-            extra_arguments: Vec::new(),
-            arguments: prepared_arguments,
-            argument_names: vec![ustr("array"), ustr("index")],
-            argument_name_hint_policy: UnnamedArg::All,
-            ty: CallImplType::new(inst_fn_ty, definition.result_convention),
-            inst_data,
-        }));
-        let call = hir::Node::new(call, element_ty, combined_effects.clone(), expr_span);
-        let node = self.wrap_call_with_temp_drops(env, temp_start_index, call);
-        Ok((
-            hir::Node::new(node, element_ty, combined_effects, expr_span),
-            array_expr_mut,
-        ))
-    }
-
-    fn named_subscript_member(
-        &self,
-        env: &TypingEnv,
-        data: &ast::NamedSubscriptData<Desugared>,
-        mode: SubscriptMemberKind,
-    ) -> Result<SubscriptMember, InternalCompilationError> {
-        let Some(subscript) = env.module_env.current.get_subscript(data.name.0) else {
-            return Err(internal_compilation_error!(InvalidSubscriptUse {
-                name: data.name.0,
-                kind: InvalidSubscriptUseKind::UnknownSubscript,
-                span: data.name.1,
-            }));
-        };
-        let member = match mode {
-            SubscriptMemberKind::Ref => subscript.ref_member.as_ref(),
-            SubscriptMemberKind::Mut => subscript.mut_member.as_ref(),
-        };
-        member
-            .cloned()
-            .ok_or_else(|| Self::missing_subscript_member_error(data.name, mode))
+        Ok((env.ir_arena[call.node].clone(), array_expr_mut))
     }
 
     fn missing_subscript_member_error(
@@ -2893,18 +2875,37 @@ impl TypeInference {
         self.find_explicit_projection_subscript(env, key, true)
     }
 
-    /// Whether a member of `subscript` may fail, as far as its signature tells.
-    fn declared_subscript_may_fail(&self, env: &TypingEnv, subscript: SubscriptId) -> bool {
+    /// Whether the slide of each member of `subscript` may fail, as far as its signature tells.
+    fn declared_subscript_slide_failure(
+        &self,
+        env: &TypingEnv,
+        subscript: SubscriptId,
+    ) -> SlideFailure {
         let owner = env.subscript_owner_module(subscript);
-        let scheme = owner
+        owner
             .get_subscript_by_id(subscript.subscript)
-            .and_then(|subscript| subscript.type_scheme(owner));
-        scheme.is_none_or(|scheme| {
-            [&scheme.ty.ref_member, &scheme.ty.mut_member]
-                .into_iter()
-                .flatten()
-                .any(|member| !member.effects.cannot_fail())
-        })
+            .and_then(|subscript| subscript.type_scheme(owner))
+            .map_or(SlideFailure::uniform(true), |scheme| {
+                Self::slide_failure_of_members(&scheme.ty)
+            })
+    }
+
+    /// Whether the slide of each member of a subscript of type `subscript` may fail, as far as
+    /// the type tells. An access takes no member that the type lacks.
+    fn slide_failure_of_members(subscript: &SubscriptType) -> SlideFailure {
+        let may_fail = |member: &Option<SubscriptMemberType>| {
+            member.as_ref().is_some_and(Self::member_slide_may_fail)
+        };
+        SlideFailure {
+            by_value: may_fail(&subscript.ref_member),
+            mutable: may_fail(&subscript.mut_member),
+        }
+    }
+
+    /// Whether what runs after `member` yielded may fail. A member that returns a place yields
+    /// nothing: what can fail in it runs before the place is given.
+    fn member_slide_may_fail(member: &SubscriptMemberType) -> bool {
+        member.result_convention.requires_yield_driver() && !member.effects.cannot_fail()
     }
 
     fn is_access_chain_expr(expr: &ExprKind<Desugared>) -> bool {
@@ -3028,22 +3029,15 @@ impl TypeInference {
         then: SubscriptAccessBuilder<'_>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         Self::ensure_named_subscript_access_allowed(env, data.name.0, expr_span)?;
-        // A local that holds a subscript, or a subscript named here of which the member to
-        // take is not known yet, is used as a value.
-        let value = match env.get_variable_id(data.name.0.as_ref()) {
-            Some(local_id) => {
-                let ty = env.all_locals[local_id.as_index()].ty;
-                Some(env.ir_arena.alloc(hir::Node::new(
-                    NodeKind::LoadLocal(hir::LoadLocal { id: local_id }),
-                    ty,
-                    no_effects(),
-                    data.name.1,
-                )))
-            }
-            None if mode.is_variable() => Some(self.named_subscript_value(env, data.name)?),
-            None => None,
-        };
-        if let Some(subscript_node) = value {
+        // A local that holds a subscript is used as a value.
+        if let Some(local_id) = env.get_variable_id(data.name.0.as_ref()) {
+            let ty = env.all_locals[local_id.as_index()].ty;
+            let subscript_node = env.ir_arena.alloc(hir::Node::new(
+                NodeKind::LoadLocal(hir::LoadLocal { id: local_id }),
+                ty,
+                no_effects(),
+                data.name.1,
+            ));
             return self.infer_subscript_value_accessor_call(
                 env,
                 subscript_node,
@@ -3055,68 +3049,48 @@ impl TypeInference {
                 then,
             );
         }
-        let mode = SubscriptMemberKind::for_access(mode)
-            .expect("a subscript whose access is not known is used as a value");
-        let member = self.named_subscript_member(env, data, mode)?;
-        let function_data = env
-            .module_env
-            .current
-            .get_function_by_id(member.function)
-            .expect("subscript member function should exist");
-        let definition = function_data.definition.clone();
-        let runtime_arg_passing = function_data
-            .code
-            .runtime_argument_passing()
-            .map(<[_]>::to_vec);
-        let args = Self::named_subscript_args(data);
-        if definition.ty_scheme.ty.args.len() != args.len() {
-            return Err(internal_compilation_error!(WrongNumberOfArguments {
-                expected: definition.ty_scheme.ty.args.len(),
-                expected_span: data.name.1,
-                got: args.len(),
-                got_span: Location::fuse(args.iter().map(|arg| env.ast_arena[*arg].span))
-                    .unwrap_or(expr_span),
+        let path = ast::Path::new(vec![data.name]);
+        let Some((definition, subscript_id)) = env
+            .get_subscript(&path)?
+            .map(|(definition, subscript_id, _)| (definition.clone(), subscript_id))
+        else {
+            return Err(internal_compilation_error!(InvalidSubscriptUse {
+                name: data.name.0,
+                kind: InvalidSubscriptUseKind::UnknownSubscript,
+                span: data.name.1,
             }));
-        }
-
-        let (inst_fn_ty, mut inst_data, subst) = definition.ty_scheme.instantiate_with_fresh_vars(
-            self,
-            data.name.1,
-            None,
-            env.module_env,
-        );
-        if self.share_group_type_instance(
-            FunctionId::new(env.current_module_id(), member.function),
-            &definition.ty_scheme.ty_quantifiers,
-            &subst,
-            &inst_fn_ty,
-            data.name.1,
-        ) {
-            inst_data = hir::FnInstData::none();
-        }
-        let member_effects = inst_fn_ty.effects.clone();
-        let arg_tys = inst_fn_ty.args.clone();
-        // A member that returns a place roots it in the receiver.
-        let rooted_receiver = definition.result_convention.returns_place();
+        };
+        let args = Self::named_subscript_args(data);
+        let (callee, call_ty, inst_data) = self.subscript_member_call_type(
+            env,
+            subscript_id,
+            &definition,
+            mode,
+            data.name,
+            args.len(),
+        )?;
+        Self::check_subscript_argument_count(env, &call_ty.fn_ty, &args, data.name, expr_span)?;
+        let argument_names = definition.argument_names(env.subscript_owner_module(subscript_id));
+        let arg_tys = call_ty.fn_ty.args.clone();
         self.with_named_subscript_args(
             env,
             &args,
             &arg_tys,
             receiver,
             None,
-            rooted_receiver,
+            callee.may_return_place(),
             chain_use,
             data.name.1,
             expr_span,
             Box::new(
-                move |this, env, _, (mut args_node_ids, args_effects, args_diverge)| {
+                move |this, env, _, (args_node_ids, args_effects, args_diverge)| {
                     if args_diverge {
                         if chain_use.prepares_assignment() {
                             let node = this.prepare_diverging_assignment_arguments(
                                 env,
                                 None,
                                 &args_node_ids,
-                                &inst_fn_ty.args,
+                                &call_ty.fn_ty.args,
                                 expr_span,
                             );
                             return then(
@@ -3135,55 +3109,141 @@ impl TypeInference {
                             PreparedNamedSubscriptAccessor::DivergedBeforeYield(node),
                         );
                     }
-
-                    let ret_ty = inst_fn_ty.ret;
                     let combined_effects =
-                        this.make_dependent_effect([&args_effects, &member_effects]);
-                    let visible_arg_passing = visible_arg_passing_from_runtime(
-                        runtime_arg_passing.as_deref(),
-                        &inst_data,
-                        args_node_ids.len(),
-                    );
-                    let temp_start_index = env.cur_locals.len();
-                    let prepared_arguments = this.prepare_call_arguments(
+                        this.make_dependent_effect([&args_effects, &call_ty.fn_ty.effects]);
+                    let accessor = this.build_subscript_member_call(
                         env,
-                        &mut args_node_ids,
-                        &inst_fn_ty.args,
-                        &definition.ty_scheme.ty.args,
-                        definition.result_convention.returns_place(),
+                        SubscriptMemberCall {
+                            callee,
+                            call_ty,
+                            inst_data,
+                            function_path: None,
+                            function_span: data.name.1,
+                            argument_names,
+                            argument_name_hint_policy: UnnamedArg::None,
+                        },
+                        args_node_ids,
+                        combined_effects,
                         expr_span,
-                        visible_arg_passing,
                     );
-                    let call = NodeKind::StaticApply(b(hir::StaticApplication {
-                        function: FunctionId::new(env.current_module_id(), member.function),
-                        function_path: None,
-                        function_span: data.name.1,
-                        extra_arguments: Vec::new(),
-                        arguments: prepared_arguments,
-                        argument_names: definition.arg_names.clone(),
-                        argument_name_hint_policy: UnnamedArg::None,
-                        ty: CallImplType::new(inst_fn_ty, definition.result_convention),
-                        inst_data,
-                    }));
-                    let call = hir::Node::new(call, ret_ty, combined_effects.clone(), expr_span);
-                    let node = this.wrap_call_with_temp_drops(env, temp_start_index, call);
-                    let node = env.ir_arena.alloc(hir::Node::new(
-                        node,
-                        ret_ty,
-                        combined_effects.clone(),
-                        expr_span,
-                    ));
-                    let accessor = NamedSubscriptCall {
-                        node,
-                        ty: ret_ty,
-                        effects: combined_effects,
-                        provenance: member.provenance,
-                        slide_may_fail: !member_effects.cannot_fail(),
-                    };
                     then(this, env, PreparedNamedSubscriptAccessor::Ready(accessor))
                 },
             ),
         )
+    }
+
+    /// The call of the member that the access `mode` takes of the subscript `subscript_id`,
+    /// `definition`, named at the access, with `arg_count` arguments. Its members share their
+    /// signature, so the call has the instantiation of the subscript whichever member it takes.
+    fn subscript_member_call_type(
+        &mut self,
+        env: &mut TypingEnv,
+        subscript_id: SubscriptId,
+        definition: &SubscriptDefinition,
+        mode: MutType,
+        name: UstrSpan,
+        arg_count: usize,
+    ) -> Result<
+        (
+            SubscriptMemberCallee,
+            SubscriptAccessCallType,
+            hir::FnInstData,
+        ),
+        InternalCompilationError,
+    > {
+        let owner = env.subscript_owner_module(subscript_id);
+        let (subscript_ty, inst_data, _subst) = definition
+            .type_scheme(owner)
+            .expect("named subscript signature should be resolved before use")
+            .instantiate_with_fresh_vars(self, name.1, None, env.module_env);
+        let members = [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut].map(|kind| {
+            definition
+                .member(kind)
+                .map(|member| SubscriptMemberFunction {
+                    function: FunctionId::new(subscript_id.module, member.function),
+                    result_convention: subscript_result_convention(member.provenance),
+                })
+        });
+        let callee = SubscriptMemberCallee {
+            access: mode,
+            members,
+        };
+        let call_ty = self.subscript_access_call_type(
+            Type::subscript_type(subscript_ty.clone()),
+            Some(subscript_ty.clone()),
+            mode,
+            name,
+            arg_count,
+        )?;
+        // The call refers to each member that it may take.
+        match SubscriptMemberKind::for_access(mode).and_then(|kind| callee.member(kind)) {
+            Some(member) => {
+                self.record_group_member_reference(
+                    subscript_id,
+                    member.function,
+                    &call_ty.fn_ty,
+                    name.1,
+                );
+            }
+            None => self.record_group_subscript_reference(subscript_id, &subscript_ty, name.1),
+        }
+        // A reference inside the group records no instantiation: elaboration gives it the one of
+        // the member that it calls.
+        let inst_data = if self.group_subscripts.contains_key(&subscript_id) {
+            hir::FnInstData::none()
+        } else {
+            inst_data
+        };
+        Ok((callee, call_ty, inst_data))
+    }
+
+    /// Builds the call of the member of a subscript named at an access, with `args` prepared as
+    /// the arguments of an access through a value are: how the member that it takes passes the
+    /// arguments that it takes by access is known with that member, once types are solved.
+    fn build_subscript_member_call(
+        &mut self,
+        env: &mut TypingEnv,
+        call: SubscriptMemberCall,
+        mut args: Vec<NodeId>,
+        combined_effects: EffType,
+        expr_span: Location,
+    ) -> NamedSubscriptCall {
+        let SubscriptAccessCallType {
+            fn_ty,
+            result_convention,
+            provenance,
+            slide_failure,
+        } = call.call_ty;
+        let ret_ty = fn_ty.ret;
+        let temp_start_index = env.cur_locals.len();
+        let arguments =
+            self.prepare_value_call_arguments(env, &mut args, &fn_ty.args, &fn_ty.args, expr_span);
+        let node = NodeKind::StaticApply(b(hir::StaticApplication {
+            function: StaticCallee::SubscriptMember(call.callee),
+            function_path: call.function_path,
+            function_span: call.function_span,
+            extra_arguments: Vec::new(),
+            arguments,
+            argument_names: call.argument_names,
+            argument_name_hint_policy: call.argument_name_hint_policy,
+            ty: CallImplType::new(fn_ty, result_convention),
+            inst_data: call.inst_data,
+        }));
+        let node = hir::Node::new(node, ret_ty, combined_effects.clone(), expr_span);
+        let node = self.wrap_call_with_temp_drops(env, temp_start_index, node);
+        let node = env.ir_arena.alloc(hir::Node::new(
+            node,
+            ret_ty,
+            combined_effects.clone(),
+            expr_span,
+        ));
+        NamedSubscriptCall {
+            node,
+            ty: ret_ty,
+            effects: combined_effects,
+            provenance,
+            slide_failure,
+        }
     }
 
     /// Replaces by a fresh variable each part of `ty` that a value of another type can fit:
@@ -3236,29 +3296,6 @@ impl TypeInference {
         }
     }
 
-    /// The subscript `name` of the current module, as a value.
-    fn named_subscript_value(
-        &mut self,
-        env: &mut TypingEnv,
-        name: UstrSpan,
-    ) -> Result<NodeId, InternalCompilationError> {
-        let path = ast::Path::new(vec![name]);
-        let Some((subscript, subscript_id)) = env
-            .get_subscript(&path)?
-            .map(|(subscript, subscript_id, _)| (subscript.clone(), subscript_id))
-        else {
-            return Err(internal_compilation_error!(InvalidSubscriptUse {
-                name: name.0,
-                kind: InvalidSubscriptUseKind::UnknownSubscript,
-                span: name.1,
-            }));
-        };
-        let (kind, ty) = self.get_subscript_node(env, &subscript, subscript_id, path, name.1);
-        Ok(env
-            .ir_arena
-            .alloc(hir::Node::new(kind, ty, no_effects(), name.1)))
-    }
-
     /// The node that gives the subscript `subscript_id` as a value, and its type.
     fn get_subscript_node(
         &mut self,
@@ -3282,6 +3319,172 @@ impl TypeInference {
         (node, Type::subscript_type(subscript_ty))
     }
 
+    /// The call that the access `mode` makes through a subscript of type `subscript_ty`, which
+    /// is `known_ty` if that is known, with `arg_count` arguments.
+    ///
+    /// The type of the subscript tells its member if the access is known. If it is not, the use
+    /// asks the subscript to have the member that the access takes, which solving types decides:
+    /// an argument that the members take differently has an open mode, which that member
+    /// decides, and the effects are those of that member.
+    fn subscript_access_call_type(
+        &mut self,
+        subscript_ty: Type,
+        known_ty: Option<SubscriptType>,
+        mode: MutType,
+        name: UstrSpan,
+        arg_count: usize,
+    ) -> Result<SubscriptAccessCallType, InternalCompilationError> {
+        let member_kind = SubscriptMemberKind::for_access(mode);
+        if let (Some(subscript), Some(member_kind)) = (&known_ty, member_kind) {
+            // The type tells the member, and how it gives its result.
+            let member = Self::select_subscript_member_type(subscript, member_kind, name)?;
+            let convention = member.result_convention;
+            return Ok(SubscriptAccessCallType {
+                fn_ty: FnType::new(
+                    subscript.member_args(member_kind),
+                    subscript.ret,
+                    member.effects.clone(),
+                ),
+                result_convention: CallResultConvention::Subscript(convention),
+                provenance: YieldProvenance::from(convention),
+                slide_failure: SlideFailure::uniform(Self::member_slide_may_fail(member)),
+            });
+        }
+        // A value of known type tells which members it has, and how they give their result. A
+        // use takes a member of a subscript of unknown type as one that yields, which any member
+        // satisfies, until that member is known.
+        let declared = |kind| {
+            known_ty.as_ref().is_none_or(|subscript| {
+                Self::select_subscript_member_type(subscript, kind, name).is_ok()
+            })
+        };
+        let declared =
+            [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut].map(|kind| (kind, declared(kind)));
+        let (subscript_args, ret, convention, members_failure) = match known_ty {
+            Some(subscript) => {
+                // An argument that the members of a known type take differently has an open
+                // mode, which the member that the access takes decides.
+                let subscript_args = subscript
+                    .args
+                    .iter()
+                    .enumerate()
+                    .map(|(argument, arg)| {
+                        if arg.ref_mut_ty == arg.mut_mut_ty {
+                            *arg
+                        } else {
+                            let argument = ArgumentId::from_index(argument);
+                            let accessed = AccessedSubscript {
+                                ty: subscript_ty,
+                                access: mode,
+                            };
+                            let receiver_of =
+                                (argument == ArgumentId::RECEIVER).then_some(accessed);
+                            let mode = self.open_mode(argument, name.1, receiver_of);
+                            SubscriptArgType::uniform(arg.ty, mode)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let members = [&subscript.ref_member, &subscript.mut_member]
+                    .into_iter()
+                    .flatten();
+                let convention = members
+                    .map(|member| member.result_convention)
+                    .reduce(|first, second| {
+                        if first == second {
+                            first
+                        } else {
+                            SubscriptResultConvention::YieldedOnce
+                        }
+                    })
+                    .unwrap_or(SubscriptResultConvention::YieldedOnce);
+                let failure = Self::slide_failure_of_members(&subscript);
+                (subscript_args, subscript.ret, convention, Some(failure))
+            }
+            // A subscript of unknown type takes each argument, its receiver too, by value
+            // unless something requires it mutable, which solving types decides.
+            None => {
+                let accessed = AccessedSubscript {
+                    ty: subscript_ty,
+                    access: mode,
+                };
+                let params = self.open_params(arg_count, name.1, Some(accessed));
+                let subscript_args = params.into_iter().map(From::from).collect();
+                (
+                    subscript_args,
+                    self.fresh_type_var_ty(),
+                    SubscriptResultConvention::YieldedOnce,
+                    None,
+                )
+            }
+        };
+        // Both members take each argument alike here.
+        let params = subscript_args
+            .iter()
+            .map(|arg| arg.member(SubscriptMemberKind::Ref))
+            .collect();
+        let member_effects = self.fresh_effect_var_ty();
+        let member = SubscriptMemberType::new(member_effects.clone(), convention);
+        let [by_value, mutable] = declared.map(|(kind, declared)| {
+            if !declared {
+                return TypeConstraint::Fail(Self::missing_subscript_member_error(name, kind));
+            }
+            let (ref_member, mut_member) = match kind {
+                SubscriptMemberKind::Ref => (Some(member.clone()), None),
+                SubscriptMemberKind::Mut => (None, Some(member.clone())),
+            };
+            TypeConstraint::SubType {
+                current: subscript_ty,
+                current_span: name.1,
+                expected: Type::subscript_type(SubscriptType::new(
+                    subscript_args.clone(),
+                    ret,
+                    ref_member,
+                    mut_member,
+                )),
+                expected_span: name.1,
+            }
+        });
+        self.ty_constraints.push(match member_kind {
+            Some(SubscriptMemberKind::Ref) => by_value,
+            Some(SubscriptMemberKind::Mut) => mutable,
+            None => TypeConstraint::ByMode {
+                mode,
+                by_value: b(by_value),
+                mutable: b(mutable),
+            },
+        });
+        // The effects of the member to take are a variable until that member is known, but
+        // those of each member of a known type are known.
+        let slide_failure =
+            members_failure.unwrap_or_else(|| SlideFailure::uniform(!member_effects.cannot_fail()));
+        Ok(SubscriptAccessCallType {
+            fn_ty: FnType::new(params, ret, member_effects),
+            result_convention: CallResultConvention::Subscript(convention),
+            provenance: YieldProvenance::from(convention),
+            slide_failure,
+        })
+    }
+
+    /// Checks that an access passes `args` to a subscript whose member has the type `fn_ty`.
+    fn check_subscript_argument_count(
+        env: &TypingEnv,
+        fn_ty: &FnType,
+        args: &[DExprId],
+        name: UstrSpan,
+        expr_span: Location,
+    ) -> Result<(), InternalCompilationError> {
+        if fn_ty.args.len() == args.len() {
+            return Ok(());
+        }
+        Err(internal_compilation_error!(WrongNumberOfArguments {
+            expected: fn_ty.args.len(),
+            expected_span: name.1,
+            got: args.len(),
+            got_span: Location::fuse(args.iter().map(|arg| env.ast_arena[*arg].span))
+                .unwrap_or(expr_span),
+        }))
+    }
+
     /// Infers the access through the subscript value `subscript_node`.
     ///
     /// Keep this path aligned with `infer_named_subscript_accessor_call`: both prepare the
@@ -3301,7 +3504,6 @@ impl TypeInference {
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         let subscript_value_ty = env.ir_arena[subscript_node].ty;
         let args = Self::named_subscript_args(data);
-        let member_kind = SubscriptMemberKind::for_access(mode);
         let known_ty = match &*subscript_value_ty.data() {
             TypeKind::Subscript(subscript_ty) => Some((**subscript_ty).clone()),
             TypeKind::Variable(_) => None,
@@ -3313,144 +3515,21 @@ impl TypeInference {
                 }));
             }
         };
-        // The effects of a subscript of known type are known whatever member the access takes.
-        let members_may_fail = known_ty.as_ref().map(|subscript_ty| {
-            [&subscript_ty.ref_member, &subscript_ty.mut_member]
-                .into_iter()
-                .flatten()
-                .any(|member| !member.effects.cannot_fail())
-        });
-        let (params, ret, member_effects, result_convention, provenance) =
-            match (known_ty, member_kind) {
-                // The type tells the member, and how it gives its result.
-                (Some(subscript_ty), Some(member_kind)) => {
-                    let member_ty =
-                        Self::select_subscript_member_type(&subscript_ty, member_kind, data.name)?;
-                    let provenance = match member_ty.result_convention {
-                        SubscriptResultConvention::YieldedOnce => YieldProvenance::YieldedOnce,
-                        SubscriptResultConvention::AddressorPlace => {
-                            YieldProvenance::AddressorPlace
-                        }
-                    };
-                    (
-                        subscript_ty.member_args(member_kind),
-                        subscript_ty.ret,
-                        member_ty.effects.clone(),
-                        CallResultConvention::Subscript(member_ty.result_convention),
-                        provenance,
-                    )
-                }
-                // The use asks the value to be a subscript with the member that it takes, and
-                // takes that member as one that yields, which any member satisfies. A
-                // subscript of unknown type takes each argument, its receiver too, by value
-                // unless something requires it mutable, which solving types decides.
-                (known_ty, _) => {
-                    // A value of known type tells which members it has.
-                    let declared = |kind| {
-                        known_ty.as_ref().is_none_or(|subscript_ty| {
-                            Self::select_subscript_member_type(subscript_ty, kind, data.name)
-                                .is_ok()
-                        })
-                    };
-                    let declared = [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut]
-                        .map(|kind| (kind, declared(kind)));
-                    // An argument that the members of a known type take differently has an
-                    // open mode, which the member that the access takes decides.
-                    let (subscript_args, ret) = match known_ty {
-                        Some(subscript_ty) => {
-                            let subscript_args = subscript_ty
-                                .args
-                                .iter()
-                                .enumerate()
-                                .map(|(argument, arg)| {
-                                    if arg.ref_mut_ty == arg.mut_mut_ty {
-                                        *arg
-                                    } else {
-                                        let argument = ArgumentId::from_index(argument);
-                                        let subscript = AccessedSubscript {
-                                            ty: subscript_value_ty,
-                                            access: mode,
-                                        };
-                                        let receiver_of =
-                                            (argument == ArgumentId::RECEIVER).then_some(subscript);
-                                        let mode =
-                                            self.open_mode(argument, data.name.1, receiver_of);
-                                        SubscriptArgType::uniform(arg.ty, mode)
-                                    }
-                                })
-                                .collect::<Vec<_>>();
-                            (subscript_args, subscript_ty.ret)
-                        }
-                        None => {
-                            let subscript = AccessedSubscript {
-                                ty: subscript_value_ty,
-                                access: mode,
-                            };
-                            let params = self.open_params(args.len(), data.name.1, Some(subscript));
-                            let subscript_args = params.into_iter().map(From::from).collect();
-                            (subscript_args, self.fresh_type_var_ty())
-                        }
-                    };
-                    // Both members take each argument alike here.
-                    let params = subscript_args
-                        .iter()
-                        .map(|arg| arg.member(SubscriptMemberKind::Ref))
-                        .collect();
-                    let member_effects = self.fresh_effect_var_ty();
-                    let member = SubscriptMemberType::new(
-                        member_effects.clone(),
-                        SubscriptResultConvention::YieldedOnce,
-                    );
-                    let [by_value, mutable] = declared.map(|(kind, declared)| {
-                        if !declared {
-                            return TypeConstraint::Fail(Self::missing_subscript_member_error(
-                                data.name, kind,
-                            ));
-                        }
-                        let (ref_member, mut_member) = match kind {
-                            SubscriptMemberKind::Ref => (Some(member.clone()), None),
-                            SubscriptMemberKind::Mut => (None, Some(member.clone())),
-                        };
-                        TypeConstraint::SubType {
-                            current: subscript_value_ty,
-                            current_span: data.name.1,
-                            expected: Type::subscript_type(SubscriptType::new(
-                                subscript_args.clone(),
-                                ret,
-                                ref_member,
-                                mut_member,
-                            )),
-                            expected_span: data.name.1,
-                        }
-                    });
-                    self.ty_constraints.push(match member_kind {
-                        Some(SubscriptMemberKind::Ref) => by_value,
-                        Some(SubscriptMemberKind::Mut) => mutable,
-                        None => TypeConstraint::ByMode {
-                            mode,
-                            by_value: b(by_value),
-                            mutable: b(mutable),
-                        },
-                    });
-                    (
-                        params,
-                        ret,
-                        member_effects,
-                        CallResultConvention::YIELDED_ONCE,
-                        YieldProvenance::YieldedOnce,
-                    )
-                }
-            };
-        let inst_fn_ty = FnType::new(params, ret, member_effects.clone());
-        if inst_fn_ty.args.len() != args.len() {
-            return Err(internal_compilation_error!(WrongNumberOfArguments {
-                expected: inst_fn_ty.args.len(),
-                expected_span: data.name.1,
-                got: args.len(),
-                got_span: Location::fuse(args.iter().map(|arg| env.ast_arena[*arg].span))
-                    .unwrap_or(expr_span),
-            }));
-        }
+        let call_ty = self.subscript_access_call_type(
+            subscript_value_ty,
+            known_ty,
+            mode,
+            data.name,
+            args.len(),
+        )?;
+        Self::check_subscript_argument_count(env, &call_ty.fn_ty, &args, data.name, expr_span)?;
+        let SubscriptAccessCallType {
+            fn_ty: inst_fn_ty,
+            result_convention,
+            provenance,
+            slide_failure,
+        } = call_ty;
+        let member_effects = inst_fn_ty.effects.clone();
 
         let arg_tys = inst_fn_ty.args.clone();
         self.with_named_subscript_args(
@@ -3505,10 +3584,9 @@ impl TypeInference {
                         &args_effects,
                         &member_effects,
                     ]);
-                    let mut call = this.build_subscript_apply_call(
+                    let call = this.build_subscript_apply_call(
                         env,
                         subscript_node,
-                        ustr("$subscript"),
                         args_node_ids,
                         inst_fn_ty,
                         result_convention,
@@ -3516,13 +3594,8 @@ impl TypeInference {
                         combined_effects,
                         expr_span,
                         provenance,
+                        slide_failure,
                     );
-                    // The effects of the member to take are a variable until that member is known.
-                    if member_kind.is_none()
-                        && let Some(members_may_fail) = members_may_fail
-                    {
-                        call.slide_may_fail = members_may_fail;
-                    }
                     then(this, env, PreparedNamedSubscriptAccessor::Ready(call))
                 },
             ),
@@ -3534,7 +3607,6 @@ impl TypeInference {
         &mut self,
         env: &mut TypingEnv,
         subscript_node: NodeId,
-        subscript_temp_name: Ustr,
         mut args_node_ids: Vec<NodeId>,
         inst_fn_ty: FnType,
         result_convention: CallResultConvention,
@@ -3542,9 +3614,9 @@ impl TypeInference {
         combined_effects: EffType,
         expr_span: Location,
         provenance: YieldProvenance,
+        slide_failure: SlideFailure,
     ) -> NamedSubscriptCall {
         let ret_ty = inst_fn_ty.ret;
-        let slide_may_fail = !inst_fn_ty.effects.cannot_fail();
         let temp_start_index = env.cur_locals.len();
         let mut temp_stores = Vec::new();
         let subscript = if node_is_place_reference(env.ir_arena, subscript_node) {
@@ -3557,7 +3629,7 @@ impl TypeInference {
                 subscript_node,
                 env.ir_arena[subscript_node].ty,
                 expr_span,
-                subscript_temp_name,
+                ustr("$subscript"),
             );
             temp_stores.push(store);
             load
@@ -3589,7 +3661,7 @@ impl TypeInference {
             ty: ret_ty,
             effects: combined_effects,
             provenance,
-            slide_may_fail,
+            slide_failure,
         }
     }
 
@@ -3670,7 +3742,7 @@ impl TypeInference {
             None,
         );
         let call = NodeKind::StaticApply(b(hir::StaticApplication {
-            function,
+            function: function.into(),
             function_path: None,
             function_span: field.1,
             extra_arguments: Vec::new(),
@@ -3696,7 +3768,7 @@ impl TypeInference {
             ty: ret_ty,
             effects: combined_effects,
             provenance,
-            slide_may_fail: !member_ty.effects.cannot_fail(),
+            slide_failure: SlideFailure::uniform(Self::member_slide_may_fail(member_ty)),
         };
         Ok(PreparedNamedSubscriptAccessor::Ready(call))
     }
@@ -3916,10 +3988,16 @@ impl TypeInference {
         // fails. Effects are not final here, so this is a superset of the projections it holds:
         // deciding exactly would need a "slide may fail" fact settled after effect minimization.
         // The extra `Value` requirements are sound and, in std, never reach a published scheme.
-        let slide_may_fail = accessor.slide_may_fail;
+        // If the access is not known yet, which member it takes decides whether the slide may
+        // fail, and the requirements wait for it.
+        let slide_failure = accessor.slide_failure;
+        let slide_may_fail = slide_failure.any();
         let open_slides = env.open_slides.len();
         if slide_may_fail {
-            env.open_slides.push(OpenSlide::MayFail);
+            env.open_slides.push(OpenSlide::MayFail {
+                failure: slide_failure,
+                access: mode,
+            });
         }
         self.accessor_bindings.push(binding);
         let result = build_body(self, env, place, accessor.ty, true);
@@ -3932,7 +4010,7 @@ impl TypeInference {
         }
         let (body, result_ty) = result?;
         if slide_may_fail && !self.ends_with_pending_place(env, body) {
-            self.require_drop_of_held_value(env, body, expr_span);
+            self.require_drop_across_slide(env, body, slide_failure, mode, expr_span);
         }
         let body_effects = env.ir_arena[body].effects.clone();
         let effects = self.make_dependent_effect([&accessor.effects, &body_effects]);
@@ -3986,29 +4064,39 @@ impl TypeInference {
         )
     }
 
-    /// Adds the requirement that an access makes of the subscript that it goes through:
-    /// `by_value` if `mode` is by value and `mutable` if it is mutable. While `mode` is not
-    /// known, the requirement waits for it.
+    /// Adds the requirement that depends on how `mode` takes something: `by_value` if it is by
+    /// value and `mutable` if it is mutable, either of which may require nothing. While `mode`
+    /// is not known, the requirement waits for it.
     fn add_pub_constraint_by_mode(
         &mut self,
         mode: MutType,
-        mut by_value: PubTypeConstraint,
-        mut mutable: PubTypeConstraint,
+        by_value: Option<PubTypeConstraint>,
+        mutable: Option<PubTypeConstraint>,
     ) {
-        match mode {
-            MutType::Resolved(value) if value.is_mutable() => self.add_pub_constraint(mutable),
-            MutType::Resolved(_) => self.add_pub_constraint(by_value),
+        let held = match mode {
+            MutType::Resolved(value) if value.is_mutable() => mutable,
+            MutType::Resolved(_) => by_value,
             MutType::Variable(_) => {
                 // The two are one use of evidence, whichever holds.
                 let origin = self.evidence_uses.fresh_origin();
-                by_value.set_origin(origin);
-                mutable.set_origin(origin);
+                let form = |requirement: Option<PubTypeConstraint>| {
+                    b(
+                        requirement.map_or(TypeConstraint::Holds, |mut requirement| {
+                            requirement.set_origin(origin);
+                            TypeConstraint::Pub(requirement)
+                        }),
+                    )
+                };
                 self.ty_constraints.push(TypeConstraint::ByMode {
                     mode,
-                    by_value: b(TypeConstraint::Pub(by_value)),
-                    mutable: b(TypeConstraint::Pub(mutable)),
+                    by_value: form(by_value),
+                    mutable: form(mutable),
                 });
+                return;
             }
+        };
+        if let Some(requirement) = held {
+            self.add_pub_constraint(requirement);
         }
     }
 
@@ -4106,8 +4194,8 @@ impl TypeInference {
             };
             self.add_pub_constraint_by_mode(
                 mode,
-                requirement(Some(member.clone()), None),
-                requirement(None, Some(member)),
+                Some(requirement(Some(member.clone()), None)),
+                Some(requirement(None, Some(member))),
             );
         } else {
             self.add_pub_constraint(PubTypeConstraint::new_structural_projection_subscript_is(
@@ -4411,9 +4499,11 @@ impl TypeInference {
                         }
                         // The effects of a subscript that the type declares are known whatever
                         // member the access takes; those of a receiver of unknown type are not.
-                        let slide_may_fail = match explicit_subscript {
-                            Some(subscript) => self.declared_subscript_may_fail(env, subscript),
-                            None => !member_effects.cannot_fail(),
+                        let slide_failure = match explicit_subscript {
+                            Some(subscript) => {
+                                self.declared_subscript_slide_failure(env, subscript)
+                            }
+                            None => SlideFailure::uniform(!member_effects.cannot_fail()),
                         };
                         self.infer_prepared_accessor_with_body(
                             env,
@@ -4422,7 +4512,7 @@ impl TypeInference {
                                 ty: next_ty,
                                 effects: env.ir_arena[next_node].effects.clone(),
                                 provenance: YieldProvenance::YieldedOnce,
-                                slide_may_fail,
+                                slide_failure,
                             },
                             mode,
                             chain_use.access(),
@@ -4492,6 +4582,7 @@ impl TypeInference {
                     place_mut,
                     *array_span,
                     *index,
+                    mode,
                     *step_span,
                     chain_use,
                 )?;
@@ -5221,7 +5312,7 @@ impl TypeInference {
                 argument_names,
                 argument_name_hint_policy,
             } => NodeKind::StaticApply(b(hir::StaticApplication {
-                function,
+                function: function.into(),
                 function_path,
                 function_span,
                 extra_arguments: Vec::new(),
@@ -5780,12 +5871,14 @@ impl TypeInference {
                     .iter()
                     .filter_map(|slide| match slide {
                         OpenSlide::Pending { argument, .. } => Some(*argument),
-                        OpenSlide::MayFail => None,
+                        OpenSlide::MayFail { .. } => None,
                     })
                     .collect::<Vec<_>>();
-                let may_fail = slides
-                    .iter()
-                    .any(|slide| matches!(slide, OpenSlide::MayFail));
+                // The chain stays open only if the argument is a mutable place, which each
+                // access on the way then takes with its mutable member.
+                let may_fail = slides.iter().any(
+                    |slide| matches!(slide, OpenSlide::MayFail { failure, .. } if failure.mutable),
+                );
                 opened = Some((place, env.place_aliases.clone(), within, may_fail));
                 Ok((place, place_ty))
             },
@@ -6805,8 +6898,8 @@ impl TypeInference {
 
     /// Requires `Value` for `value`, which leaves what it is in, crossing the open slides from
     /// `from` on, if it needs a drop and is held while a slide that may fail runs. It is if
-    /// one of these slides may fail. Else it may be, if the chain of a pending argument among
-    /// them stays open, which is known with its mode.
+    /// one of these slides may fail for the member that its access takes. Else it may be, if
+    /// the chain of a pending argument among them stays open, which is known with its mode.
     fn require_drop_of_value_leaving(
         &mut self,
         env: &mut TypingEnv,
@@ -6814,19 +6907,65 @@ impl TypeInference {
         from: usize,
         span: Location,
     ) {
-        let crossed = &env.open_slides[from..];
-        if crossed
+        let failing = env.open_slides[from..]
             .iter()
-            .any(|slide| matches!(slide, OpenSlide::MayFail))
-        {
-            self.require_drop_of_held_value(env, value, span);
-        } else if !crossed.is_empty() && self.value_is_dropped(env, value) {
+            .filter_map(|slide| match slide {
+                OpenSlide::MayFail { failure, access } => Some((*failure, *access)),
+                OpenSlide::Pending { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let mut required = false;
+        for (failure, access) in failing {
+            required |= self.require_drop_across_slide(env, value, failure, access, span);
+        }
+        if !required && from < env.open_slides.len() && self.value_is_dropped(env, value) {
             for slide in &mut env.open_slides[from..] {
                 if let OpenSlide::Pending { held, .. } = slide {
                     held.push(value);
                 }
             }
         }
+    }
+
+    /// Requires `Value` for `value` if it needs a drop and is held while the slide of an
+    /// accessor runs, which `failure` tells may fail for the member that `access` takes. While
+    /// that member is not known, the requirement waits for it. Returns whether it is required
+    /// whatever member the access takes.
+    fn require_drop_across_slide(
+        &mut self,
+        env: &mut TypingEnv,
+        value: NodeId,
+        failure: SlideFailure,
+        access: MutType,
+        span: Location,
+    ) -> bool {
+        if failure.by_value == failure.mutable {
+            if failure.by_value {
+                self.require_drop_of_held_value(env, value, span);
+            }
+            return failure.by_value;
+        }
+        let ty = env.ir_arena[value].ty;
+        if self.value_is_dropped(env, value) && !ty.is_function() {
+            let value_trait_id = value_trait_id(env);
+            let requirement = |may_fail: bool| {
+                may_fail.then(|| {
+                    PubTypeConstraint::new_have_trait(
+                        value_trait_id,
+                        vec![ty],
+                        vec![],
+                        vec![],
+                        span,
+                    )
+                })
+            };
+            self.add_pub_constraint_by_mode(
+                access,
+                requirement(failure.by_value),
+                requirement(failure.mutable),
+            );
+        }
+        false
     }
 
     /// Whether `value` has a value that needs a drop.

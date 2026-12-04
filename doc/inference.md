@@ -340,7 +340,8 @@ lambda takes each parameter as its body uses it. The argument does not decide: a
 passed to an unannotated function parameter is read. A subscript value follows the same rule for
 each argument but its receiver, which is taken as `&access`: by value where the access reads and as
 `&mut` where it writes, unless what is known of the subscript says otherwise. The place of the
-receiver does not decide either.
+receiver does not decide either. An access through a named subscript takes an argument that its
+members take differently as `&access`: by the mode of the member that the access selects.
 
 Such a mode is open while types are solved, and what reads it waits, relating nothing before the
 mode is known, so that it cannot decide that mode: the write-back check of callable subtyping, a

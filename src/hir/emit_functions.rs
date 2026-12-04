@@ -25,7 +25,7 @@ use crate::{
     },
     format::FormatWith,
     hir::{
-        self, NodeArena,
+        self, NodeArena, StaticCalleeMetadata,
         dictionary::{DictionaryReq, LateFunctionInstData, ModuleInstData, ParentWalk, Reached},
         elaboration::elaborate_generated_functions,
         emit_hir::{
@@ -340,7 +340,14 @@ fn node_references_any_function(
         return false;
     }
     match &arena[node_id].kind {
-        hir::NodeKind::StaticApply(app) if targets.contains(&app.function) => return true,
+        hir::NodeKind::StaticApply(app)
+            if app
+                .function
+                .functions()
+                .any(|function| targets.contains(&function)) =>
+        {
+            return true;
+        }
         hir::NodeKind::GetFunction(get_fn) if targets.contains(&get_fn.function) => return true,
         _ => {}
     }
@@ -459,10 +466,11 @@ fn subscript_signature_from_source(
     }
 }
 
-/// What the members of a subscript have in common once published: their type generics, their
-/// arguments, their result and their requirements.
+/// What the members of a subscript have in common once published: their type and effect
+/// generics, their arguments, their result and their requirements.
 type PublishedSubscript = (
     Vec<TypeVar>,
+    FxHashSet<EffectVar>,
     Vec<SubscriptArgType>,
     Type,
     Vec<PubTypeConstraint>,
@@ -486,6 +494,7 @@ fn update_subscript_signature_from_member_definition(
     });
     let common = (
         member_definition.ty_scheme.ty_quantifiers.clone(),
+        member_definition.ty_scheme.eff_quantifiers.clone(),
         signature.args.clone(),
         signature.ret,
         signature.constraints.clone(),

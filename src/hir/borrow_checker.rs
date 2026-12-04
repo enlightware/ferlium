@@ -16,9 +16,9 @@ use crate::{
     format::FormatWith,
     hir::{
         CallArgument, ENodeArena, ENodeId, Elaborated, HirPhase, NodeArena, NodeId, NodeKind,
-        PlaceAccess, Unelaborated, WithPlace, addressor_place_base_argument_index,
-        elaborated_node_is_place_reference, function::ArgConvention, node_is_place_reference,
-        value::LiteralValue,
+        PlaceAccess, StaticCalleeMetadata, Unelaborated, WithPlace,
+        addressor_place_base_argument_index, elaborated_node_is_place_reference,
+        function::ArgConvention, node_is_place_reference, value::LiteralValue,
     },
     internal_compilation_error,
     module::{ELocalDecl, FunctionId, LocalDeclId, id::Id},
@@ -103,8 +103,10 @@ impl<'a, P: HirPhase> BorrowContext<'a, P> {
         }
     }
 
-    fn is_array_index(&self, function: FunctionId) -> bool {
-        self.array_index_members.contains(&Some(function))
+    fn is_array_index(&self, callee: &impl StaticCalleeMetadata) -> bool {
+        callee
+            .functions()
+            .any(|function| self.array_index_members.contains(&Some(function)))
     }
 
     fn with_alias(&self, binding: LocalDeclId, source: NodeId<P>) -> BorrowContext<'_, P> {
@@ -172,7 +174,7 @@ impl Path {
                     arena,
                     &app.arguments,
                     context,
-                    context.is_array_index(app.function),
+                    context.is_array_index(&app.function),
                 )
             }
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {
@@ -596,7 +598,7 @@ impl Path {
                     arena,
                     &app.arguments,
                     context,
-                    context.is_array_index(app.function),
+                    context.is_array_index(&app.function),
                 )
             }
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {

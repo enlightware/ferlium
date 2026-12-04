@@ -28,7 +28,9 @@ HIR must not store a raw place in a local, aggregate, closure capture, or normal
 
 A subscript bundle is a `SubscriptType`, not a `FnType`.
 Each selected `ref` or `mut` member is emitted as a member function, and the member definition plus selected HIR call metadata carry the wrapper call result convention.
-`SubscriptApply` selects a member at the use site and carries that selected call metadata.
+An access through a named subscript is a direct call of the member that it takes, whether its access is known where it is written or only once types are solved.
+The call names both members, which share one instantiation, until elaboration calls the one that the access selects.
+An access through a subscript value is a `SubscriptApply`, which selects a member at the use site and carries that selected call metadata.
 
 First-class subscript values carry the bundle identity and can carry hidden evidence for constrained generic use.
 Generic projection evidence is passed as a real `SubscriptValue`.
@@ -64,7 +66,7 @@ When an argument is mutable, only one accessor may stay suspended around the cal
 Evaluation follows the written order: the function value or the receiver, then the subscript if it is a value, then the arguments.
 Before an accessor opens, what is written before it is evaluated, a value into a temporary that lives through the call and a place by binding it.
 A place bound for a body that only reads it stands for the value that it has where the binding opens, so elaboration makes the binding a snapshot if that body may write the place.
-The receiver of a subscript stays the storage that it names when the member taken returns a place within it, and is otherwise bound as any argument; for a subscript value this is decided once the member is known.
+The receiver of a subscript stays the storage that it names when the member taken returns a place within it, and is otherwise bound as any argument; where the access is not known when it is built, this is decided once the member is known.
 An argument after the receiver that the subscript takes by value is read where it is written, and what its access chain opened ends there; one taken as a mutable place keeps its chain open around the access.
 Where that mode is not known when the access is built, the chain is built apart from what uses the argument, as a `PendingArgument`, and the two are put together once the mode is known.
 In an assignment destination that read comes before the right-hand side.

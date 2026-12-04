@@ -1264,10 +1264,10 @@ fn place_call_into_alias_local_branch() {
     condbr @c0, b1, b2
   b1:
     %r1: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c1, %r1) -> b4 error b5
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c1, %r1) -> b4 error b5
   b2:
     %r3: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c2, %r3) -> b6 error b5
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c2, %r3) -> b6 error b5
   b3:
     move %r0 to %p1
     ret
@@ -1335,6 +1335,33 @@ fn iter1_let_mut_move_return() {
     );
 }
 
+/// A subscript named where it is used, of which the access is known only once types are solved,
+/// is called directly, and so is the indexing of an array.
+#[test]
+fn an_access_known_late_calls_its_member_directly() {
+    for (prelude, place, member) in [
+        ("", "a[0]", "std::array_index"),
+        (
+            "subscript first(a: &access [int]) -> int { ref mut { return a[0] } }",
+            "a->[first]",
+            "<test>::first",
+        ),
+    ] {
+        for (access, function) in [("ref", "|v| v + 1"), ("mut", "|v| { v += 1; }")] {
+            let mut session = TestSession::new();
+            session.allow_experimental();
+            let mir = session.emit_mir(&format!(
+                "{prelude} fn r(a: &mut [int]) {{ let f = {function}; f({place}); }}"
+            ));
+            let call = format!("call {member}::{access}#");
+            assert!(mir.contains(&call), "{place} must call {call}:\n{mir}");
+            for indirect in ["build_subscript", "subscript_member"] {
+                assert!(!mir.contains(indirect), "{place} uses {indirect}:\n{mir}");
+            }
+        }
+    }
+}
+
 #[test]
 fn array_index_read() {
     let mut session = TestSession::new();
@@ -1346,7 +1373,7 @@ fn array_index_read() {
   @c2: int = 2
   b0:
     %r0: place *bool = alloca_place bool
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::bool>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::bool>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *bool = load %r0
     %r2: bool = load %r1
@@ -1377,7 +1404,7 @@ fn array_index_assign() {
   @c1: bool = true
   b0:
     %r0: place *bool = alloca_place bool
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::bool>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::bool>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *bool = load %r0
     store @c1 to %r1
@@ -1400,7 +1427,7 @@ fn place_call_returned_as_value() {
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     memcpy %r1 to %p1
@@ -1423,7 +1450,7 @@ fn place_call_into_owned_local() {
   @c1: int = 1
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     %r2: int = load %r1
@@ -1476,7 +1503,7 @@ fn place_call_discarded() {
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     %r2: int = load %r1
@@ -1499,11 +1526,11 @@ fn nested_place_call() {
   @c1: int = 1
   b0:
     %r0: place *[int] = alloca_place [int]
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *[int] = load %r0
     %r2: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %r1, @c1, %r2) -> b3 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %r1, @c1, %r2) -> b3 error b2
   b2:
     propagate_error
   b3:
@@ -1525,7 +1552,7 @@ fn place_call_as_let_argument() {
   @c0: int = 0
   b0:
     %r0: place *[int] = alloca_place [int]
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *[int] = load %r0
     call no_value <test>::g(%r1)
@@ -1551,7 +1578,7 @@ fn place_call_as_mutable_ref_argument() {
   @c0: int = 0
   b0:
     %r0: place *[int] = alloca_place [int]
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(<test>::std::Value<[std::int]>; captures: [dict(std::Value<std::int>)]), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *[int] = load %r0
     call no_value <test>::g(%r1)
@@ -1577,7 +1604,7 @@ fn projection_of_place_call() {
   @c1: int = 1
   b0:
     %r0: place *(int, bool) = alloca_place (int, bool)
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(<test>::std::Value<(std::int, std::bool)>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(<test>::std::Value<(std::int, std::bool)>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *(int, bool) = load %r0
     %r2: place bool = subfield @c1 from %r1
@@ -1602,10 +1629,10 @@ fn place_call_value_in_branches() {
     condbr %p1, b1, b2
   b1:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b4 error b5
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b4 error b5
   b2:
     %r2: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c1, %r2) -> b6 error b5
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c1, %r2) -> b6 error b5
   b3:
     ret
   b4:
@@ -1633,7 +1660,7 @@ fn place_call_into_alias_local() {
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     %r2: int = load %r1
@@ -2732,7 +2759,7 @@ fn reassign_array_element_from_param() {
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     store %p1 to %r1
@@ -2954,7 +2981,7 @@ fn first::ref_mut#subscript:19d196cf(%p0: @arg &mut [int], %p1: @ret int):
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     store %r1 to %p1
@@ -2988,7 +3015,7 @@ fn first::ref_mut#subscript:19d196cf(%p0: @arg &mut [int], %p1: @ret int):
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     store %r1 to %p1
@@ -3024,7 +3051,7 @@ fn first::ref_mut#subscript:19d196cf(%p0: @arg &mut [int], %p1: @ret int):
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     store %r1 to %p1
@@ -3062,7 +3089,7 @@ fn addressor_subscript_member_returns_place() {
   @c0: int = 0
   b0:
     %r0: place *int = alloca_place int
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
+    invoke call std::array_index::mut#subscript:55c66099(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
     store %r1 to %p1
@@ -3611,7 +3638,7 @@ fn role_annotation_distinguishes_a_place_slot_from_a_value_slot() {
     %r1: place int = alloca int
     %r0: place *int = alloca_place int
     store %p1 to %r1
-    invoke call std::array_index::ref_mut#subscript:c5ecddd5(dict(std::Value<std::int>), %p0, %p1, %r0) -> b1 error b2
+    invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, %p1, %r0) -> b1 error b2
   b1:
     %r2: *int = load %r0
     memcpy %r2 to %p2

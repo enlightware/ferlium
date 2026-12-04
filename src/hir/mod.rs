@@ -53,15 +53,15 @@ use crate::{
         DeferredLocalStorage, EvidenceBindingId, FunctionId, LocalCloneMetadata, LocalDecl,
         LocalDeclId, LocalStorage, ModuleEnv, PendingLocalClone, PendingLocalDrop,
         PendingTakeLocalValueMode, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
-        ResolvedTakeLocalValueMode, SubscriptId, TakeLocalValueModeMetadata, TraitId, TraitImplId,
-        id::Id,
+        ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TakeLocalValueModeMetadata,
+        TraitId, TraitImplId, id::Id,
     },
     types::{
         effects::EffType,
         mutability::MutType,
         never::Never,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
-        r#type::{ArgumentId, CallImplType, FnArgType, Type, TypeVar},
+        r#type::{ArgumentId, CallImplType, FnArgType, SubscriptResultConvention, Type, TypeVar},
         type_like::{
             CastableToType, TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place,
         },
@@ -94,6 +94,9 @@ pub trait HirPhase: Sized + fmt::Debug + Clone {
     /// Which member a subscript application takes: before elaboration, the access asked of
     /// the subscript, which tells it once types are solved.
     type SubscriptMember: fmt::Debug + Clone + Copy;
+    /// The function that a static application calls: before elaboration, it may be the member
+    /// of a subscript that the access takes, which tells it once types are solved.
+    type StaticCallee: fmt::Debug + Clone + Copy + StaticCalleeMetadata + From<FunctionId>;
     /// The argument that a binding of a place is opened for, carried by local declarations
     /// until elaboration knows whether what opens the binding is an accessor that yields.
     type DrivenArgument: fmt::Debug + Clone + Copy + Default;
@@ -125,6 +128,7 @@ impl HirPhase for Unelaborated {
     type CallArgConvention = ArgConvention;
     type DeferredLocalStorage = DeferredLocalStorage;
     type SubscriptMember = MutType;
+    type StaticCallee = StaticCallee;
     type DrivenArgument = Option<DrivenArgument>;
     type ViewedValue = Option<UNodeId>;
 }
@@ -144,6 +148,7 @@ impl HirPhase for Elaborated {
     type CallArgConvention = ArgConvention;
     type DeferredLocalStorage = Never;
     type SubscriptMember = bool;
+    type StaticCallee = FunctionId;
     type DrivenArgument = ();
     type ViewedValue = ();
 }
@@ -872,13 +877,104 @@ pub struct SubscriptApplication<P: HirPhase = Unelaborated> {
     pub ty: CallImplType,
 }
 
+/// What tells the functions that a static application may call, in any phase.
+pub trait StaticCalleeMetadata: for<'a> FormatWith<ModuleEnv<'a>> {
+    /// The functions that the application may call: one once it is known.
+    fn functions(&self) -> impl Iterator<Item = FunctionId>;
+}
+
+impl StaticCalleeMetadata for FunctionId {
+    fn functions(&self) -> impl Iterator<Item = FunctionId> {
+        std::iter::once(*self)
+    }
+}
+
+/// The function that a static application calls, before elaboration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticCallee {
+    Function(FunctionId),
+    /// The member of a subscript named at an access, the one that the access takes.
+    SubscriptMember(SubscriptMemberCallee),
+}
+
+impl StaticCalleeMetadata for StaticCallee {
+    fn functions(&self) -> impl Iterator<Item = FunctionId> {
+        let (function, members) = match self {
+            Self::Function(function) => (Some(*function), [None; 2]),
+            Self::SubscriptMember(callee) => (None, callee.members),
+        };
+        function
+            .into_iter()
+            .chain(members.into_iter().flatten().map(|member| member.function))
+    }
+}
+
+impl FormatWith<ModuleEnv<'_>> for StaticCallee {
+    fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
+        match self {
+            Self::Function(function) => function.fmt_with(f, env),
+            Self::SubscriptMember(callee) => {
+                write!(f, "member for access {} among", callee.access)?;
+                for (index, member) in callee.members.iter().flatten().enumerate() {
+                    let separator = if index == 0 { "" } else { "," };
+                    write!(f, "{separator} {}", member.function.format_with(env))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl From<FunctionId> for StaticCallee {
+    fn from(function: FunctionId) -> Self {
+        Self::Function(function)
+    }
+}
+
+/// The members of a subscript named at an access, of which the access calls the one it takes.
+/// The members share their signature, so a call of either has the same arguments and
+/// instantiation; only how it takes the arguments of mode `&access`, its effects and how it
+/// gives its result depend on the member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptMemberCallee {
+    /// The access asked of the subscript, which tells the member once types are solved.
+    pub access: MutType,
+    /// The `ref` and the `mut` member, if the subscript has them.
+    pub members: [Option<SubscriptMemberFunction>; 2],
+}
+
+impl SubscriptMemberCallee {
+    /// The member `kind`, if the subscript has it.
+    pub fn member(&self, kind: SubscriptMemberKind) -> Option<SubscriptMemberFunction> {
+        self.members[kind.mut_member() as usize]
+    }
+
+    /// Whether the member that the access takes returns a place, or one may while the access is
+    /// not known.
+    pub fn may_return_place(&self) -> bool {
+        let taken = SubscriptMemberKind::for_access(self.access);
+        [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut]
+            .into_iter()
+            .filter(|kind| taken.is_none_or(|taken| taken == *kind))
+            .filter_map(|kind| self.member(kind))
+            .any(|member| member.result_convention.returns_caller_rooted_place())
+    }
+}
+
+/// A member function of a subscript, and how it gives its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubscriptMemberFunction {
+    pub function: FunctionId,
+    pub result_convention: SubscriptResultConvention,
+}
+
 /// Call a statically known function.
 ///
 /// The function may be a source-level function, a resolved trait method
-/// implementation, or a selected subscript member implementation.
+/// implementation, or a subscript member implementation.
 #[derive(Debug, Clone)]
 pub struct StaticApplication<P: HirPhase = Unelaborated> {
-    pub function: FunctionId,
+    pub function: P::StaticCallee,
     pub function_path: Option<ast::Path>,
     pub function_span: Location,
     pub extra_arguments: Vec<NodeId<P>>,

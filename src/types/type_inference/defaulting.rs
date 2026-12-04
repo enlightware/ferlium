@@ -10,7 +10,7 @@ use crate::{
     FxHashMap, FxHashSet,
     compiler::error::InternalCompilationError,
     hir::{
-        self, NodeArena, NodeId, NodeKind,
+        self, NodeArena, NodeId, NodeKind, StaticCallee,
         borrow_checker::{
             BorrowContext, argument_snapshots, bound_place_needs_snapshot, call_arguments,
         },
@@ -241,6 +241,16 @@ struct DefaultingProgressKey {
 /// only `A`, and `A` is not free to default while `B` is unknown. The same holds for a tuple and
 /// its elements and for a trait's inputs and outputs. All the variables of a variant constraint
 /// determine each other, as variants have their own defaulting.
+/// Whether how the call `kind` passes its arguments is decided once types are solved: a call
+/// through a value, or of the member of a subscript that an access takes.
+fn passing_waits_for_types(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::FunctionApply(_) | NodeKind::SubscriptApply(_) => true,
+        NodeKind::StaticApply(app) => matches!(app.function, StaticCallee::SubscriptMember(_)),
+        _ => false,
+    }
+}
+
 fn determining_ty_vars(constraint: &PubTypeConstraint) -> Vec<TypeVar> {
     match constraint {
         PubTypeConstraint::TupleAtIndexIs { tuple_ty, .. } => tuple_ty.inner_ty_vars(),
@@ -510,6 +520,7 @@ impl UnifiedTypeInference {
         let ty = match &arena[node].kind {
             NodeKind::FunctionApply(app) => &app.ty,
             NodeKind::SubscriptApply(app) => &app.ty,
+            NodeKind::StaticApply(app) if passing_waits_for_types(&arena[node].kind) => &app.ty,
             NodeKind::WithPlace(with) => {
                 return Ok(
                     binds_values || locals[with.binding.as_index()].mut_ty == MutType::constant()
@@ -526,27 +537,47 @@ impl UnifiedTypeInference {
         if modes.iter().any(|mode| mode.is_variable()) {
             return Ok(binds_values);
         }
-        if let NodeKind::SubscriptApply(app) = &arena[node].kind {
-            let subscript_ty = self.substitute_in_type(arena[app.subscript].ty)?;
-            let access = self.substitute_in_mut_type(app.mut_member);
-            let Some(member) = SubscriptMemberKind::for_access(access) else {
-                return Ok(binds_values);
-            };
-            let convention = match &*subscript_ty.data() {
-                TypeKind::Subscript(subscript) => subscript
-                    .member(member)
-                    .map(|member| member.result_convention),
-                TypeKind::Variable(_) => return Ok(binds_values),
-                _ => None,
-            };
-            let receiver = app.arguments.first().map(|argument| argument.value);
-            let NodeKind::SubscriptApply(app) = &mut arena[node].kind else {
-                unreachable!("matched above");
+        // An access takes the member that it asks, which tells how the call gives its result.
+        let member_convention = match &arena[node].kind {
+            NodeKind::SubscriptApply(app) => {
+                let subscript_ty = self.substitute_in_type(arena[app.subscript].ty)?;
+                let access = self.substitute_in_mut_type(app.mut_member);
+                let Some(member) = SubscriptMemberKind::for_access(access) else {
+                    return Ok(binds_values);
+                };
+                Some(match &*subscript_ty.data() {
+                    TypeKind::Subscript(subscript) => subscript
+                        .member(member)
+                        .map(|member| member.result_convention),
+                    TypeKind::Variable(_) => return Ok(binds_values),
+                    _ => None,
+                })
+            }
+            NodeKind::StaticApply(app) => {
+                let StaticCallee::SubscriptMember(callee) = app.function else {
+                    unreachable!("matched above");
+                };
+                let access = self.substitute_in_mut_type(callee.access);
+                let Some(member) = SubscriptMemberKind::for_access(access) else {
+                    return Ok(binds_values);
+                };
+                Some(callee.member(member).map(|member| member.result_convention))
+            }
+            _ => None,
+        };
+        if let Some(convention) = member_convention {
+            let receiver = call_arguments(&arena[node].kind)
+                .and_then(|arguments| arguments.first())
+                .map(|argument| argument.value);
+            let ty = match &mut arena[node].kind {
+                NodeKind::SubscriptApply(app) => &mut app.ty,
+                NodeKind::StaticApply(app) => &mut app.ty,
+                _ => unreachable!("matched above"),
             };
             if let Some(convention) = convention {
-                app.ty.result_convention = CallResultConvention::Subscript(convention);
+                ty.result_convention = CallResultConvention::Subscript(convention);
             }
-            let returns_place = app.ty.returns_place();
+            let returns_place = ty.returns_place();
             if let Some(receiver) = receiver
                 && let NodeKind::LoadLocal(load) = &arena[receiver].kind
             {
@@ -566,6 +597,7 @@ impl UnifiedTypeInference {
         let arguments = match &mut arena[node].kind {
             NodeKind::FunctionApply(app) => &mut app.arguments,
             NodeKind::SubscriptApply(app) => &mut app.arguments,
+            NodeKind::StaticApply(app) => &mut app.arguments,
             _ => unreachable!("matched above"),
         };
         for (argument, mode) in arguments.iter_mut().zip(modes) {
@@ -638,11 +670,7 @@ impl UnifiedTypeInference {
         let Some(arguments) = call_arguments(&arena[node].kind) else {
             return Ok(holds_call);
         };
-        let through_value = matches!(
-            arena[node].kind,
-            NodeKind::FunctionApply(_) | NodeKind::SubscriptApply(_)
-        );
-        if !decided && (through_value || !holds_call) {
+        if !decided && (passing_waits_for_types(&arena[node].kind) || !holds_call) {
             return Ok(holds_call);
         }
         let snapshots = argument_snapshots(

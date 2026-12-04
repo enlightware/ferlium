@@ -44,8 +44,10 @@ a `return` or `break`, would already be in its destination when the slide fails,
 leaves no live result. When a slide may fail, HIR elaboration therefore holds such values in locals
 of the block around the projection and re-issues the transfer after it; a failing slide drops them
 like any other local. Type inference requires such held values to implement `Value` before effects
-are final, so conservatively for every slide that might fail. Partial results are likewise built in
-temporaries, so a failed result holds at most a variant shell, which owns nothing and is cleared.
+are final, so conservatively for every slide that might fail. If the member that an access takes is
+known only once types are solved, the requirement waits for that member and follows its slide.
+Partial results are likewise built in temporaries, so a failed result holds at most a variant
+shell, which owns nothing and is cleared.
 
 A sandbox violation during either ordinary execution or cleanup bypasses all MIR successors. If it
 interrupts source cleanup, the pending source failure is retained as diagnostic context.

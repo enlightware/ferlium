@@ -50,6 +50,9 @@ pub enum TypeConstraint {
     /// What does not hold, with the error that tells why: the form of a constraint that
     /// depends on a mode, for a mode that cannot be.
     Fail(InternalCompilationError),
+    /// What holds without requiring anything: the form of a constraint that depends on a mode,
+    /// for a mode that requires nothing.
+    Holds,
 }
 
 impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
@@ -93,6 +96,7 @@ impl FormatWith<ModuleEnv<'_>> for TypeConstraint {
                 )
             }
             Fail(_) => write!(f, "⊥"),
+            Holds => write!(f, "⊤"),
         }
     }
 }

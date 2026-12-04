@@ -601,7 +601,7 @@ impl Deriver for AlgebraicTypeDeserializeDeriver {
                     let index_place = n(
                         arena,
                         hir::NodeKind::StaticApply(b(hir::StaticApplication {
-                            function: array_index,
+                            function: array_index.into(),
                             function_path: None,
                             function_span: span,
                             extra_arguments: vec![data_value_dictionary_node],

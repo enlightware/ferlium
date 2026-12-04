@@ -2755,21 +2755,14 @@ fn transfer(
                     // and nothing else, so forgetting the whole iterator would throw away the very
                     // bounds the loop is being read for. This is the precision a resolved callee
                     // buys: an unknown one still loses everything.
-                    match known {
-                        // These addressors receive a mutable receiver so the place they return can
-                        // be written through; computing that place does not itself mutate the
-                        // array. Forgetting the receiver here would discard its length immediately
-                        // before the successful-access edge tries to record the bound it proved.
-                        Some(KnownCallee::ArrayIndex | KnownCallee::ArrayOffsetUnchecked) => {}
-                        _ => match stepped_fields(known, place, types, semantics, interner) {
-                            Some((cursor, exhausted)) => {
-                                state.define(cursor, def, interner, None);
-                                if let Some(exhausted) = exhausted {
-                                    state.define(exhausted, def, interner, None);
-                                }
+                    match stepped_fields(known, place, types, semantics, interner) {
+                        Some((cursor, exhausted)) => {
+                            state.define(cursor, def, interner, None);
+                            if let Some(exhausted) = exhausted {
+                                state.define(exhausted, def, interner, None);
                             }
-                            None => state.define(place, def, interner, None),
-                        },
+                        }
+                        None => state.define(place, def, interner, None),
                     }
                 }
             }

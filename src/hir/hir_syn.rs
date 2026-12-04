@@ -59,7 +59,7 @@ pub fn static_apply_with_argument_passing(
     let arguments = arguments.into();
     let arguments = CallArgument::from_values_and_passing(arguments, argument_passing);
     K::StaticApply(b(hir::StaticApplication {
-        function,
+        function: function.into(),
         function_path: None,
         function_span: span,
         extra_arguments: Vec::new(),
@@ -189,7 +189,7 @@ pub fn static_apply_with_result_convention<P: HirPhase>(
     span: Location,
 ) -> NodeKind<P> {
     K::StaticApply(b(hir::StaticApplication {
-        function,
+        function: function.into(),
         function_path: None,
         function_span: span,
         extra_arguments: Vec::new(),

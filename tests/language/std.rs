@@ -732,39 +732,31 @@ fn array_index_is_registered_as_source_addressor_subscript() {
         .get_subscript(ustr("array_index"))
         .expect("array_index source subscript should be registered");
 
-    let ref_member = subscript.ref_member.as_ref().unwrap();
-    let mut_member = subscript.mut_member.as_ref().unwrap();
-    assert_eq!(ref_member.function, mut_member.function);
-    let array_index_id = ref_member.function;
-    let array_index = module
-        .get_function_by_id(array_index_id)
-        .expect("std array_index subscript member function id should be valid");
-    let function_name = module
-        .get_function_name_by_id(array_index_id)
-        .expect("array_index subscript member function should be named");
-    assert!(
-        function_name
-            .as_str()
-            .starts_with("array_index::ref_mut#subscript:"),
-        "expected generated array_index subscript member name, got {function_name}"
-    );
     let signature = subscript.expect_resolved_signature();
-    for kind in [SubscriptMemberKind::Ref, SubscriptMemberKind::Mut] {
-        assert_eq!(
-            signature.member_args(kind),
-            array_index.definition.ty_scheme.ty.args
+    assert!(signature.args[0].is_access());
+    for (kind, member, name) in [
+        (SubscriptMemberKind::Ref, &subscript.ref_member, "ref"),
+        (SubscriptMemberKind::Mut, &subscript.mut_member, "mut"),
+    ] {
+        let member = member.as_ref().unwrap();
+        assert_eq!(member.provenance, YieldProvenance::AddressorPlace);
+        let function = module
+            .get_function_by_id(member.function)
+            .expect("std array_index subscript member function id should be valid");
+        let function_name = module
+            .get_function_name_by_id(member.function)
+            .expect("array_index subscript member function should be named");
+        let prefix = format!("array_index::{name}#subscript:");
+        assert!(
+            function_name.as_str().starts_with(&prefix),
+            "expected a name starting with {prefix}, got {function_name}"
         );
+        let definition = &function.definition;
+        assert_eq!(signature.member_args(kind), definition.ty_scheme.ty.args);
+        assert_eq!(signature.ret, definition.ty_scheme.ty.ret);
+        assert_eq!(signature.arg_names, definition.arg_names);
+        assert_eq!(signature.generic_params, definition.generic_params);
     }
-    assert_eq!(signature.ret, array_index.definition.ty_scheme.ty.ret);
-    assert_eq!(signature.arg_names, array_index.definition.arg_names);
-    assert_eq!(
-        signature.generic_params,
-        array_index.definition.generic_params
-    );
-    assert_eq!(ref_member.function, array_index_id);
-    assert_eq!(mut_member.function, array_index_id);
-    assert_eq!(ref_member.provenance, YieldProvenance::AddressorPlace);
-    assert_eq!(mut_member.provenance, YieldProvenance::AddressorPlace);
 }
 
 #[test]

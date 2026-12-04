@@ -327,6 +327,14 @@ impl UnifiedTypeInference {
             StaticApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
                 self.substitute_in_fn_inst_data(&mut app.inst_data)?;
+                if let hir::StaticCallee::SubscriptMember(callee) = &mut app.function {
+                    callee.access = self.substitute_in_mut_type(callee.access);
+                    debug_assert_passing_follows_callee(&app.arguments, &app.ty);
+                    debug_assert!(
+                        result_follows_member(arena, node_id),
+                        "an access gives its result as the member it takes does"
+                    );
+                }
             }
             TraitMethodApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
@@ -611,21 +619,33 @@ fn debug_assert_passing_follows_callee(arguments: &[hir::CallArgument], ty: &Cal
     );
 }
 
-/// Whether the subscript application `node` gives its result as the member that it takes does,
+/// Whether the access `node` through a subscript gives its result as the member that it takes does,
 /// which is set with its passing.
 fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
-    let hir::NodeKind::SubscriptApply(app) = &arena[node].kind else {
-        return false;
+    let (convention, result_convention) = match &arena[node].kind {
+        hir::NodeKind::SubscriptApply(app) => {
+            let subscript_ty = arena[app.subscript].ty.data();
+            let TypeKind::Subscript(subscript) = &*subscript_ty else {
+                return true;
+            };
+            let convention = SubscriptMemberKind::for_access(app.mut_member)
+                .and_then(|member| subscript.member(member))
+                .map(|member| member.result_convention);
+            (convention, app.ty.result_convention)
+        }
+        hir::NodeKind::StaticApply(app) => {
+            let hir::StaticCallee::SubscriptMember(callee) = app.function else {
+                return false;
+            };
+            let convention = SubscriptMemberKind::for_access(callee.access)
+                .and_then(|member| callee.member(member))
+                .map(|member| member.result_convention);
+            (convention, app.ty.result_convention)
+        }
+        _ => return false,
     };
-    let subscript_ty = arena[app.subscript].ty.data();
-    let TypeKind::Subscript(subscript) = &*subscript_ty else {
-        return true;
-    };
-    SubscriptMemberKind::for_access(app.mut_member)
-        .and_then(|member| subscript.member(member))
-        .is_none_or(|member| {
-            app.ty.result_convention == CallResultConvention::Subscript(member.result_convention)
-        })
+    convention
+        .is_none_or(|convention| result_convention == CallResultConvention::Subscript(convention))
 }
 
 #[cfg(test)]

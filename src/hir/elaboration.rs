@@ -92,8 +92,8 @@ use crate::{
     containers::{SVec2, b},
     hir::{
         self, ArgConvention, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node,
-        NodeArena, NodeKind, Project as HirProject, StaticApplication, UNodeArena, UNodeId,
-        Unelaborated, VariantPayloadStorageSource, elaborated_final_call,
+        NodeArena, NodeKind, Project as HirProject, StaticApplication, StaticCallee, UNodeArena,
+        UNodeId, Unelaborated, VariantPayloadStorageSource, elaborated_final_call,
         elaborated_node_is_place_reference, elaborated_place_names_storage,
         emit_value_impl::function_value_method, value::LiteralValue,
     },
@@ -2938,7 +2938,20 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 })
             }
             StaticApply(app) => {
-                let function = app.function;
+                let function = match app.function {
+                    StaticCallee::Function(function) => function,
+                    StaticCallee::SubscriptMember(callee) => {
+                        let member = SubscriptMemberKind::for_access(callee.access).expect(
+                            "the access asked of a subscript is known once types are solved",
+                        );
+                        callee
+                            .member(member)
+                            .expect(
+                                "the member that an access takes was found when types were solved",
+                            )
+                            .function
+                    }
+                };
                 let function_path = app.function_path.clone();
                 let function_span = app.function_span;
                 let argument_names = app.argument_names.clone();

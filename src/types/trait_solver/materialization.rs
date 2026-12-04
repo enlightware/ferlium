@@ -662,7 +662,7 @@ impl<'a> TraitSolver<'a> {
         let arguments = CallArgument::from_values_and_passing(argument_values, argument_passing);
 
         let apply = NodeKind::StaticApply(b(StaticApplication {
-            function: function_id,
+            function: function_id.into(),
             function_path: None,
             function_span: fn_span,
             extra_arguments: explicit_runtime_args,

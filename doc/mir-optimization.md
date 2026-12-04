@@ -727,7 +727,7 @@ callees first, and optimization starts by calling the `ref` member for both. A r
 one element are then calls of one function, which call CSE merges.
 
 Call CSE runs inside each optimization round after specialization and before inlining. On
-`swap#spec:[int]`, four `array_index::ref_mut` calls become two before the accessor is copied, so the
+`swap#spec:[int]`, four `array_index::ref` calls become two before the accessor is copied, so the
 final body has two bounds/index computations and two `buffer_slot` calls rather than four of each.
 
 The operation pass merges repeated `subfield` and `dict_entry` operations by **dominator-based value

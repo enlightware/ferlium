@@ -7990,3 +7990,259 @@ fn a_local_bound_to_a_subscript_typed_field_is_a_subscript() {
         assert_val_eq!(run_experimental_subscript_source(&source), int(1), "{name}");
     }
 }
+
+/// An element of which the access is known only once types are solved is read and written as
+/// one of which it is known at once.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_array_element_is_accessed_as_its_use_turns_out() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(
+            "let mut a = [1, 2];
+             let f = |v| { v += 5; };
+             let g = |v| v;
+             f(a[0]);
+             let before = g(a[0]);
+             f(a[1]);
+             before * 100 + a[0] * 10 + a[1]"
+        ),
+        int(667)
+    );
+    assert_val_eq!(
+        session.run(
+            "let mut a = [1, 2];
+             let swap_them = |x, y| { let t = x; x = y; y = t; };
+             swap_them(a[0], a[1]);
+             a[0] * 10 + a[1]"
+        ),
+        int(21)
+    );
+    session
+        .fail_compilation("fn r(a: [int]) { let f = |v| { v += 5; }; f(a[0]) }")
+        .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+    session
+        .fail_compilation(
+            "fn r(a: &mut [int]) {
+                 let swap_them = |x, y| { let t = x; x = y; y = t; };
+                 swap_them(a[0], a[0])
+             }",
+        )
+        .expect_mutable_paths_overlap();
+}
+
+/// An element of a temporary array lives as long as the call that receives it, also where the
+/// access is known only once types are solved, and through a subscript value.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_element_of_a_temporary_array_lives_through_the_call_that_receives_it() {
+    let mut session = TestSession::new();
+    assert_val_eq!(session.run("let f = |v| v; f([1, 2][0])"), int(1));
+    assert_val_eq!(
+        session.run(
+            "fn make() -> [int] { [5, 6] }
+             let f = |v| v;
+             f(make()[-1]) * 10 + f([[1, 2], [3]][0][1])"
+        ),
+        int(62)
+    );
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript at<A>(xs: &access [A], i: int) -> A {
+            ref mut { return xs[i] }
+        }
+        fn make() -> [int] { [5, 6] }
+        fn g(v: int) -> int { v }
+        let s = if true { at } else { at };
+        let t = if true { at } else { at };
+        let f = |v| v;
+        f([1, 2]->[s](0)) * 100 + g(make()->[s](1)) * 10 + f([[1, 2], [3]]->[t](0)->[s](1))
+    "# });
+    assert_val_eq!(value, int(162));
+}
+
+/// A direct call of a member takes the instantiation of the subscript, whose quantifiers are
+/// in the order of the members' ones whatever the order in which its type mentions them.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_member_called_directly_takes_the_instantiation_of_its_subscript() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript first<A, B>(x: &access (B, A)) -> B {
+            ref mut { return x.0 }
+        }
+        fn read(x: (int, bool)) -> int { let f = |v| v; f(x->[first]) }
+        fn read_generic<A, B>(x: (A, B)) -> A { let f = |v| v; f(x->[first]) }
+        fn bump(x: (int, bool)) -> int {
+            let mut y = x;
+            let f = |v| { v += 1; };
+            f(y->[first]);
+            y->[first]
+        }
+        read((17, true)) * 100 + read_generic((3, "a")) * 10 + bump((1, false))
+    "# });
+    assert_val_eq!(value, int(1732));
+}
+
+/// A subscript named where it is written keeps the indices of its arguments apart in an
+/// assignment, also through a local whose subscript is known only once types are solved.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_assignment_through_a_named_subscript_keeps_its_indices_apart() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript pick(a: &mut [int], i: &mut int, j: &mut int) -> int {
+            mut { return a[i + j] }
+        }
+        let p = if true { pick } else { pick };
+        let mut a = [1, 2, 3, 4];
+        let mut b = [1, 1];
+        a->[p](b[0], b[1]) = 8;
+        a->[pick](b[0], b[1]) += 1;
+        a[2]
+    "# });
+    assert_val_eq!(value, int(9));
+}
+
+/// An access whose member is known only once types are solved, within a subscript of the same
+/// recursive group, calls that member with the instantiation that the group gives it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_late_access_within_its_recursive_subscript_takes_the_group_instantiation() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript at<A>(xs: &access [A], i: int) -> A {
+            ref mut {
+                if i > 0 {
+                    let g = |v| v;
+                    let k = g(xs->[at](i - 1));
+                };
+                return xs[i]
+            }
+        }
+        let mut a = [1, 2, 3];
+        let f = |v| { v += 10; };
+        f(a->[at](2));
+        a->[at](1) + a[2]
+    "# });
+    assert_val_eq!(value, int(15));
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript held<! E, F>(slot: &mut (() -> int ! F), x: () -> int) -> (() -> int ! F) {
+            ref {
+                if false {
+                    let g = |v| v;
+                    let z = g(slot->[held](x));
+                    z();
+                };
+                slot
+            }
+            mut { slot }
+        }
+        let mut slot = || 5;
+        let f = slot->[held](|| idiv(1, 0));
+        f()
+    "# });
+    assert_val_eq!(value, int(5));
+}
+
+/// A value held while the slide of an access runs needs its `Value` only if the member that the
+/// access takes may fail, whether that member is known where the access is written or once types
+/// are solved, through a named subscript or one that a type declares for a field.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
+    let subscripts = indoc! { r#"
+        #[private_repr]
+        struct S { a: int }
+        subscript cell(x: &access int) -> int {
+            ref {
+                let n = x;
+                yield n;
+                panic("ref")
+            }
+            mut {
+                let mut n = x;
+                yield n;
+                x = n
+            }
+        }
+        subscript S.val(self) -> int {
+            ref {
+                let n = self.a;
+                yield n;
+                panic("ref")
+            }
+            mut {
+                let mut n = self.a;
+                yield n;
+                self.a = n
+            }
+        }
+    "# };
+    for access in ["x->[cell]", "s.val"] {
+        for (lambda, held) in [
+            ("let w = |v| { v += 1; make() };", ""),
+            ("let w: (&mut int) -> R = |v| { v += 1; make() };", ""),
+            ("let w = |v| { let k = v + 1; make() };", " where R: Value"),
+            (
+                "let w: (int) -> R = |v| { let k = v + 1; make() };",
+                " where R: Value",
+            ),
+        ] {
+            let fails = if held.is_empty() { "" } else { "fallible, " };
+            let src = formatdoc! { r#"
+                {subscripts}
+                pub fn go<R>(make: () -> R) -> R {{
+                    let mut x = 3;
+                    let mut s = S {{ a: 3 }};
+                    {lambda}
+                    w({access})
+                }}
+            "# };
+            assert_eq!(
+                signature(&mut experimental_session(), &src, "go").trim_end(),
+                format!("fn go<R ! e₀>(make: () -> R ! e₀) -> R ! ({fails}e₀){held}")
+                    .replace("! (e₀)", "! e₀"),
+                "{access}: {lambda}"
+            );
+        }
+    }
+
+    // A member that returns a place has no slide: what can fail in it runs before the place
+    // is given, so nothing that follows is held, even if the other member yields.
+    let subscripts = indoc! { r#"
+        #[private_repr]
+        struct T { items: [int] }
+        subscript first(x: &access [int]) -> int {
+            ref {
+                let n = 1;
+                yield n
+            }
+            mut { return x[0] }
+        }
+        subscript T.first(self) -> int {
+            ref {
+                let n = 1;
+                yield n
+            }
+            mut { return self.items[0] }
+        }
+    "# };
+    for access in ["xs->[first]", "t.first"] {
+        for lambda in [
+            "let w = |v| { v += 1; make() };",
+            "let w: (&mut int) -> R = |v| { v += 1; make() };",
+        ] {
+            let src = formatdoc! { r#"
+                {subscripts}
+                pub fn go<R>(make: () -> R) -> R {{
+                    let mut xs = [3];
+                    let mut t = T {{ items: [3] }};
+                    {lambda}
+                    w({access})
+                }}
+            "# };
+            assert_eq!(
+                signature(&mut experimental_session(), &src, "go").trim_end(),
+                "fn go<R ! e₀>(make: () -> R ! e₀) -> R ! (fallible, e₀)",
+                "{access}: {lambda}"
+            );
+        }
+    }
+}

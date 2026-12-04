@@ -9,7 +9,7 @@
 //! into the duplicate's out-slot. This
 //! covers both caller-rooted `AddressorPlace` calls and environment-independent `Value` calls whose
 //! result is `TrivialCopy`. That is the economical point: `swap#spec:[int]` has four calls to
-//! `array_index::ref_mut` but only two distinct `(array, index)` pairs, so only two accessor bodies
+//! `array_index::ref` but only two distinct `(array, index)` pairs, so only two accessor bodies
 //! are subsequently copied; `(x - y) * (x - y)` similarly computes the subtraction once. After
 //! inlining, dominator-based value numbering merges repeated `subfield` chains which the remaining
 //! accessor copies expose.

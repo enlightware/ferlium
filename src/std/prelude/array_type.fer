@@ -95,7 +95,7 @@ fn array_physical_offset_unchecked<A>(array: [A], offset: int) -> int {
 /// Projects the element at a logical offset already proved to be in the array.
 ///
 /// Internal precondition: `0 <= offset < array.len`.
-subscript array_offset_unchecked<A>(array: [A], offset: int) -> A {
+subscript array_offset_unchecked<A>(array: &access [A], offset: int) -> A {
 	ref mut {
 		return effects_unsafe {
 			array.data->[buffer_slot](array.start + offset, Value::<A>::SIZE)
@@ -103,7 +103,7 @@ subscript array_offset_unchecked<A>(array: [A], offset: int) -> A {
 	}
 }
 
-subscript array_index<A>(array: [A], index: int) -> A {
+subscript array_index<A>(array: &access [A], index: int) -> A {
 	ref mut {
 		let len = array.len;
 		let resolved = array_resolve_index(index, len);

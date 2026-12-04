@@ -187,10 +187,10 @@ pub(crate) enum KnownCallee {
     ArrayResolveIndex,
     /// `array_index_out_of_bounds(index, len)` — the diverging failure of an inlined bounds check.
     ArrayIndexOutOfBounds,
-    /// The mutable member of `array_index(array, index)` — projects the element selected by a
+    /// The `ref` member of `array_index(array, index)` — projects the element selected by a
     /// signed index, or panics when that index is out of range.
     ArrayIndex,
-    /// The mutable member of `array_offset_unchecked(array, offset)` — projects the element at an
+    /// The `ref` member of `array_offset_unchecked(array, offset)` — projects the element at an
     /// offset whose `0 <= offset < len(array)` precondition the caller has established.
     ArrayOffsetUnchecked,
     /// `Iterator<RangeIterator>::next(iterator)` — advances `iterator.next` by one step towards
@@ -369,8 +369,8 @@ impl KnownCallees {
         let int_bit_and = resolver.method(BITS_TRAIT_NAME, int_type(), "bit_and");
         let int_cmp = resolver.method(ORD_TRAIT_NAME, int_type(), "cmp");
         let array_loop_indices_check = resolver.function("array_loop_indices_check");
-        let array_index = resolver.subscript_mut_member("array_index");
-        let array_offset_unchecked = resolver.subscript_mut_member("array_offset_unchecked");
+        let array_index = resolver.subscript_ref_member("array_index");
+        let array_offset_unchecked = resolver.subscript_ref_member("array_offset_unchecked");
         resolver.assert_retargetable(array_index, array_offset_unchecked);
         let raw_float: Vec<_> = [
             (RAW_FLOAT_ADD_FUNCTION_NAME, KnownCallee::RawFloatAdd),
@@ -771,16 +771,16 @@ impl Resolver<'_> {
         FunctionId::new(STD_MODULE_ID, local)
     }
 
-    /// The shared mutable member implementation of a std addressor subscript.
-    fn subscript_mut_member(&self, name: &str) -> FunctionId {
+    /// The `ref` member of a std subscript, which optimized code also calls to write.
+    fn subscript_ref_member(&self, name: &str) -> FunctionId {
         let name = ustr(name);
         let member = self
             .std_module
             .get_subscript(name)
             .unwrap_or_else(|| panic!("std declares no subscript `{name}`"))
-            .mut_member
+            .ref_member
             .as_ref()
-            .unwrap_or_else(|| panic!("std subscript `{name}` has no mutable member"));
+            .unwrap_or_else(|| panic!("std subscript `{name}` has no `ref` member"));
         FunctionId::new(STD_MODULE_ID, member.function)
     }
 

@@ -3857,3 +3857,38 @@ fn an_exported_complete_clause_writes_only_public_requirements() {
         }
     }
 }
+
+/// A subscript that another module imports is accessed by its name there, whether the access is
+/// known where it is written or only once types are solved.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_imported_subscript_is_accessed_by_its_name() {
+    let mut session = TestSession::new();
+    session.allow_experimental();
+    compile_module(
+        &mut session,
+        "a",
+        indoc! { r#"
+            pub subscript cell(xs: &access [int], i: int) -> int {
+                ref mut { return xs[i] }
+            }
+        "# },
+    );
+    compile_module(
+        &mut session,
+        "b",
+        indoc! { r#"
+            use a::cell;
+
+            pub fn run() -> int {
+                let mut xs = [1, 2, 3];
+                xs->[cell](0) += 10;
+                let f = |v| { v += 20; };
+                f(xs->[cell](1));
+                let g = |v| v;
+                xs->[cell](2) * 1000 + g(xs->[cell](0)) * 10 + xs[1]
+            }
+        "# },
+    );
+    assert_val_eq!(session.run("b::run()"), int(3132));
+}

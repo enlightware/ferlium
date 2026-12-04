@@ -1082,7 +1082,7 @@ mod tests {
     }
 
     /// The case the whole analysis exists for, and the one that needs the call graph: over the
-    /// standard library, `array_index::ref_mut` roots in its array — but only by way of
+    /// standard library, the members of `array_index` root in their array — but only by way of
     /// `buffer_slot`, an intrinsic which *declares* its own root. One derived link on top of one
     /// declared one.
     #[test]
@@ -1132,19 +1132,18 @@ mod tests {
                 .repeatable,
             "the native also declares its stable address computation"
         );
-        assert_eq!(
-            provenances
-                .summary(named("array_index::ref_mut"))
-                .provenance,
-            ResultProvenance::Argument(ArgumentId::RECEIVER),
-            "and the accessor above it derives the same root through it"
-        );
-        assert!(
-            provenances
-                .summary(named("array_index::ref_mut"))
-                .repeatable,
-            "array indexing inherits stable address computation through buffer_slot"
-        );
+        for member in ["array_index::ref#", "array_index::mut#"] {
+            let summary = provenances.summary(named(member));
+            assert_eq!(
+                summary.provenance,
+                ResultProvenance::Argument(ArgumentId::RECEIVER),
+                "and the accessor above it derives the same root through it"
+            );
+            assert!(
+                summary.repeatable,
+                "array indexing inherits stable address computation through buffer_slot"
+            );
+        }
     }
 
     /// What storing the summaries buys: a user accessor wrapping `std`'s array indexing roots in

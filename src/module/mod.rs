@@ -377,6 +377,14 @@ impl SubscriptDefinition {
         }
     }
 
+    /// The member `kind`, if the bundle has it.
+    pub fn member(&self, kind: SubscriptMemberKind) -> Option<&SubscriptMember> {
+        match kind {
+            SubscriptMemberKind::Ref => self.ref_member.as_ref(),
+            SubscriptMemberKind::Mut => self.mut_member.as_ref(),
+        }
+    }
+
     /// Return the resolved shared signature, if this bundle has emitted its members.
     pub fn resolved_signature(&self) -> Option<&SubscriptSignature> {
         match &self.signature {
@@ -453,11 +461,37 @@ impl SubscriptDefinition {
             subscript_member_type(owner, self.ref_member.as_ref()),
             subscript_member_type(owner, self.mut_member.as_ref()),
         );
-        Some(if inferring {
-            TypeScheme::new_just_type(ty)
-        } else {
-            TypeScheme::new_infer_quantifiers_with_constraints(ty, signature.constraints.clone())
+        if inferring {
+            return Some(TypeScheme::new_just_type(ty));
+        }
+        // The members have the same quantifiers, in an order of their own: the subscript takes
+        // them, so that an instantiation of the subscript is one of the member that an access
+        // takes.
+        let member = &self.first_member_definition(owner).ty_scheme;
+        Some(TypeScheme {
+            ty_quantifiers: member.ty_quantifiers.clone(),
+            eff_quantifiers: member.eff_quantifiers.clone(),
+            ty,
+            constraints: signature.constraints.clone(),
         })
+    }
+
+    /// The names of the arguments of the members, which they share.
+    pub fn argument_names(&self, owner: &Module) -> Vec<Ustr> {
+        self.first_member_definition(owner).arg_names.clone()
+    }
+
+    /// The definition of the first member, which shares its signature with the other.
+    fn first_member_definition<'m>(&self, owner: &'m Module) -> &'m CallableDefinition {
+        let member = self
+            .ref_member
+            .as_ref()
+            .or(self.mut_member.as_ref())
+            .expect("a subscript has a member");
+        &owner
+            .get_function_by_id(member.function)
+            .expect("subscript member function should exist")
+            .definition
     }
 }
 
@@ -475,7 +509,18 @@ fn subscript_member_type(
     ))
 }
 
-fn subscript_result_convention(provenance: YieldProvenance) -> SubscriptResultConvention {
+impl From<SubscriptResultConvention> for YieldProvenance {
+    fn from(convention: SubscriptResultConvention) -> Self {
+        match convention {
+            SubscriptResultConvention::YieldedOnce => Self::YieldedOnce,
+            SubscriptResultConvention::AddressorPlace => Self::AddressorPlace,
+        }
+    }
+}
+
+pub(crate) fn subscript_result_convention(
+    provenance: YieldProvenance,
+) -> SubscriptResultConvention {
     match provenance {
         YieldProvenance::YieldedOnce => SubscriptResultConvention::YieldedOnce,
         YieldProvenance::AddressorPlace => SubscriptResultConvention::AddressorPlace,

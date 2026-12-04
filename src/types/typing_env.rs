@@ -20,11 +20,11 @@ use crate::{
     },
     module::{
         FunctionId, LocalDecl, LocalDeclId, LocalFunctionId, Module, ModuleEnv, ModuleId,
-        SubscriptDefinition, SubscriptId, SubscriptMember, TraitId, TypeDefLookupResult,
-        UModuleFunction, id::Id,
+        SubscriptDefinition, SubscriptId, TraitId, TypeDefLookupResult, UModuleFunction, id::Id,
     },
     std::{STD_MODULE_ID, array::array_type as std_array_type},
     types::{
+        mutability::MutType,
         r#trait::TraitMethodIndex,
         r#type::{CallResultConvention, Type, TypeVar},
         type_inference::substitution::InstSubst,
@@ -43,12 +43,6 @@ pub type GetFunctionData<'a> = (
 );
 pub type GetFunctionWithPathData<'a> = (ast::Path, GetFunctionData<'a>);
 pub type GetSubscriptData<'a> = (&'a SubscriptDefinition, SubscriptId, Option<ModuleId>);
-pub type GetSubscriptMemberData<'a> = (
-    &'a SubscriptDefinition,
-    &'a SubscriptMember,
-    GetFunctionData<'a>,
-);
-pub type GetSubscriptMemberWithPathData<'a> = (ast::Path, GetSubscriptMemberData<'a>);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SubscriptMemberTypingContext {
@@ -56,13 +50,39 @@ pub(crate) struct SubscriptMemberTypingContext {
     pub(crate) requires_mutable_place: bool,
 }
 
+/// Whether what runs after an accessor yielded may fail, as far as is known where the access
+/// is built, for each member that the access may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlideFailure {
+    pub(crate) by_value: bool,
+    pub(crate) mutable: bool,
+}
+
+impl SlideFailure {
+    /// The same whichever member the access takes.
+    pub(crate) fn uniform(may_fail: bool) -> Self {
+        Self {
+            by_value: may_fail,
+            mutable: may_fail,
+        }
+    }
+
+    /// Whether the slide may fail for a member that the access may take.
+    pub(crate) fn any(self) -> bool {
+        self.by_value || self.mutable
+    }
+}
+
 /// What runs once an accessor open around what is being built ends: a value that leaves
 /// crosses it before it arrives.
 #[derive(Debug)]
 pub(crate) enum OpenSlide {
-    /// The slide of an accessor that may fail. A value that crosses it is held until it has
-    /// run, so that it can be dropped if it fails.
-    MayFail,
+    /// The slide of an accessor that may fail, for a member that its access `access` may take.
+    /// A value that crosses it is held until it has run, so that it can be dropped if it fails.
+    MayFail {
+        failure: SlideFailure,
+        access: MutType,
+    },
     /// The slides of the access chain of the argument bound to `argument`, one of which may
     /// fail, if that chain stays open, which is known with the mode of the argument. The
     /// values that cross them are `held` until then.
@@ -104,19 +124,6 @@ impl YieldTypingContext {
             yielded_nodes: Vec::new(),
         }
     }
-}
-
-fn select_subscript_member(
-    subscript: &SubscriptDefinition,
-    subscript_name: Ustr,
-    mut_member: bool,
-) -> &SubscriptMember {
-    if mut_member {
-        subscript.mut_member.as_ref()
-    } else {
-        subscript.ref_member.as_ref()
-    }
-    .unwrap_or_else(|| panic!("std subscript {subscript_name} member should be available"))
 }
 
 /// A typing environment, mapping local variable names to types.
@@ -395,59 +402,36 @@ impl<'m> TypingEnv<'m> {
         Ok((path, function))
     }
 
-    pub fn get_std_subscript_member(
+    /// The std subscript `subscript_name`, whether std is being compiled or not.
+    pub fn get_std_subscript(
         &mut self,
         subscript_name: Ustr,
-        mut_member: bool,
         span: Location,
-    ) -> Result<GetSubscriptMemberWithPathData<'_>, InternalCompilationError> {
+    ) -> (ast::Path, SubscriptId, SubscriptDefinition) {
         let path = ast::Path::new(vec![(ustr("std"), span), (subscript_name, span)]);
-        let member = if self.current_module_id() == STD_MODULE_ID
-            && let Some(subscript) = self.module_env.current.get_subscript(subscript_name)
-        {
-            let member = select_subscript_member(subscript, subscript_name, mut_member);
-            let function = self
-                .module_env
-                .current
-                .get_function_by_id(member.function)
-                .expect("std subscript function id should be valid");
-            (
-                subscript,
-                member,
-                (
-                    &function.definition,
-                    self.function_id(self.current_module_id(), member.function),
-                    None,
-                    function.code.runtime_argument_passing().map(<[_]>::to_vec),
-                ),
-            )
-        } else {
-            let source_module = self
-                .module_env
-                .modules
-                .get(STD_MODULE_ID)
-                .unwrap()
-                .module()
-                .unwrap();
-            let subscript = source_module
-                .get_subscript(subscript_name)
+        if self.current_module_id() != STD_MODULE_ID {
+            self.new_deps.insert(STD_MODULE_ID);
+        }
+        let (id, definition) = {
+            let owner = if self.current_module_id() == STD_MODULE_ID {
+                self.module_env.current
+            } else {
+                self.module_env
+                    .modules
+                    .get(STD_MODULE_ID)
+                    .and_then(|entry| entry.module())
+                    .expect("std should be loaded")
+            };
+            let id = owner
+                .get_local_subscript_id(subscript_name)
                 .unwrap_or_else(|| panic!("std subscript {subscript_name} should be available"));
-            let member = select_subscript_member(subscript, subscript_name, mut_member);
-            let function = source_module
-                .get_function_by_id(member.function)
-                .expect("std subscript function id should be valid");
-            (
-                subscript,
-                member,
-                (
-                    &function.definition,
-                    self.function_id(STD_MODULE_ID, member.function),
-                    Some(STD_MODULE_ID),
-                    function.code.runtime_argument_passing().map(<[_]>::to_vec),
-                ),
-            )
+            let definition = owner
+                .get_subscript_by_id(id)
+                .expect("std subscript id should be valid")
+                .clone();
+            (SubscriptId::new(STD_MODULE_ID, id), definition)
         };
-        Ok((path, member))
+        (path, id, definition)
     }
 
     pub fn get_type_def(
