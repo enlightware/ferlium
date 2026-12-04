@@ -19,6 +19,8 @@ pub(crate) struct GivenId(pub usize);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EvidenceUses {
+    /// Whether the functions that make obligations, and the givens that they use, are
+    /// recorded. Obligations have identities either way.
     enabled: bool,
     // Probes usually only read provenance. Share it with snapshots until a
     // real update; lexical ownership and enablement remain local to each copy.
@@ -35,9 +37,16 @@ struct EvidenceData {
 #[derive(Clone, Debug)]
 struct OriginGroup {
     parent: usize,
-    // None is an explicit unowned contributor, preserved by union like any owner.
-    // A root's set is always nonempty; no separate conservative flag is needed.
-    owners: FxHashSet<Option<LocalFunctionId>>,
+    // An obligation that no function owns is an explicit contributor, preserved by union as
+    // the owners are: a root is unowned or has owners.
+    unowned: bool,
+    owners: FxHashSet<LocalFunctionId>,
+}
+
+impl OriginGroup {
+    fn size(&self) -> usize {
+        self.owners.len() + usize::from(self.unowned)
+    }
 }
 
 impl EvidenceUses {
@@ -57,14 +66,12 @@ impl EvidenceUses {
     }
 
     pub fn fresh_origin(&mut self) -> ConstraintOrigin {
-        if !self.enabled {
-            return ConstraintOrigin::default();
-        }
         let data = Rc::make_mut(&mut self.data);
         let index = data.groups.len();
         data.groups.push(OriginGroup {
             parent: index,
-            owners: FxHashSet::from_iter([None]),
+            unowned: true,
+            owners: FxHashSet::default(),
         });
         ConstraintOrigin::new(index)
     }
@@ -90,17 +97,15 @@ impl EvidenceUses {
         let index = self.ensure_origin(origin);
         // Ownership is assigned once, before this obligation is solved or merged.
         debug_assert_eq!(self.root(index), index);
-        debug_assert_eq!(self.data.groups[index].owners.len(), 1);
         let group = &mut Rc::make_mut(&mut self.data).groups[index];
-        let was_unowned = group.owners.remove(&None);
-        debug_assert!(was_unowned);
-        group.owners.insert(Some(owner));
+        debug_assert!(group.unowned && group.owners.is_empty());
+        group.unowned = false;
+        group.owners.insert(owner);
     }
 
+    /// Makes the obligations of `kept` and `removed` one, as when one is discarded for the
+    /// other.
     pub fn merge(&mut self, kept: ConstraintOrigin, removed: ConstraintOrigin) {
-        if !self.enabled {
-            return;
-        }
         let left = self.ensure_origin(kept);
         let right = self.ensure_origin(removed);
         let mut left = self.root(left);
@@ -108,12 +113,14 @@ impl EvidenceUses {
         if left == right {
             return;
         }
-        if self.data.groups[left].owners.len() < self.data.groups[right].owners.len() {
+        if self.data.groups[left].size() < self.data.groups[right].size() {
             std::mem::swap(&mut left, &mut right);
         }
         let data = Rc::make_mut(&mut self.data);
         data.groups[right].parent = left;
+        let unowned = data.groups[right].unowned;
         let owners = std::mem::take(&mut data.groups[right].owners);
+        data.groups[left].unowned |= unowned;
         data.groups[left].owners.extend(owners);
     }
 
@@ -131,13 +138,14 @@ impl EvidenceUses {
         let Some(index) = origin.index() else {
             return vec![None];
         };
-        let mut owners = self.data.groups[self.root(index)]
-            .owners
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        owners.sort_by_key(|owner| owner.map(|owner| owner.as_index()));
-        owners
+        let group = &self.data.groups[self.root(index)];
+        let mut owners = group.owners.iter().copied().collect::<Vec<_>>();
+        owners.sort_by_key(|owner| owner.as_index());
+        let unowned = group.unowned.then_some(None);
+        unowned
+            .into_iter()
+            .chain(owners.into_iter().map(Some))
+            .collect()
     }
 
     /// Whether functions own the obligation of `origin` and `owner` is not one of them.
@@ -145,8 +153,8 @@ impl EvidenceUses {
         let Some(index) = origin.index() else {
             return false;
         };
-        let owners = &self.data.groups[self.root(index)].owners;
-        !owners.contains(&None) && !owners.contains(&Some(owner))
+        let group = &self.data.groups[self.root(index)];
+        !group.unowned && !group.owners.contains(&owner)
     }
 
     pub fn record(&mut self, origin: ConstraintOrigin, given: GivenId) {
@@ -163,10 +171,9 @@ impl EvidenceUses {
                 return false;
             }
             let group = &self.data.groups[self.root(*index)];
-            let owners = &group.owners;
             // An obligation introduced outside a registered function scope must
             // never make a supplied dictionary disappear from the ABI.
-            owners.contains(&None) || owners.contains(&Some(owner))
+            group.unowned || group.owners.contains(&owner)
         })
     }
 }
@@ -179,13 +186,14 @@ mod tests {
     #[test]
     fn evidence_snapshots_share_data_across_no_ops_and_owner_changes() {
         let mut uses = EvidenceUses::default();
-        let disabled = uses.clone();
         let owner = LocalFunctionId::from_index(0);
-        let missing = ConstraintOrigin::default();
-        assert_eq!(uses.fresh_origin(), missing);
-        uses.register(missing, owner);
-        uses.merge(missing, missing);
-        uses.record(missing, GivenId(0));
+        // Obligations have identities also while their owners are not recorded.
+        let first = uses.fresh_origin();
+        assert!(first.index().is_some());
+        let disabled = uses.clone();
+        uses.register(first, owner);
+        uses.merge(first, first);
+        uses.record(first, GivenId(0));
         uses.enable();
         uses.replace_active_owner(Some(owner));
         assert!(Rc::ptr_eq(&uses.data, &disabled.data));
@@ -197,7 +205,7 @@ mod tests {
         uses.register(origin, owner);
         uses.record(origin, GivenId(0));
         assert!(!Rc::ptr_eq(&uses.data, &unowned.data));
-        assert!(unowned.data.groups[0].owners.contains(&None));
+        assert!(unowned.data.groups[origin.index().unwrap()].unowned);
         let snapshot = uses.clone();
         uses.merge(origin, origin);
         uses.enable();

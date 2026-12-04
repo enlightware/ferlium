@@ -4,21 +4,28 @@
 use std::{borrow::Borrow, slice::from_ref};
 
 use itertools::Itertools;
+use ustr::Ustr;
 
-use super::{selection::SelectionPhase, substitution::InstSubst, unify::UnifiedTypeInference};
+use super::{
+    selection::SelectionPhase,
+    substitution::InstSubst,
+    unify::{FieldAnswer, UnifiedTypeInference},
+};
 use crate::{
     FxHashMap, FxHashSet,
+    ast::UnnamedArg,
     compiler::error::InternalCompilationError,
+    containers::b,
     hir::{
-        self, NodeArena, NodeId, NodeKind, StaticCallee,
+        self, FieldAccessTakes, FnInstData, NodeArena, NodeId, NodeKind, StaticCallee,
         borrow_checker::{
             BorrowContext, argument_snapshots, bound_place_needs_snapshot, call_arguments,
         },
         function::ArgConvention,
     },
     module::{
-        LocalDecl, LocalDeclId, ModuleEnv, PendingTakeLocalValueMode, SubscriptMemberKind, TraitId,
-        id::Id,
+        FunctionId, LocalDecl, LocalDeclId, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
+        SubscriptMemberKind, TraitId, id::Id, subscript_result_convention,
     },
     parser::location::Location,
     std::{
@@ -30,8 +37,8 @@ use crate::{
     },
     types::{
         mutability::MutType,
-        trait_solver::{TraitSolver, TraitSolverProbe},
-        r#type::{ArgumentId, CallResultConvention, Type, TypeKind, TypeVar},
+        trait_solver::{DeclaredFieldUse, TraitSolver, TraitSolverProbe},
+        r#type::{ArgumentId, CallImplType, CallResultConvention, FnType, Type, TypeKind, TypeVar},
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
         type_scheme::PubTypeConstraint,
@@ -431,7 +438,7 @@ impl UnifiedTypeInference {
             self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
         }
         let mut calls = Vec::new();
-        let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls)?;
+        let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls, env)?;
         for local in &mut *locals {
             // A local demands the `Value` witness for either of two independent reasons, and both
             // must be asked for here: it needs the *ownership* methods when a deferred storage
@@ -506,16 +513,39 @@ impl UnifiedTypeInference {
     /// type of the value. Its receiver, where it is bound before the access, is bound as that member
     /// takes it: as the storage that it names if the member returns a place, which is then
     /// within it, and else as the subscript takes its receiver.
+    ///
+    /// A field access takes the form of the answer to its requirement once it has one, as an
+    /// access to a field of a type known where it is written is built: a projection of the
+    /// field that the type stores, or a call of the member of the subscript that the type
+    /// declares for it. An access built as one that yields, because what it takes might,
+    /// binds the place that it takes once that is known to be one, as an access known at once
+    /// does. A field access that stays in its form goes through evidence, which yields.
     fn set_value_call_passing(
         &mut self,
         arena: &mut NodeArena,
         node: NodeId,
         locals: &mut [LocalDecl],
         calls: &mut Vec<NodeId>,
+        env: ModuleEnv<'_>,
     ) -> Result<bool, InternalCompilationError> {
         let mut binds_values = false;
         for child in arena[node].kind.child_node_ids() {
-            binds_values |= self.set_value_call_passing(arena, child, locals, calls)?;
+            binds_values |= self.set_value_call_passing(arena, child, locals, calls, env)?;
+        }
+        if let Some(kind) = self.answered_field_access(arena, node, env)? {
+            arena[node].kind = kind;
+        }
+        if let NodeKind::WithYielded(with) = &arena[node].kind
+            && !matches!(arena[with.accessor].kind, NodeKind::FieldAccess(_))
+            && hir::node_is_place_reference(arena, with.accessor)
+        {
+            let with = with.clone();
+            arena[node].kind = NodeKind::WithPlace(hir::WithPlace {
+                place: with.accessor,
+                binding: with.binding,
+                body: with.body,
+                access: with.access,
+            });
         }
         let ty = match &arena[node].kind {
             NodeKind::FunctionApply(app) => &app.ty,
@@ -609,6 +639,47 @@ impl UnifiedTypeInference {
         }
         calls.push(node);
         Ok(binds_values)
+    }
+
+    /// The form of the field access `node` once the type of its receiver is known and the
+    /// requirement of the access is answered, if it is a field access and both are known.
+    fn answered_field_access(
+        &mut self,
+        arena: &NodeArena,
+        node: NodeId,
+        env: ModuleEnv<'_>,
+    ) -> Result<Option<NodeKind>, InternalCompilationError> {
+        let NodeKind::FieldAccess(field) = &arena[node].kind else {
+            return Ok(None);
+        };
+        let receiver_ty = self.substitute_in_type(arena[field.value].ty)?;
+        if receiver_ty.data().is_variable() {
+            return Ok(None);
+        }
+        let stored = || {
+            let index = stored_field_index(receiver_ty, field.field, env)
+                .expect("a field answered as stored is stored by the type");
+            NodeKind::Project(hir::Project::new(
+                field.value,
+                ProjectionIndex::from_index(index),
+            ))
+        };
+        let FieldAccessTakes::Answer(origin) = field.takes else {
+            return Ok(Some(stored()));
+        };
+        Ok(match self.field_answer(origin) {
+            None => None,
+            Some(FieldAnswer::Stored) => Some(stored()),
+            Some(FieldAnswer::Declared(field_use)) => {
+                let mut field_use = field_use.clone();
+                self.substitute_in_subscript_type_in_place(&mut field_use.required)?;
+                // The requirement waited for the mode of the access, which tells the member.
+                let member =
+                    SubscriptMemberKind::for_access(self.substitute_in_mut_type(field.access_mode))
+                        .expect("an access whose requirement is answered knows its mode");
+                Some(declared_field_call(field, &field_use, member, env))
+            }
+        })
     }
 
     /// Asks for the `Value` of the arguments under `node` that need a snapshot or a temporary,
@@ -1610,4 +1681,82 @@ impl UnifiedTypeInference {
         self.log_bounds_stats();
         Ok(())
     }
+}
+
+/// The index of `field` among the fields that a value of type `ty` stores, if it stores it.
+fn stored_field_index(ty: Type, field: Ustr, env: ModuleEnv<'_>) -> Option<usize> {
+    let named = ty.data().as_named().cloned();
+    let shape = match named {
+        Some(named) => env
+            .type_def(named.def)
+            .instantiated_shape_with_effects(&named.params, &named.effect_params),
+        None => ty,
+    };
+    match &*shape.data() {
+        TypeKind::Tuple(fields) => field
+            .as_str()
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index < fields.len()),
+        TypeKind::Record(fields) => fields.iter().position(|entry| entry.0 == field),
+        _ => None,
+    }
+}
+
+/// The call of the member `member` of the subscript that `field_use` uses for the access
+/// `field`, as an access to a field of a type known where it is written calls it.
+fn declared_field_call(
+    field: &hir::FieldAccess,
+    field_use: &DeclaredFieldUse,
+    member: SubscriptMemberKind,
+    env: ModuleEnv<'_>,
+) -> NodeKind {
+    let owner = env.subscript_owner_module(field_use.subscript);
+    let definition = owner
+        .get_subscript_by_id(field_use.subscript.subscript)
+        .expect("a declared field is used through a subscript");
+    let function = definition
+        .member(member)
+        .expect("the subscript has the member that the access takes, as its use checked");
+    let required = &field_use.required;
+    let required_member = required
+        .member(member)
+        .expect("the access asks for the member that it takes");
+    let fn_ty = FnType::new(
+        required.member_args(member),
+        required.ret,
+        required_member.effects.clone(),
+    );
+    let passing = if fn_ty.args[0].mut_ty.is_mutable() {
+        ArgConvention::MutableRef
+    } else {
+        ArgConvention::Let
+    };
+    // A use of a subscript of the group gets the instance of the member that it calls, as a
+    // use by name does.
+    let inst_data = if field_use.of_group {
+        FnInstData::none()
+    } else {
+        definition
+            .type_scheme(owner)
+            .expect("the signature of a subscript used by another group is known")
+            .instance_data(field_use.ty_args.clone(), field_use.eff_args.clone(), env)
+    };
+    NodeKind::StaticApply(b(hir::StaticApplication {
+        function: FunctionId::new(field_use.subscript.module, function.function).into(),
+        function_path: None,
+        function_span: field.field_span,
+        extra_arguments: Vec::new(),
+        arguments: vec![hir::CallArgument {
+            value: field.value,
+            passing,
+        }],
+        argument_names: definition.argument_names(owner),
+        argument_name_hint_policy: UnnamedArg::None,
+        ty: CallImplType::new(
+            fn_ty,
+            CallResultConvention::Subscript(subscript_result_convention(function.provenance)),
+        ),
+        inst_data,
+    }))
 }

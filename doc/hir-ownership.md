@@ -37,8 +37,9 @@ Generic projection evidence is passed as a real `SubscriptValue`.
 Explicit projection subscripts can satisfy that evidence directly; for structural fields, the compiler generates internal addressor subscripts when evidence is needed.
 Generated structural projection values currently do not need captured hidden evidence themselves.
 
-Unelaborated generic `FieldAccess` records whether the use needs the `ref` or `mut` member.
-Elaboration either lowers a still-generic receiver through subscript evidence, or collapses a receiver that has resolved concrete back to the direct field/addressor path.
+A `FieldAccess` is an access to a field of a receiver whose type is not known where it is written.
+Once inference answers its requirement, it becomes a projection of the stored field or a direct call of the declared subscript member, as when the type is known at once.
+One whose receiver stays generic goes through subscript evidence at elaboration.
 When a first-class subscript is used through an inferred abstract capability, the selected HIR call uses the yielded interface; a concrete addressor-place member may still be adapted by the runtime driver with no epilogue.
 
 Subscript members split by body shape.

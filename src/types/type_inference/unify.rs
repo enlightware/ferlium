@@ -149,6 +149,7 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
     expanded_value_applications_len: usize,
     field_references_len: usize,
     field_uses_len: usize,
+    field_answers_len: usize,
 }
 
 /// Equality state, retained bounds and public obligations during inference.
@@ -214,6 +215,19 @@ pub struct UnifiedTypeInference {
     /// The uses of the subscripts that types declare for fields, one for each requirement on
     /// a field that was answered with such a subscript, with the instance made for it.
     field_uses: Vec<DeclaredFieldUse>,
+    /// The answers to the requirements on fields, each with the identity of the requirement
+    /// that it answered: the index of its use in `field_uses` if it is a subscript that the
+    /// type declares, and `None` if it is the field that the type stores.
+    field_answers: Vec<(ConstraintOrigin, Option<usize>)>,
+}
+
+/// What the solver answered a requirement on a field with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FieldAnswer<'a> {
+    /// The field that the type stores.
+    Stored,
+    /// The use of the subscript that the type declares for the field.
+    Declared(&'a DeclaredFieldUse),
 }
 
 /// An access to a field whose receiver was not known when it was typed.
@@ -330,6 +344,19 @@ impl UnifiedTypeInference {
     /// The uses of declared fields made so far, in the variables of this inference.
     pub(crate) fn field_uses(&self) -> &[DeclaredFieldUse] {
         &self.field_uses
+    }
+
+    /// The answer to the requirement on a field identified by `origin`, if it has one yet. The
+    /// answer to a requirement is that of every requirement that was merged with it.
+    pub(crate) fn field_answer(&self, origin: ConstraintOrigin) -> Option<FieldAnswer<'_>> {
+        let (_, answer) = self
+            .field_answers
+            .iter()
+            .find(|(answered, _)| self.evidence_uses.same(*answered, origin))?;
+        Some(match answer {
+            Some(index) => FieldAnswer::Declared(&self.field_uses[*index]),
+            None => FieldAnswer::Stored,
+        })
     }
 
     /// The type variables that the instances of these uses still hold, each with the place of
@@ -878,6 +905,7 @@ impl UnifiedTypeInference {
             expanded_value_applications_len: self.expanded_value_applications.len(),
             field_references_len: self.field_references.len(),
             field_uses_len: self.field_uses.len(),
+            field_answers_len: self.field_answers.len(),
         }
     }
 
@@ -902,6 +930,7 @@ impl UnifiedTypeInference {
         self.field_references
             .truncate(snapshot.field_references_len);
         self.field_uses.truncate(snapshot.field_uses_len);
+        self.field_answers.truncate(snapshot.field_answers_len);
     }
 
     /// Keep the changes since `snapshot`, which a snapshot further out can still undo.
@@ -975,6 +1004,7 @@ impl UnifiedTypeInference {
             field_sites: vec![],
             field_references: vec![],
             field_uses: vec![],
+            field_answers: vec![],
         };
         // Keep source/inference order stable. Constraint equality deliberately ignores spans, so
         // iterating a hash set here made the diagnostic span and dictionary order depend on the
@@ -3208,6 +3238,8 @@ impl UnifiedTypeInference {
                     }
                 }
                 // The use keeps this instance to elaboration, as a use by name does.
+                self.field_answers
+                    .push((constraint.origin(), Some(self.field_uses.len())));
                 self.field_uses.push(DeclaredFieldUse {
                     field: *field,
                     span: field_span.use_site,
@@ -3292,6 +3324,7 @@ impl UnifiedTypeInference {
                 } else {
                     InvalidRecordFieldContext::StructuralField
                 };
+                self.field_answers.push((constraint.origin(), None));
                 // A requirement instantiated at a use reads its field in the generic function
                 // that the use instantiates, whose source this use does not show.
                 let site = if field_span.use_site == field_span.def_site {

@@ -24,12 +24,12 @@ use crate::{
     compiler::error::InternalCompilationError,
     containers::{SVec2, b},
     hir::value::LiteralValue,
-    hir::{self, FieldAccess, LoadLocal, NodeId, NodeKind, Project, StoreLocal},
+    hir::{self, FieldAccess, FieldAccessTakes, LoadLocal, NodeId, NodeKind, Project, StoreLocal},
     types::effects::{EffType, no_effects},
     types::mutability::MutType,
     types::r#type::Type,
     types::type_inference::expr::TypeInference,
-    types::type_scheme::{ProjectionRequirementKind, PubTypeConstraint},
+    types::type_scheme::PubTypeConstraint,
     types::typing_env::TypingEnv,
 };
 
@@ -533,7 +533,7 @@ impl TypeInference {
                                         bind_var_names[i].0,
                                         bind_var_names[i].1,
                                         MutType::constant(),
-                                        ProjectionRequirementKind::Structural,
+                                        FieldAccessTakes::Stored,
                                     ))
                                 };
                                 let project_inner_id = env.ir_arena.alloc(N::new(

@@ -29,9 +29,9 @@ use crate::{
     containers::{SVec2, b, continuous_hashmap_to_vec},
     format::FormatWith,
     hir::{
-        self, CallArgument, DrivenArgument, DrivenCallId, FieldAccess as HirFieldAccess, LoopId,
-        NodeArena, NodeId, NodeKind, Project as HirProject, StaticCallee, StoreLocal,
-        SubscriptMemberCallee, SubscriptMemberFunction, Variant as HirVariant,
+        self, CallArgument, DrivenArgument, DrivenCallId, FieldAccess as HirFieldAccess,
+        FieldAccessTakes, LoopId, NodeArena, NodeId, NodeKind, Project as HirProject, StaticCallee,
+        StoreLocal, SubscriptMemberCallee, SubscriptMemberFunction, Variant as HirVariant,
         addressor_place_base_argument_index,
         borrow_checker::{BorrowContext, argument_snapshots},
         function::{ArgConvention, CallableDefinition, arg_conventions_for_args},
@@ -71,7 +71,7 @@ use crate::{
         },
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, TypeMapper},
-        type_scheme::{ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
+        type_scheme::{ConstraintOrigin, ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
         typing_env::{LoopFrame, OpenSlide, SlideFailure, TypingEnv},
     },
 };
@@ -935,11 +935,17 @@ impl TypeInference {
         }
     }
 
-    pub fn add_pub_constraint(&mut self, mut pub_constraint: PubTypeConstraint) {
+    /// Adds `pub_constraint` as a new obligation, and returns its identity.
+    pub fn add_pub_constraint(
+        &mut self,
+        mut pub_constraint: PubTypeConstraint,
+    ) -> ConstraintOrigin {
         // A scheme obligation becomes a new inference obligation at each use.
-        pub_constraint.set_origin(self.evidence_uses.fresh_origin());
+        let origin = self.evidence_uses.fresh_origin();
+        pub_constraint.set_origin(origin);
         self.ty_constraints
             .push(TypeConstraint::Pub(pub_constraint));
+        origin
     }
 
     pub(crate) fn add_variant_payload_value_constraint(
@@ -2051,7 +2057,7 @@ impl TypeInference {
                             ustr(&index.to_string()),
                             index_span,
                             MutType::constant(),
-                            ProjectionRequirementKind::Structural,
+                            FieldAccessTakes::Stored,
                         ))
                     };
                     (node, element_ty, tuple_mut, effects)
@@ -4066,19 +4072,19 @@ impl TypeInference {
 
     /// Adds the requirement that depends on how `mode` takes something: `by_value` if it is by
     /// value and `mutable` if it is mutable, either of which may require nothing. While `mode`
-    /// is not known, the requirement waits for it.
+    /// is not known, the requirement waits for it. Returns the identity of the requirement.
     fn add_pub_constraint_by_mode(
         &mut self,
         mode: MutType,
         by_value: Option<PubTypeConstraint>,
         mutable: Option<PubTypeConstraint>,
-    ) {
+    ) -> ConstraintOrigin {
+        // The two are one use of evidence, whichever holds.
+        let origin = self.evidence_uses.fresh_origin();
         let held = match mode {
             MutType::Resolved(value) if value.is_mutable() => mutable,
             MutType::Resolved(_) => by_value,
             MutType::Variable(_) => {
-                // The two are one use of evidence, whichever holds.
-                let origin = self.evidence_uses.fresh_origin();
                 let form = |requirement: Option<PubTypeConstraint>| {
                     b(
                         requirement.map_or(TypeConstraint::Holds, |mut requirement| {
@@ -4092,12 +4098,14 @@ impl TypeInference {
                     by_value: form(by_value),
                     mutable: form(mutable),
                 });
-                return;
+                return origin;
             }
         };
-        if let Some(requirement) = held {
-            self.add_pub_constraint(requirement);
+        if let Some(mut requirement) = held {
+            requirement.set_origin(origin);
+            self.ty_constraints.push(TypeConstraint::Pub(requirement));
         }
+        origin
     }
 
     /// Infers the access of field `name` of the record node. With `declared`, the type of the
@@ -4171,7 +4179,7 @@ impl TypeInference {
         let uses_projection_evidence =
             declared || matches!(&*field_receiver_ty.data(), TypeKind::Variable(_));
         let mut projection_effects = None;
-        if uses_projection_evidence {
+        let takes = if uses_projection_evidence {
             let member_effects = self.fresh_effect_var_ty();
             projection_effects = Some(member_effects.clone());
             let member = SubscriptMemberType::new(
@@ -4192,11 +4200,11 @@ impl TypeInference {
                     ),
                 )
             };
-            self.add_pub_constraint_by_mode(
+            FieldAccessTakes::Answer(self.add_pub_constraint_by_mode(
                 mode,
                 Some(requirement(Some(member.clone()), None)),
                 Some(requirement(None, Some(member))),
-            );
+            ))
         } else {
             self.add_pub_constraint(PubTypeConstraint::new_structural_projection_subscript_is(
                 field_receiver_ty,
@@ -4205,7 +4213,8 @@ impl TypeInference {
                 field_span,
                 element_ty,
             ));
-        }
+            FieldAccessTakes::Stored
+        };
         let effects = projection_effects
             .as_ref()
             .map(|projection_effects| self.make_dependent_effect([&effects, projection_effects]))
@@ -4227,11 +4236,7 @@ impl TypeInference {
                 field,
                 field_span,
                 mode,
-                if uses_projection_evidence {
-                    ProjectionRequirementKind::All
-                } else {
-                    ProjectionRequirementKind::Structural
-                },
+                takes,
             )),
         };
         let node = env
@@ -4301,7 +4306,7 @@ impl TypeInference {
                 ustr(&index.to_string()),
                 index_span,
                 mode,
-                ProjectionRequirementKind::Structural,
+                FieldAccessTakes::Stored,
             ))
         };
         let node = env
@@ -6690,7 +6695,7 @@ impl TypeInference {
                         field_access.field,
                         field_access.field_span,
                         field_access.access_mode,
-                        field_access.requirement,
+                        field_access.takes,
                     ))
                 })
             }

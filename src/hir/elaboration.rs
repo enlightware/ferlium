@@ -92,10 +92,10 @@ use crate::{
     containers::{SVec2, b},
     hir::{
         self, ArgConvention, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node,
-        NodeArena, NodeKind, Project as HirProject, StaticApplication, StaticCallee, UNodeArena,
-        UNodeId, Unelaborated, VariantPayloadStorageSource, elaborated_final_call,
-        elaborated_node_is_place_reference, elaborated_place_names_storage,
-        emit_value_impl::function_value_method, value::LiteralValue,
+        NodeArena, NodeKind, StaticApplication, StaticCallee, UNodeArena, UNodeId, Unelaborated,
+        VariantPayloadStorageSource, elaborated_final_call, elaborated_node_is_place_reference,
+        elaborated_place_names_storage, emit_value_impl::function_value_method,
+        value::LiteralValue,
     },
     std::value::{
         check_representation, dynamic_product_member_layouts, generated_value_evidence_types,
@@ -109,8 +109,8 @@ use crate::{
         mutability::MutType,
         trait_solver::alpha_canonicalize_types_with_instantiation,
         r#type::{
-            CallImplType, CallResultConvention, FnArgType, FnType, SubscriptArgType,
-            SubscriptMemberType, SubscriptType, Type, TypeKind, TypeVar,
+            CallImplType, CallResultConvention, FnArgType, FnType, SubscriptType, Type, TypeKind,
+            TypeVar,
         },
         type_inference::substitution::InstSubst,
         type_like::TypeLike,
@@ -809,11 +809,10 @@ fn get_projection_subscript_node_kind(
     }))
 }
 
-/// A use of the subscript that a type declares for a field: the subscript, its members, and
-/// what it requires at the use.
+/// A use of the subscript that a type declares for a field: the subscript, and what it
+/// requires at the use.
 struct ElaboratedFieldUse {
     subscript: SubscriptId,
-    ty: SubscriptType,
     inst_data: hir::FnInstData,
 }
 
@@ -867,7 +866,6 @@ fn declared_field_use(
             };
             return Ok(Some(ElaboratedFieldUse {
                 subscript,
-                ty: scheme.ty,
                 inst_data,
             }));
         }
@@ -923,7 +921,6 @@ fn declared_field_use(
     let dicts_req = instantiate_dictionary_requirements(&requirements.requirements, &mut mapper);
     Ok(Some(ElaboratedFieldUse {
         subscript,
-        ty: scheme.ty,
         inst_data: hir::FnInstData::new(dicts_req, ty_args, eff_args),
     }))
 }
@@ -2424,67 +2421,6 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         }))
     }
 
-    /// The access to the field `field_name` of `child` when the type of `child`, known only
-    /// once its uses were inferred, declares a subscript for that field: a use of that
-    /// subscript, with the effects that inference gave to the access, `node_effects`. `None`
-    /// if the type declares none.
-    #[allow(clippy::too_many_arguments)]
-    fn declared_subscript_field_access(
-        &mut self,
-        child: ENodeId,
-        child_ty: Type,
-        field_name: Ustr,
-        field_span: Location,
-        access_mode: SubscriptMemberKind,
-        node_ty: Type,
-        node_effects: &EffType,
-        node_span: Location,
-    ) -> Result<Option<NodeKind<Elaborated>>, InternalCompilationError> {
-        let Some(field_use) = declared_field_use(
-            child_ty,
-            node_ty,
-            field_name,
-            field_span,
-            self.ctx,
-            &mut self.generated,
-        )?
-        else {
-            return Ok(None);
-        };
-        let member = |member: &Option<SubscriptMemberType>| {
-            member.as_ref().map(|member| {
-                SubscriptMemberType::new(node_effects.clone(), member.result_convention)
-            })
-        };
-        let subscript_ty = SubscriptType::new(
-            vec![SubscriptArgType::access(child_ty)],
-            node_ty,
-            member(&field_use.ty.ref_member),
-            member(&field_use.ty.mut_member),
-        );
-        let subscript_node_ty = Type::subscript_type(subscript_ty.clone());
-        let get_subscript = hir::GetSubscript {
-            subscript: field_use.subscript,
-            subscript_path: Path::new(vec![(field_name, node_span)]),
-            inst_data: field_use.inst_data,
-        };
-        let value = self.elaborate_get_subscript(
-            get_subscript,
-            subscript_node_ty,
-            &no_effects(),
-            node_span,
-        )?;
-        let value = self.alloc_elaborated_node(value, subscript_node_ty, no_effects(), node_span);
-        Ok(Some(self.subscript_field_access(
-            value,
-            &subscript_ty,
-            child,
-            field_name,
-            access_mode,
-            node_ty,
-        )))
-    }
-
     fn materialize_elaborated_place_value(
         &mut self,
         source: ENodeId,
@@ -2499,32 +2435,6 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             effects,
             span,
         ))
-    }
-
-    fn inline_yielded_binding_body(
-        &mut self,
-        binding: LocalDeclId,
-        place: ENodeId,
-        body: ENodeId,
-    ) -> Result<Option<NodeKind<Elaborated>>, InternalCompilationError> {
-        if matches!(&self.dst[place].kind, NodeKind::Block(_)) {
-            return Ok(None);
-        }
-        match &self.dst[body].kind {
-            NodeKind::LoadLocal(load) if load.id == binding => {
-                Ok(Some(self.dst[place].kind.clone()))
-            }
-            NodeKind::CloneValue(clone) => match &self.dst[clone.source].kind {
-                NodeKind::LoadLocal(load) if load.id == binding => {
-                    Ok(Some(NodeKind::CloneValue(hir::CloneValue {
-                        source: place,
-                        clone: clone.clone,
-                    })))
-                }
-                _ => Ok(None),
-            },
-            _ => Ok(None),
-        }
     }
 
     fn elaborate_node_iter(
@@ -3476,78 +3386,31 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 self.elaborate_construction(src, old, nodes, Record, ConstructionStorage::Inline)?
             }
             FieldAccess(field_access) => {
-                use TypeKind::*;
+                // A field access that inference did not give the form of the answer to its
+                // requirement goes through the evidence that the function is given for it.
                 let child_id = field_access.value;
                 let field_name = field_access.field;
                 let child = self.elaborate_node(src, child_id)?;
                 let child_ty = src[child_id].ty;
-                self.ensure_product_layout_evidence(child_ty, node_span)?;
-                let ty_data = child_ty.data();
-                let ty_data = if let Some(named) = ty_data.as_named() {
-                    let named = named.clone();
-                    drop(ty_data);
-                    self.ctx
-                        .trait_solver
-                        .type_def(named.def)
-                        .instantiated_shape_with_effects(&named.params, &named.effect_params)
-                        .data()
-                } else {
-                    ty_data
-                };
-                // What the field is, by the rule that inference followed when it answered
-                // the requirement of the access, see `ProjectionSubscriptIs`: the evidence of
-                // a type that is still open, or that the function was given for this type;
-                // else, where the access accepts one, the subscript that the type declares;
-                // else a place of the product.
-                let open = ty_data.as_variable().copied();
-                let stored = match &*ty_data {
-                    Tuple(fields) => {
-                        let index = field_name.as_str().parse::<usize>().ok();
-                        assert!(
-                            index.is_none_or(|index| index < fields.len()),
-                            "tuple field must have been checked by inference"
-                        );
-                        index
-                    }
-                    Record(record) => record.iter().position(|field| field.0 == field_name),
-                    _ => None,
-                };
-                drop(ty_data);
                 let access_mode = SubscriptMemberKind::for_access(field_access.access_mode)
                     .expect("the access asked of a field is known once types are solved");
-                let given = self.ctx.dicts.given_field(child_ty, &field_name);
-                if let (Some(var), None) = (open, given) {
-                    panic!(
-                        "Projection subscript dictionary for field \"{field_name}\" in type variable \"{var}\" not found, type inference should have failed"
-                    );
-                }
-                if let Some(index) = given {
-                    self.projection_evidence_field_access(
-                        child,
-                        field_name,
-                        access_mode,
-                        index,
-                        node_ty,
-                        node_span,
-                    )
-                } else if field_access.requirement.accepts_user_defined_projection()
-                    && let Some(access) = self.declared_subscript_field_access(
-                        child,
-                        child_ty,
-                        field_name,
-                        field_access.field_span,
-                        access_mode,
-                        node_ty,
-                        node_effects,
-                        node_span,
-                    )?
-                {
-                    access
-                } else if let Some(index) = stored {
-                    Project(HirProject::new(child, ProjectionIndex::from_index(index)))
-                } else {
-                    panic!("Field not found in type, type inference should have failed");
-                }
+                let index = self
+                    .ctx
+                    .dicts
+                    .given_field(child_ty, &field_name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "a field access left to elaboration goes through evidence for \"{field_name}\" given to the function"
+                        )
+                    });
+                self.projection_evidence_field_access(
+                    child,
+                    field_name,
+                    access_mode,
+                    index,
+                    node_ty,
+                    node_span,
+                )
             }
             Variant(variant) => {
                 let payload_ty = src[variant.payload].ty;
@@ -3667,22 +3530,24 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             Yield(node) => Yield(self.elaborate_node(src, *node)?),
             WithYielded(node) => {
                 let accessor = self.elaborate_node(src, node.accessor)?;
-                let yields = !elaborated_node_is_place_reference(self.dst, accessor);
-                // An accessor that still yields once resolved stays suspended around what its
-                // body computes, the call of a driven argument included.
-                if yields
-                    && let Some(argument) = self.locals[node.binding.as_index()].driven_argument
-                {
+                // Inference made an access whose accessor turned out to give a place a
+                // `WithPlace`, so this accessor yields.
+                assert!(
+                    !elaborated_node_is_place_reference(self.dst, accessor),
+                    "an access that yields once types are solved has an accessor that yields"
+                );
+                // The accessor stays suspended around what its body computes, the call of a
+                // driven argument included.
+                if let Some(argument) = self.locals[node.binding.as_index()].driven_argument {
                     self.count_suspended_argument(argument)?;
                 }
                 // The accessor's slide, the rest of its member, runs after the body. If it can
                 // fail, values leaving the body, as its result or through a transfer, stay owned
                 // until it has run.
-                let slide_may_fail = yields
-                    && !elaborated_final_call(self.dst, accessor)
-                        .expect("an accessor that yields is a call")
-                        .effects()
-                        .cannot_fail();
+                let slide_may_fail = !elaborated_final_call(self.dst, accessor)
+                    .expect("an accessor that yields is a call")
+                    .effects()
+                    .cannot_fail();
                 if slide_may_fail {
                     self.failing_projections.push(FailingProjection::default());
                 }
@@ -3694,50 +3559,25 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 } else {
                     self.place_aliases.remove(&node.binding);
                 }
-                let body = body?;
-                // A generic yielded projection may resolve to a concrete direct
-                // projection or addressor-place call. In either case the
-                // elaborated accessor already produces a place and needs no
-                // suspended yielded-accessor protocol.
-                if elaborated_node_is_place_reference(self.dst, accessor) {
-                    if let Some(inlined) =
-                        self.inline_yielded_binding_body(node.binding, accessor, body)?
-                    {
-                        inlined
-                    } else {
-                        self.with_place_scope(
-                            hir::WithPlace {
-                                place: accessor,
-                                binding: node.binding,
-                                body,
-                                access: node.access,
-                            },
-                            node_ty,
-                            node_effects,
-                            node_span,
-                        )
-                    }
-                } else {
-                    let mut body = body;
-                    if elaborated_node_is_place_reference(self.dst, body) {
-                        body = self.materialize_elaborated_place_value(body, node_ty, node_span)?;
-                    }
-                    let projection = hir::WithYielded {
-                        accessor,
-                        binding: node.binding,
-                        body,
-                        access: node.access,
-                    };
-                    match exits {
-                        Some(exits) => self.elaborate_failing_projection(
-                            projection,
-                            exits,
-                            node_ty,
-                            node_effects,
-                            node_span,
-                        )?,
-                        None => WithYielded(projection),
-                    }
+                let mut body = body?;
+                if elaborated_node_is_place_reference(self.dst, body) {
+                    body = self.materialize_elaborated_place_value(body, node_ty, node_span)?;
+                }
+                let projection = hir::WithYielded {
+                    accessor,
+                    binding: node.binding,
+                    body,
+                    access: node.access,
+                };
+                match exits {
+                    Some(exits) => self.elaborate_failing_projection(
+                        projection,
+                        exits,
+                        node_ty,
+                        node_effects,
+                        node_span,
+                    )?,
+                    None => WithYielded(projection),
                 }
             }
             WithPlace(node) => {

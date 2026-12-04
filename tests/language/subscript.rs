@@ -2466,6 +2466,146 @@ fn custom_addressor_shared_field_is_snapshotted() {
     assert_val_eq!(value, int(3));
 }
 
+/// An argument taken by value is read where it is written, before a later argument writes it,
+/// also when it is a place that an access gives through a field whose receiver is known only
+/// once types are solved.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_place_known_once_types_are_solved_is_read_where_it_is_written() {
+    for (ty, element, write) in [("int", "", "c += 1"), ("[int]", "[0]", "c[0] = 99")] {
+        let value = experimental_session().run(&formatdoc! { r#"
+            struct P {{ b: int }}
+            subscript take(v: &mut {ty}, c: &mut int) -> {ty} {{ ref {{ v }} mut {{ v }} }}
+            subscript pair(v: int, m: {ty}, n: int) -> int {{
+                ref {{ let r = m{element} * 10 + n; yield r }}
+                mut {{ let mut r = v; yield r }}
+            }}
+            fn wr(c: &mut {ty}) -> int {{ {write}; 0 }}
+            fn run() -> int {{
+                let mut a: {ty} = {initial};
+                let mut ps = [P {{ b: 5 }}];
+                0->[pair](a->[take](ps[0].b), wr(a))
+            }}
+            run()
+        "#, initial = if ty == "int" { "3" } else { "[3]" } });
+        assert_val_eq!(value, int(30));
+    }
+}
+
+/// A member returns a place within its first parameter, also when the access that gives the
+/// place has an argument whose access is known to give a place only once types are solved.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_returned_place_is_rooted_where_the_access_that_gives_it_is() {
+    let prelude = indoc! { "
+        struct P { b: int }
+        subscript take(v: &mut int, c: &mut int) -> int { ref { v } mut { v } }
+    " };
+    assert_invalid_subscript_definition(
+        &format!(
+            "{prelude}
+            subscript bad(ps: &mut [P], x: &mut int) -> int {{ ref mut {{ x->[take](ps[0].b) }} }}"
+        ),
+        SubscriptDefinitionSubject::SubscriptMember(ustr("bad")),
+        InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter,
+    );
+    let value = experimental_session().run(&format!(
+        "{prelude}
+        subscript good(x: &mut int, ps: &mut [P]) -> int {{ ref mut {{ x->[take](ps[0].b) }} }}
+        let mut ps = [P {{ b: 5 }}];
+        let mut x = 1;
+        x->[good](ps) = 9;
+        ps[0].b * 10 + x"
+    ));
+    assert_val_eq!(value, int(59));
+}
+
+/// A field of a receiver whose type is known only once types are solved is the subscript that
+/// the type declares for it, also when its mode is known only then.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_known_once_types_are_solved_takes_the_subscript_that_its_type_declares() {
+    let value = experimental_session().run(indoc! { "
+        struct P { a: int, b: int }
+        subscript P.slot(self) -> int {
+            ref { let n = self.a; yield n }
+            mut { let mut t = self.b; yield t; self.b = t }
+        }
+        fn wr(x: &mut int) -> int { x += 1; x }
+        fn observe(p: P) { () }
+        fn f(p) -> int {
+            observe(p);
+            let mut g = wr;
+            g(p.slot)
+        }
+        let mut p = P { a: 1, b: 2 };
+        let r = f(p);
+        r * 10 + p.b
+    " });
+    assert_val_eq!(value, int(33));
+}
+
+/// A field of a type known only once types are solved is a place apart from the other fields
+/// of the receiver, as one of a type known where it is written is.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_known_once_types_are_solved_is_apart_from_the_other_fields() {
+    for annotation in ["", ": S"] {
+        let value = experimental_session().run(&formatdoc! { "
+            struct S {{ a: (int, int), b: int }}
+            subscript take(v: &access (int, int), c: &mut int) -> int {{ ref mut {{ v.0 }} }}
+            let id = |x| x;
+            let mut s{annotation} = id(S {{ a: (3, 4), b: 5 }});
+            s.a->[take](s.b)
+        " });
+        assert_val_eq!(value, int(3));
+    }
+}
+
+/// Each access to a field of a type known only once types are solved takes the instance of the
+/// subscript that its own requirement was answered with, also when another access to the same
+/// field differs only by effects.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn each_field_known_once_types_are_solved_takes_the_instance_of_its_own_requirement() {
+    for sum in ["a.val + b.val", "b.val + a.val"] {
+        let error = experimental_session().fail_run(&formatdoc! { "
+            struct Box<T>(T)
+            subscript Box<T>.val(self) -> int {{
+                ref {{ let n = self.0.f(); yield n }}
+            }}
+            let i = |x| x;
+            let j = |x| x;
+            let a = i(Box({{ f: || 3 }}));
+            let b = j(Box({{ f: || idiv(6, 0) }}));
+            {sum}
+        " });
+        assert_eq!(error, SourceFailureKind::DivisionByZero);
+    }
+}
+
+/// A member yields a place within a local that it owns, such as an element of its array.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_member_yields_a_place_within_an_array_that_it_owns() {
+    for (ty, place, written) in [("int", "xs[0].n", "9"), ("P", "xs[0]", "P { n: 9 }")] {
+        let value = experimental_session().run(&formatdoc! { "
+            struct P {{ n: int }}
+            subscript cell(out: &mut int) -> {ty} {{
+                mut {{
+                    let mut xs = [P {{ n: 3 }}];
+                    yield {place};
+                    out = xs[0].n
+                }}
+            }}
+            let mut out = 0;
+            out->[cell] = {written};
+            out
+        " });
+        assert_val_eq!(value, int(9));
+    }
+}
+
 fn assert_experimental_compile_error(src: &str) {
     assert!(experimental_session().try_compile(src).is_err());
 }

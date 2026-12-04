@@ -348,15 +348,7 @@ impl<'m> TypingEnv<'m> {
     }
 
     pub fn subscript_owner_module(&self, subscript_id: SubscriptId) -> &Module {
-        if subscript_id.module == self.current_module_id() {
-            self.module_env.current
-        } else {
-            self.module_env
-                .modules
-                .get(subscript_id.module)
-                .and_then(|entry| entry.module())
-                .expect("subscript module should be loaded")
-        }
+        self.module_env.subscript_owner_module(subscript_id)
     }
 
     pub fn get_std_function(

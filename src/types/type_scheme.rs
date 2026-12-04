@@ -1175,6 +1175,34 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         (ty, FnInstData::new(dict_req, ty_args, eff_args), subst)
     }
 
+    /// The instance data of the instance of this scheme that gives `ty_args` to its type
+    /// quantifiers, in their order, and `eff_args` to its effect quantifiers, sorted.
+    pub(crate) fn instance_data(
+        &self,
+        ty_args: Vec<Type>,
+        eff_args: Vec<EffType>,
+        env: ModuleEnv<'_>,
+    ) -> FnInstData {
+        let subst: InstSubst = (
+            self.ty_quantifiers
+                .iter()
+                .copied()
+                .zip(ty_args.iter().copied())
+                .collect(),
+            self.eff_quantifiers
+                .iter()
+                .sorted()
+                .copied()
+                .zip(eff_args.iter().cloned())
+                .collect(),
+        );
+        let dict_req = instantiate_dictionary_requirements(
+            &self.extra_parameters(env).requirements,
+            &mut BitmapInstantiationMapper::new(&subst),
+        );
+        FnInstData::new(dict_req, ty_args, eff_args)
+    }
+
     /// Helper function to list free type variables in a type and its constraints.
     pub(crate) fn list_ty_vars(
         ty: &Ty,

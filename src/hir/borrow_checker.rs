@@ -195,7 +195,12 @@ impl Path {
                     .expect("place block should have a tail expression");
                 Self::try_from_node(arena, tail, context)
             }
-            WithPlace(node) => Self::try_from_node(arena, node.place, context),
+            // The value of a scoped place binding is its body, in which the binding is an alias.
+            WithPlace(node) => Self::try_from_node(
+                arena,
+                node.body,
+                &context.with_alias(node.binding, node.place),
+            ),
             LoadLocal(node) => match context.aliases.get(node.id) {
                 Some(source) => {
                     Some(Self::try_from_node(arena, source, context).unwrap_or_else(Self::unknown))
@@ -542,34 +547,6 @@ fn let_arguments_overlapping_mutable(
         .collect()
 }
 
-/// A compact provenance summary used to ensure that a returned or yielded place cannot outlive
-/// its storage.
-///
-/// It records the local at the root of the place and whether the place is produced directly or by
-/// an addressor call. Addressor-place returns must remain rooted in the function's base/receiver
-/// parameter (the first visible source parameter after hidden captures), while yielded places must
-/// refer directly to storage owned by the suspended accessor. The summary is intentionally
-/// conservative; supporting additional place-producing forms should extend the provenance it
-/// records without weakening these escape checks.
-#[derive(Clone, Copy)]
-enum PlaceOrigin {
-    /// A direct local place or projection rooted in a local.
-    Direct {
-        local: LocalDeclId,
-        through_projection: bool,
-    },
-    /// A place produced by an addressor call whose base is rooted in a local.
-    Addressor(LocalDeclId),
-}
-
-impl PlaceOrigin {
-    fn local(self) -> LocalDeclId {
-        match self {
-            Self::Direct { local, .. } | Self::Addressor(local) => local,
-        }
-    }
-}
-
 impl Path {
     fn from_enode(
         arena: &ENodeArena,
@@ -613,7 +590,12 @@ impl Path {
             Block(block) => block
                 .tail_node()
                 .and_then(|tail| Self::try_from_enode(arena, tail, context)),
-            WithPlace(node) => Self::try_from_enode(arena, node.place, context),
+            // The value of a scoped place binding is its body, in which the binding is an alias.
+            WithPlace(node) => Self::try_from_enode(
+                arena,
+                node.body,
+                &context.with_alias(node.binding, node.place),
+            ),
             LoadLocal(node) => match context.aliases.get(node.id) {
                 Some(source) => {
                     Some(Self::try_from_enode(arena, source, context).unwrap_or_else(Self::unknown))
@@ -1331,21 +1313,43 @@ pub fn check_elaborated_yield_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
     locals: &[ELocalDecl],
+    modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    check_elaborated_yield_roots_in_node(arena, node_id, locals)
+    let aliases = FxHashMap::default();
+    try_for_each_in_place_scopes(
+        arena,
+        node_id,
+        &BorrowContext::new(modules, &aliases),
+        &mut |node_id, context| match &arena[node_id].kind {
+            NodeKind::Yield(value) => check_elaborated_yield_root(arena, *value, locals, context),
+            _ => Ok(()),
+        },
+    )
 }
 
-fn check_elaborated_yield_roots_in_node(
+/// Calls `check` on each node under `node_id`, with the places that the bindings around it
+/// bind as their aliases.
+fn try_for_each_in_place_scopes(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &[ELocalDecl],
+    context: &BorrowContext<'_, Elaborated>,
+    check: &mut impl FnMut(
+        ENodeId,
+        &BorrowContext<'_, Elaborated>,
+    ) -> Result<(), InternalCompilationError>,
 ) -> Result<(), InternalCompilationError> {
-    let node = &arena[node_id];
-    if let NodeKind::Yield(value) = &node.kind {
-        check_elaborated_yield_root(arena, *value, locals)?;
+    check(node_id, context)?;
+    if let NodeKind::WithPlace(with) = &arena[node_id].kind {
+        try_for_each_in_place_scopes(arena, with.place, context, check)?;
+        return try_for_each_in_place_scopes(
+            arena,
+            with.body,
+            &context.with_alias(with.binding, with.place),
+            check,
+        );
     }
-    for child in elaborated_child_node_ids(&node.kind) {
-        check_elaborated_yield_roots_in_node(arena, child, locals)?;
+    for child in elaborated_child_node_ids(&arena[node_id].kind) {
+        try_for_each_in_place_scopes(arena, child, context, check)?;
     }
     Ok(())
 }
@@ -1354,6 +1358,7 @@ fn check_elaborated_yield_root(
     arena: &ENodeArena,
     node_id: ENodeId,
     locals: &[ELocalDecl],
+    context: &BorrowContext<'_, Elaborated>,
 ) -> Result<(), InternalCompilationError> {
     if arena[node_id].ty == Type::never() {
         return Ok(());
@@ -1365,13 +1370,14 @@ fn check_elaborated_yield_root(
             span: arena[node_id].span,
         }));
     }
-    let root = match elaborated_returned_place_origin(arena, node_id) {
-        Some(PlaceOrigin::Direct { local, .. })
-            if locals
-                .get(local.as_index())
-                .is_some_and(|local| local.owns_storage()) =>
-        {
-            local
+    // A yielded place belongs to storage that the accessor owns: it is that storage or a place
+    // within it, however it is reached.
+    let root = match Path::try_from_enode(arena, node_id, context) {
+        Some(Path {
+            variable: Some(root),
+            ..
+        }) if locals.get(root).is_some_and(|local| local.owns_storage()) => {
+            LocalDeclId::from_index(root)
         }
         _ => {
             return Err(internal_compilation_error!(InvalidYield {
@@ -1413,15 +1419,25 @@ pub fn check_elaborated_place_return_roots(
     locals: &[ELocalDecl],
     base_parameter_index: Option<usize>,
     subject: SubscriptDefinitionSubject,
+    modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    let node = &arena[node_id];
-    if let NodeKind::Return(value) = &node.kind {
-        check_elaborated_place_return_root(arena, *value, locals, base_parameter_index, subject)?;
-    }
-    for child in elaborated_child_node_ids(&node.kind) {
-        check_elaborated_place_return_roots(arena, child, locals, base_parameter_index, subject)?;
-    }
-    Ok(())
+    let aliases = FxHashMap::default();
+    try_for_each_in_place_scopes(
+        arena,
+        node_id,
+        &BorrowContext::new(modules, &aliases),
+        &mut |node_id, context| match &arena[node_id].kind {
+            NodeKind::Return(value) => check_elaborated_place_return_root(
+                arena,
+                *value,
+                locals,
+                base_parameter_index,
+                subject,
+                context,
+            ),
+            _ => Ok(()),
+        },
+    )
 }
 
 fn check_elaborated_place_return_root(
@@ -1430,6 +1446,7 @@ fn check_elaborated_place_return_root(
     locals: &[ELocalDecl],
     base_parameter_index: Option<usize>,
     subject: SubscriptDefinitionSubject,
+    context: &BorrowContext<'_, Elaborated>,
 ) -> Result<(), InternalCompilationError> {
     if arena[node_id].ty == Type::never() {
         return Ok(());
@@ -1442,21 +1459,20 @@ fn check_elaborated_place_return_root(
             span: arena[node_id].span,
         }));
     }
-    let Some(origin) = elaborated_returned_place_origin(arena, node_id) else {
+    let Some(Path {
+        variable: Some(root),
+        parts,
+    }) = Path::try_from_enode(arena, node_id, context)
+    else {
         return Err(internal_compilation_error!(InvalidSubscriptDefinition {
             subject,
             kind: InvalidSubscriptDefinitionKind::AddressorReturnMustBeCallerRooted,
             span: arena[node_id].span,
         }));
     };
-    let kind = if Some(origin.local().as_index()) != base_parameter_index {
+    let kind = if Some(root) != base_parameter_index {
         InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter
-    } else if let PlaceOrigin::Direct {
-        local,
-        through_projection: false,
-    } = origin
-        && !locals[local.as_index()].mut_ty.is_mutable()
-    {
+    } else if parts.is_empty() && !locals[root].mut_ty.is_mutable() {
         InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue
     } else {
         return Ok(());
@@ -1466,54 +1482,6 @@ fn check_elaborated_place_return_root(
         kind,
         span: arena[node_id].span,
     }))
-}
-
-fn elaborated_returned_place_origin(arena: &ENodeArena, node_id: ENodeId) -> Option<PlaceOrigin> {
-    use NodeKind::*;
-    match &arena[node_id].kind {
-        LoadLocal(load) => Some(PlaceOrigin::Direct {
-            local: load.id,
-            through_projection: false,
-        }),
-        Project(project) => elaborated_returned_place_origin(arena, project.value).map(|origin| {
-            PlaceOrigin::Direct {
-                local: origin.local(),
-                through_projection: true,
-            }
-        }),
-        StaticApply(app) if app.ty.returns_place() => {
-            elaborated_addressor_base_origin(arena, &app.arguments)
-        }
-        FunctionApply(app) if app.ty.returns_place() => {
-            elaborated_addressor_base_origin(arena, &app.arguments)
-        }
-        CallDictionaryFunction(call) if call.ty.returns_place() => {
-            elaborated_addressor_base_origin(arena, &call.arguments)
-        }
-        SubscriptApply(app) if app.ty.returns_place() => {
-            elaborated_addressor_base_origin(arena, &app.arguments)
-        }
-        WithPlace(with) => elaborated_returned_place_origin(arena, with.place),
-        Block(block) => block
-            .tail_node()
-            .and_then(|tail| elaborated_returned_place_origin(arena, tail)),
-        FieldAccess(never)
-        | TraitMethodApply(never)
-        | GetTraitMethod(never)
-        | GetTraitAssociatedConst(never)
-        | GetTraitDictionary(never) => match *never {},
-        PendingAssignment(never) | PendingArgument(never) => match *never {},
-        _ => None,
-    }
-}
-
-fn elaborated_addressor_base_origin(
-    arena: &ENodeArena,
-    arguments: &[CallArgument<Elaborated>],
-) -> Option<PlaceOrigin> {
-    let base_index = addressor_place_base_argument_index(arena, arguments)?;
-    elaborated_returned_place_origin(arena, arguments[base_index].value)
-        .map(|origin| PlaceOrigin::Addressor(origin.local()))
 }
 
 pub(super) fn elaborated_child_node_ids(kind: &NodeKind<Elaborated>) -> SVec4<ENodeId> {

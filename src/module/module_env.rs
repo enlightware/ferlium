@@ -881,6 +881,18 @@ impl<'m> ModuleEnv<'m> {
             .and_then(|module| module.try_type_def(id))
     }
 
+    /// The module that defines the subscript `subscript_id`.
+    pub fn subscript_owner_module(&self, subscript_id: SubscriptId) -> &'m Module {
+        if subscript_id.module == self.current.module_id() {
+            self.current
+        } else {
+            self.modules
+                .get(subscript_id.module)
+                .and_then(|entry| entry.module())
+                .expect("subscript module should be loaded")
+        }
+    }
+
     /// Resolve an explicit projection implementation visible from the current module.
     pub fn projection_subscript(&self, key: ProjectionKey) -> Option<SubscriptId> {
         self.current

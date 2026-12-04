@@ -66,7 +66,7 @@ use crate::{
             CastableToType, TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place,
         },
         type_mapper::TypeMapper,
-        type_scheme::ProjectionRequirementKind,
+        type_scheme::ConstraintOrigin,
     },
 };
 
@@ -618,9 +618,7 @@ impl<P: HirPhase> Project<P> {
 }
 
 /// Access a field of a value whose type was not known when the access was typed; tuple fields
-/// use their decimal index as the field name. `requirement` is what inference asked of that
-/// type: any field of that name, a subscript that the type declares for it first, or a stored
-/// field only. Once the type is known, the same rule tells what the access is.
+/// use their decimal index as the field name. `takes` is what the access takes of that type.
 #[derive(Debug, Clone, Copy, new)]
 pub struct FieldAccess<P: HirPhase = Unelaborated> {
     pub value: NodeId<P>,
@@ -630,7 +628,18 @@ pub struct FieldAccess<P: HirPhase = Unelaborated> {
     /// The access asked of the field, which tells the member of a subscript to take. It is
     /// known for sure only once types are solved.
     pub access_mode: MutType,
-    pub requirement: ProjectionRequirementKind,
+    pub takes: FieldAccessTakes,
+}
+
+/// What a field access takes of the type of its receiver.
+#[derive(Debug, Clone, Copy)]
+pub enum FieldAccessTakes {
+    /// The field that the type stores.
+    Stored,
+    /// What inference answers the requirement of the access with, which is identified by its
+    /// origin: the subscript that the type declares for the field, or else the field that it
+    /// stores.
+    Answer(ConstraintOrigin),
 }
 
 // Local storage and ownership payloads.

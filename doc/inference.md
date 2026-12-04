@@ -356,7 +356,11 @@ can always be decided this way, so no mode is open once types are published.
 How a call through a value passes its arguments, where the access chain of an argument of a
 subscript closes, and the `Value` that snapshots need, are decided once modes are known. An
 access whose member waits gives its result as the members of its subscript do if they agree, and
-otherwise is built as one that yields, which fits either member.
+otherwise is built as one that yields, which fits either member. So is an access through a field
+of a type not known yet: once its own requirement is answered, it becomes a projection of the
+stored field or a call of the declared subscript with the instance made for that requirement.
+Once what an access takes is known to give a place, the access binds that place, as one known at
+once does, so that what is decided on it afterwards sees one form.
 
 By value is the default because a mode, unlike an effect, decides what runs: through a subscript it
 selects the member, so a mutable default would change which member a reader gets and add the

@@ -685,7 +685,12 @@ impl PendingModuleFunction {
             warnings,
         )?;
         if self.code.yield_node_id.is_some() {
-            check_elaborated_yield_roots(dst_arena, elaborated.root, &elaborated.locals)?;
+            check_elaborated_yield_roots(
+                dst_arena,
+                elaborated.root,
+                &elaborated.locals,
+                ctx.trait_solver.others,
+            )?;
         }
         if let Some((base_parameter_index, subject)) = place_return_check {
             check_elaborated_place_return_roots(
@@ -694,6 +699,7 @@ impl PendingModuleFunction {
                 &elaborated.locals,
                 base_parameter_index,
                 subject,
+                ctx.trait_solver.others,
             )?;
         }
         check_elaborated_literal_invariants(dst_arena, elaborated.root, ctx.trait_solver)?;
