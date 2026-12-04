@@ -355,7 +355,14 @@ can always be decided this way, so no mode is open once types are published.
 
 How a call through a value passes its arguments, where the access chain of an argument of a
 subscript closes, and the `Value` that snapshots need, are decided once modes are known. An
-access whose member waits is built as one that yields, which fits either member.
+access whose member waits gives its result as the members of its subscript do if they agree, and
+otherwise is built as one that yields, which fits either member.
+
+By value is the default because a mode, unlike an effect, decides what runs: through a subscript it
+selects the member, so a mutable default would change which member a reader gets and add the
+effects of the `mut` member. A signature is inferred from its body, not from its callers. No
+direction gives one answer for all programs either: `g(q, q)` has no greatest choice of modes, and
+modes that depend on each other can have no least one.
 
 ### Mutable locals
 
