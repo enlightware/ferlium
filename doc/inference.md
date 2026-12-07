@@ -359,6 +359,9 @@ access whose member waits gives its result as the members of its subscript do if
 otherwise is built as one that yields, which fits either member. So is an access through a field
 of a type not known yet: once its own requirement is answered, it becomes a projection of the
 stored field or a call of the declared subscript with the instance made for that requirement.
+When whether a slide may fail depends on a mode or on what a field access takes, the `Value` of
+what it holds is asked once these are known, at the latest when types are published: it follows
+from these decisions and takes no part in them.
 Once what an access takes is known to give a place, the access binds that place, as one known at
 once does, so that what is decided on it afterwards sees one form.
 

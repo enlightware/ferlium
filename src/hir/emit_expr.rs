@@ -41,7 +41,9 @@ use crate::{
         trait_solver::{EvidencePlan, TraitSolver, trait_solver_from_module},
         r#type::{CallResultConvention, FnType, Type, TypeInstSubst},
         type_inference::{
-            defaulting::DefaultingScope, expr::TypeInference, unify::UnifiedTypeInference,
+            defaulting::{DefaultingScope, SettlementStage},
+            expr::TypeInference,
+            unify::UnifiedTypeInference,
         },
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
@@ -194,6 +196,7 @@ fn emit_expr_unsafe_inner(
     ty_env.compilation_capabilities = capabilities;
     let mut ty_inf = TypeInference::new_empty();
     let (node_id, _) = ty_inf.infer_expr(&mut ty_env, source)?;
+    let mut held_values = mem::take(&mut ty_env.held_values);
     let mut locals = mem::take(&mut locals);
     ty_inf.log_debug_constraints(module_env);
     let lambda_functions = lambda_functions
@@ -244,6 +247,8 @@ fn emit_expr_unsafe_inner(
             &mut descr.code.arena,
             descr.code.entry_node_id,
             &mut descr.locals,
+            &mut descr.code.held_values,
+            SettlementStage::BeforeDefaulting,
             value_trait_id,
             module_env,
         )?;
@@ -252,6 +257,8 @@ fn emit_expr_unsafe_inner(
         expr_arena,
         node_id,
         &mut locals,
+        &mut held_values,
+        SettlementStage::BeforeDefaulting,
         value_trait_id,
         module_env,
     )?;
@@ -293,6 +300,8 @@ fn emit_expr_unsafe_inner(
                 &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
+                &mut descr.code.held_values,
+                SettlementStage::Published,
                 value_trait_id,
                 module_env,
             )?;
@@ -301,6 +310,8 @@ fn emit_expr_unsafe_inner(
             expr_arena,
             node_id,
             &mut locals,
+            &mut held_values,
+            SettlementStage::Published,
             value_trait_id,
             module_env,
         )?;

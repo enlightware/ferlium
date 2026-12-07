@@ -37,6 +37,7 @@ use crate::{
         type_mapper::TypeMapper,
         type_scheme::{PubTypeConstraint, TypeScheme},
         type_visitor::TypeInnerVisitor,
+        typing_env::HeldValue,
     },
 };
 
@@ -602,6 +603,9 @@ pub struct PendingScriptFunction {
     pub yield_node_id: Option<UNodeId>,
     /// Runtime arity to preserve while the entry node still points into the unelaborated arena.
     pub runtime_arg_count: usize,
+    /// The values held while slides run whose failure inference did not know yet, until
+    /// settlement knows whether they need their `Value`.
+    pub held_values: Vec<HeldValue>,
 }
 
 impl PendingScriptFunction {
@@ -611,6 +615,7 @@ impl PendingScriptFunction {
             entry_node_id,
             yield_node_id: None,
             runtime_arg_count,
+            held_values: Vec::new(),
         }
     }
 
@@ -625,6 +630,7 @@ impl PendingScriptFunction {
             entry_node_id,
             yield_node_id: Some(yield_node_id),
             runtime_arg_count,
+            held_values: Vec::new(),
         }
     }
 }

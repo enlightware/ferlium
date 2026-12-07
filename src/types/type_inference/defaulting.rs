@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Borrow, slice::from_ref};
+use std::{borrow::Borrow, mem, slice::from_ref};
 
 use itertools::Itertools;
 use ustr::Ustr;
@@ -42,8 +42,17 @@ use crate::{
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
         type_scheme::PubTypeConstraint,
+        typing_env::{HeldValue, LateFact, SlideFailure},
     },
 };
+
+/// When the bodies are settled: before defaults are taken, when some of what settlement waits
+/// for may not be known yet, or once types are published, when all of it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementStage {
+    BeforeDefaulting,
+    Published,
+}
 
 /// A transitive boundary over public constraints, defined by seed type variables.
 #[derive(Debug, Clone, Default)]
@@ -419,13 +428,17 @@ impl UnifiedTypeInference {
     ///
     /// Where modes are known, the pending arguments are placed, and the calls through values
     /// take their member and pass their arguments as their callee takes them: what follows sees
-    /// them as elaboration will. Modes are all known once types are published; before, what
-    /// waits for one is left to the next call.
+    /// them as elaboration will. The values of `held_values` whose slides are known to may fail
+    /// get their `Value`. Modes are all known once types are published, at `stage`; before,
+    /// what waits for one is left to the next call.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_body_and_activate_value_constraints(
         &mut self,
         arena: &mut NodeArena,
         root: NodeId,
         locals: &mut [LocalDecl],
+        held_values: &mut Vec<HeldValue>,
+        stage: SettlementStage,
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
@@ -437,6 +450,7 @@ impl UnifiedTypeInference {
             let node = &arena[node];
             self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
         }
+        self.settle_held_values(arena, held_values, stage, value_trait_id, env)?;
         let mut calls = Vec::new();
         let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls, env)?;
         for local in &mut *locals {
@@ -639,6 +653,79 @@ impl UnifiedTypeInference {
         }
         calls.push(node);
         Ok(binds_values)
+    }
+
+    /// Asks for the `Value` of the values of `held_values` that are held while a slide that
+    /// may fail runs, as far as the facts that tell it are known, and keeps the others for
+    /// which they are not known yet. All are known once types are published.
+    fn settle_held_values(
+        &mut self,
+        arena: &NodeArena,
+        held_values: &mut Vec<HeldValue>,
+        stage: SettlementStage,
+        value_trait_id: TraitId,
+        env: ModuleEnv<'_>,
+    ) -> Result<(), InternalCompilationError> {
+        'held: for held in mem::take(held_values) {
+            let mut known = true;
+            for fact in &held.fails_if {
+                match self.late_fact(*fact, stage, env)? {
+                    Some(true) => {}
+                    Some(false) => continue 'held,
+                    None => known = false,
+                }
+            }
+            if known {
+                let node = &arena[held.value];
+                self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
+            } else {
+                held_values.push(held);
+            }
+        }
+        debug_assert!(
+            stage == SettlementStage::BeforeDefaulting || held_values.is_empty(),
+            "what a held value waits for is known once types are published"
+        );
+        Ok(())
+    }
+
+    /// Whether `fact` holds, if it is known. A field access whose requirement is still not
+    /// answered once types are published goes through evidence, whose slide may fail.
+    fn late_fact(
+        &mut self,
+        fact: LateFact,
+        stage: SettlementStage,
+        env: ModuleEnv<'_>,
+    ) -> Result<Option<bool>, InternalCompilationError> {
+        Ok(match fact {
+            LateFact::Mutable(mode) => {
+                let mode = self.substitute_in_mut_type(mode);
+                (!mode.is_variable()).then(|| mode.is_mutable())
+            }
+            LateFact::ByValue(mode) => {
+                let mode = self.substitute_in_mut_type(mode);
+                (!mode.is_variable()).then(|| !mode.is_mutable())
+            }
+            LateFact::FieldSlideMayFail {
+                requirement,
+                access_mode,
+            } => match self.field_answer(requirement) {
+                None => (stage == SettlementStage::Published).then_some(true),
+                Some(FieldAnswer::Stored) => Some(false),
+                Some(FieldAnswer::Declared(field_use)) => {
+                    let subscript = field_use.subscript;
+                    // The requirement waited for the mode of the access, which tells the member.
+                    let member =
+                        SubscriptMemberKind::for_access(self.substitute_in_mut_type(access_mode))
+                            .expect("an access whose requirement is answered knows its mode");
+                    let owner = env.subscript_owner_module(subscript);
+                    let definition = owner
+                        .get_subscript_by_id(subscript.subscript)
+                        .expect("a declared field is used through a subscript");
+                    Some(SlideFailure::of_declared(owner, definition).of(member))
+                }
+            },
+        })
     }
 
     /// The form of the field access `node` once the type of its receiver is known and the

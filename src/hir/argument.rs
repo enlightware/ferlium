@@ -15,7 +15,7 @@ use crate::{
 
 /// Places the pending arguments under `node` whose mode is known, and adds to `needs_value`
 /// the nodes whose values need their `Value` for it: a chain that ends with a read, whose
-/// value is cloned, and what is held while a chain that stays open closes.
+/// value is cloned.
 pub(crate) fn place_arguments(
     arena: &mut NodeArena,
     node: NodeId,
@@ -40,20 +40,8 @@ pub(crate) fn place_arguments(
         return;
     }
     let kind = if local.mut_ty.is_mutable() {
-        needs_value.extend(&argument.held);
-        // What is held while a chain around this one closes follows that chain: one that is
-        // not placed yet is on the way to the place, and takes it there.
-        let mut waiting = Vec::new();
-        for (other, value) in argument.held_within {
-            let mode = locals[other.as_index()].mut_ty;
-            if mode.is_variable() {
-                waiting.push((other, value));
-            } else if mode.is_mutable() {
-                needs_value.push(value);
-            }
-        }
         let bound = rebuilt(arena, with_place(place, binding, body), body, place);
-        let chain = graft(arena, chain, place, bound, &waiting);
+        let chain = graft(arena, chain, place, bound);
         arena[chain].kind.clone()
     } else {
         // What the chain opened is not open around the access.
@@ -97,26 +85,14 @@ fn rebuilt(arena: &mut NodeArena, kind: NodeKind, result: NodeId, at: NodeId) ->
 }
 
 /// Rebuilds `chain` with `body` where its place `place` was: what the chain opens is then
-/// open around `body`. An argument that is still pending on the way takes the values of
-/// `held` that are held while its own chain closes.
-fn graft(
-    arena: &mut NodeArena,
-    chain: NodeId,
-    place: NodeId,
-    body: NodeId,
-    held: &[(LocalDeclId, NodeId)],
-) -> NodeId {
+/// open around `body`.
+fn graft(arena: &mut NodeArena, chain: NodeId, place: NodeId, body: NodeId) -> NodeId {
     if chain == place {
         return body;
     }
     let mut kind = arena[chain].kind.clone();
-    // An argument of an access that the chain goes through, whose mode is not known yet.
-    if let NodeKind::PendingArgument(argument) = &mut kind {
-        let own = held.iter().filter(|(other, _)| *other == argument.binding);
-        argument.held.extend(own.map(|(_, value)| *value));
-    }
     let tail = hir::tail_slot(&mut kind).expect("what an access chain opens is around its place");
-    *tail = graft(arena, *tail, place, body, held);
+    *tail = graft(arena, *tail, place, body);
     rebuilt(arena, kind, body, chain)
 }
 

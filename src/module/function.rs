@@ -43,6 +43,7 @@ use crate::{
         mutability::MutType,
         trait_solver::EvidencePlan,
         r#type::{FnArgType, Type},
+        typing_env::HeldValue,
     },
 };
 
@@ -468,6 +469,7 @@ pub(crate) struct PendingFunctionBody {
     pub(crate) arena: UNodeArena,
     pub(crate) entry_node_id: UNodeId,
     pub(crate) yield_node_id: Option<UNodeId>,
+    pub(crate) held_values: Vec<HeldValue>,
 }
 
 impl PendingFunctionBody {
@@ -476,6 +478,7 @@ impl PendingFunctionBody {
             arena,
             entry_node_id,
             yield_node_id: None,
+            held_values: Vec::new(),
         }
     }
 
@@ -484,10 +487,16 @@ impl PendingFunctionBody {
         self
     }
 
+    pub(crate) fn with_held_values(mut self, held_values: Vec<HeldValue>) -> Self {
+        self.held_values = held_values;
+        self
+    }
+
     pub(crate) fn into_script_function(self, runtime_arg_count: usize) -> PendingScriptFunction {
         let mut function =
             PendingScriptFunction::new(self.arena, self.entry_node_id, runtime_arg_count);
         function.yield_node_id = self.yield_node_id;
+        function.held_values = self.held_values;
         function
     }
 }

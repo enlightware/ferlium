@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, cell::Cell, cmp::min, collections::hash_map::Entry, slice};
+use std::{borrow::Cow, cell::Cell, cmp::min, collections::hash_map::Entry, mem, slice};
 
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -67,7 +67,7 @@ use crate::{
         type_constraints::named_type_constraints_in_types,
         type_inference::{
             GivenId,
-            defaulting::{ConstraintBoundary, DefaultingScope},
+            defaulting::{ConstraintBoundary, DefaultingScope, SettlementStage},
             effect_solver::EffectConstraintOrigin,
             expr::{AnnotationTypeMapper, TypeInference},
             signature::check_declared_signature,
@@ -3469,6 +3469,7 @@ where
             )?
         };
         report_needless_returns_in_tail(ty_env.ast_arena, function.body, ty_env.warnings);
+        let held_values = mem::take(&mut ty_env.held_values);
         let yield_node_id =
             ty_env
                 .yield_context
@@ -3535,7 +3536,9 @@ where
         let mut pending = PendingModuleFunction::from_body_with_name(
             Some(function.name.0),
             descr.definition.clone(),
-            PendingFunctionBody::new(fn_arena, fn_node_id).with_yield_node_id(yield_node_id),
+            PendingFunctionBody::new(fn_arena, fn_node_id)
+                .with_yield_node_id(yield_node_id)
+                .with_held_values(held_values),
             descr.definition.arg_names.len(),
             descr.spans.clone(),
             locals,
@@ -3697,6 +3700,8 @@ fn solve_types(
                 &mut descr.code.arena,
                 descr.code.entry_node_id,
                 &mut descr.locals,
+                &mut descr.code.held_values,
+                SettlementStage::BeforeDefaulting,
                 value_trait_id,
                 module_env,
             )?;
@@ -3773,6 +3778,8 @@ where
                     &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,
+                    &mut descr.code.held_values,
+                    SettlementStage::Published,
                     value_trait_id,
                     module_env,
                 )?;
@@ -4639,6 +4646,8 @@ fn determine_function_types(
                     &mut descr.code.arena,
                     descr.code.entry_node_id,
                     &mut descr.locals,
+                    &mut descr.code.held_values,
+                    SettlementStage::Published,
                     value_trait_id,
                     module_env,
                 )?;

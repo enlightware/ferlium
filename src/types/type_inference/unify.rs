@@ -1229,7 +1229,6 @@ impl UnifiedTypeInference {
             Pub(_) => unreachable!("public constraints are solved later"),
             ByMode { .. } => unreachable!("a constraint that depends on a mode is settled first"),
             Fail(error) => Err(error),
-            Holds => Ok(()),
         }
     }
 
@@ -1354,7 +1353,7 @@ impl UnifiedTypeInference {
                     collect(by_value, tys, requirements);
                     collect(mutable, tys, requirements);
                 }
-                Fail(_) | Holds => {}
+                Fail(_) => {}
             }
         }
         self.by_mode

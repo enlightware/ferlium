@@ -72,7 +72,7 @@ use crate::{
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, TypeMapper},
         type_scheme::{ConstraintOrigin, ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
-        typing_env::{LoopFrame, OpenSlide, SlideFailure, TypingEnv},
+        typing_env::{HeldValue, LateFact, LoopFrame, OpenSlide, SlideFailure, TypingEnv},
     },
 };
 
@@ -522,8 +522,10 @@ struct NamedSubscriptCall {
     effects: EffType,
     provenance: YieldProvenance,
     /// Whether what runs after the accessor yielded may fail, as far as is known here: whether
-    /// its member may. What the accessor evaluates before calling it does not count.
-    slide_failure: SlideFailure,
+    /// its member may. What the accessor evaluates before calling it does not count. Nothing is
+    /// known here for an access through a field of a type not known yet: whether it takes a
+    /// subscript is known once its requirement is answered.
+    slide_failure: Option<SlideFailure>,
 }
 
 /// Prepared named subscript accessor, or the pre-yield divergence that prevents one.
@@ -916,14 +918,9 @@ impl TypeInference {
     pub(crate) fn own_constraints_since(&mut self, start: usize, owner: LocalFunctionId) {
         for constraint in &mut self.ty_constraints[start..] {
             // The two requirements of an access whose mode is not known are one use, which
-            // one of them tells if the other requires nothing.
+            // either of them tells.
             let constraint = match constraint {
-                TypeConstraint::ByMode {
-                    by_value, mutable, ..
-                } => match **by_value {
-                    TypeConstraint::Holds => &mut **mutable,
-                    _ => &mut **by_value,
-                },
+                TypeConstraint::ByMode { by_value, .. } => &mut **by_value,
                 constraint => constraint,
             };
             if let TypeConstraint::Pub(constraint) = constraint {
@@ -1184,6 +1181,7 @@ impl TypeInference {
 
         let code = &inner_env.ir_arena[code_id];
         let effects = code.effects.clone();
+        let held_values = mem::take(&mut inner_env.held_values);
         drop(inner_env);
 
         // 6. Store and return the function's type.
@@ -1201,7 +1199,7 @@ impl TypeInference {
         };
         let function = PendingModuleFunction::from_body(
             CallableDefinition::new(ty_scheme, arg_names, None),
-            PendingFunctionBody::new(fn_arena, code_id),
+            PendingFunctionBody::new(fn_arena, code_id).with_held_values(held_values),
             runtime_arg_count,
             Some(spans),
             fn_all_locals,
@@ -2890,28 +2888,9 @@ impl TypeInference {
         let owner = env.subscript_owner_module(subscript);
         owner
             .get_subscript_by_id(subscript.subscript)
-            .and_then(|subscript| subscript.type_scheme(owner))
-            .map_or(SlideFailure::uniform(true), |scheme| {
-                Self::slide_failure_of_members(&scheme.ty)
+            .map_or(SlideFailure::uniform(true), |subscript| {
+                SlideFailure::of_declared(owner, subscript)
             })
-    }
-
-    /// Whether the slide of each member of a subscript of type `subscript` may fail, as far as
-    /// the type tells. An access takes no member that the type lacks.
-    fn slide_failure_of_members(subscript: &SubscriptType) -> SlideFailure {
-        let may_fail = |member: &Option<SubscriptMemberType>| {
-            member.as_ref().is_some_and(Self::member_slide_may_fail)
-        };
-        SlideFailure {
-            by_value: may_fail(&subscript.ref_member),
-            mutable: may_fail(&subscript.mut_member),
-        }
-    }
-
-    /// Whether what runs after `member` yielded may fail. A member that returns a place yields
-    /// nothing: what can fail in it runs before the place is given.
-    fn member_slide_may_fail(member: &SubscriptMemberType) -> bool {
-        member.result_convention.requires_yield_driver() && !member.effects.cannot_fail()
     }
 
     fn is_access_chain_expr(expr: &ExprKind<Desugared>) -> bool {
@@ -3248,7 +3227,7 @@ impl TypeInference {
             ty: ret_ty,
             effects: combined_effects,
             provenance,
-            slide_failure,
+            slide_failure: Some(slide_failure),
         }
     }
 
@@ -3353,7 +3332,7 @@ impl TypeInference {
                 ),
                 result_convention: CallResultConvention::Subscript(convention),
                 provenance: YieldProvenance::from(convention),
-                slide_failure: SlideFailure::uniform(Self::member_slide_may_fail(member)),
+                slide_failure: SlideFailure::uniform(SlideFailure::member_may_fail(member)),
             });
         }
         // A value of known type tells which members it has, and how they give their result. A
@@ -3403,7 +3382,7 @@ impl TypeInference {
                         }
                     })
                     .unwrap_or(SubscriptResultConvention::YieldedOnce);
-                let failure = Self::slide_failure_of_members(&subscript);
+                let failure = SlideFailure::of_members(&subscript);
                 (subscript_args, subscript.ret, convention, Some(failure))
             }
             // A subscript of unknown type takes each argument, its receiver too, by value
@@ -3667,7 +3646,7 @@ impl TypeInference {
             ty: ret_ty,
             effects: combined_effects,
             provenance,
-            slide_failure,
+            slide_failure: Some(slide_failure),
         }
     }
 
@@ -3774,7 +3753,9 @@ impl TypeInference {
             ty: ret_ty,
             effects: combined_effects,
             provenance,
-            slide_failure: SlideFailure::uniform(Self::member_slide_may_fail(member_ty)),
+            slide_failure: Some(SlideFailure::uniform(SlideFailure::member_may_fail(
+                member_ty,
+            ))),
         };
         Ok(PreparedNamedSubscriptAccessor::Ready(call))
     }
@@ -3995,28 +3976,44 @@ impl TypeInference {
         // deciding exactly would need a "slide may fail" fact settled after effect minimization.
         // The extra `Value` requirements are sound and, in std, never reach a published scheme.
         // If the access is not known yet, which member it takes decides whether the slide may
-        // fail, and the requirements wait for it.
-        let slide_failure = accessor.slide_failure;
-        let slide_may_fail = slide_failure.any();
-        let open_slides = env.open_slides.len();
-        if slide_may_fail {
-            env.open_slides.push(OpenSlide::MayFail {
-                failure: slide_failure,
+        // fail, and the requirements wait for it. If it is through a field of a type not known
+        // yet, what it takes decides, which is known once its requirement is answered.
+        let slide = match accessor.slide_failure {
+            Some(failure) => failure.any().then_some(OpenSlide::MayFail {
+                failure,
                 access: mode,
-            });
-        }
+            }),
+            None => {
+                let NodeKind::FieldAccess(field) = &env.ir_arena[accessor.node].kind else {
+                    unreachable!("an accessor whose slide is not known is a field access");
+                };
+                let FieldAccessTakes::Answer(requirement) = field.takes else {
+                    unreachable!(
+                        "an access through a field of a type not known makes a requirement"
+                    );
+                };
+                Some(OpenSlide::Late {
+                    fails_if: vec![LateFact::FieldSlideMayFail {
+                        requirement,
+                        access_mode: field.access_mode,
+                    }],
+                })
+            }
+        };
+        let open_slides = env.open_slides.len();
+        env.open_slides.extend(slide);
         self.accessor_bindings.push(binding);
         let result = build_body(self, env, place, accessor.ty, true);
         self.accessor_bindings.pop();
-        env.open_slides.truncate(open_slides);
+        let slide = env.open_slides.split_off(open_slides);
         if let Some(previous) = previous {
             env.place_aliases.insert(binding, previous);
         } else {
             env.place_aliases.remove(&binding);
         }
         let (body, result_ty) = result?;
-        if slide_may_fail && !self.ends_with_pending_place(env, body) {
-            self.require_drop_across_slide(env, body, slide_failure, mode, expr_span);
+        if !self.ends_with_pending_place(env, body) {
+            self.hold_across(env, body, &slide, expr_span);
         }
         let body_effects = env.ir_arena[body].effects.clone();
         let effects = self.make_dependent_effect([&accessor.effects, &body_effects]);
@@ -4071,47 +4068,34 @@ impl TypeInference {
     }
 
     /// Adds the requirement that depends on how `mode` takes something: `by_value` if it is by
-    /// value and `mutable` if it is mutable, either of which may require nothing. While `mode`
-    /// is not known, the requirement waits for it. Returns the identity of the requirement.
+    /// value and `mutable` if it is mutable. While `mode` is not known, the requirement waits
+    /// for it. Returns the identity of the requirement.
     fn add_pub_constraint_by_mode(
         &mut self,
         mode: MutType,
-        by_value: Option<PubTypeConstraint>,
-        mutable: Option<PubTypeConstraint>,
+        mut by_value: PubTypeConstraint,
+        mut mutable: PubTypeConstraint,
     ) -> ConstraintOrigin {
         // The two are one use of evidence, whichever holds.
         let origin = self.evidence_uses.fresh_origin();
-        let held = match mode {
-            MutType::Resolved(value) if value.is_mutable() => mutable,
-            MutType::Resolved(_) => by_value,
-            MutType::Variable(_) => {
-                let form = |requirement: Option<PubTypeConstraint>| {
-                    b(
-                        requirement.map_or(TypeConstraint::Holds, |mut requirement| {
-                            requirement.set_origin(origin);
-                            TypeConstraint::Pub(requirement)
-                        }),
-                    )
-                };
-                self.ty_constraints.push(TypeConstraint::ByMode {
-                    mode,
-                    by_value: form(by_value),
-                    mutable: form(mutable),
-                });
-                return origin;
-            }
-        };
-        if let Some(mut requirement) = held {
-            requirement.set_origin(origin);
-            self.ty_constraints.push(TypeConstraint::Pub(requirement));
-        }
+        by_value.set_origin(origin);
+        mutable.set_origin(origin);
+        self.ty_constraints.push(match mode {
+            MutType::Resolved(value) if value.is_mutable() => TypeConstraint::Pub(mutable),
+            MutType::Resolved(_) => TypeConstraint::Pub(by_value),
+            MutType::Variable(_) => TypeConstraint::ByMode {
+                mode,
+                by_value: b(TypeConstraint::Pub(by_value)),
+                mutable: b(TypeConstraint::Pub(mutable)),
+            },
+        });
         origin
     }
 
     /// Infers the access of field `name` of the record node. With `declared`, the type of the
     /// record declares a subscript for the field, which the access asks for as a receiver of
-    /// unknown type does: the member that it takes is known only with `mode`. Also gives the
-    /// effects of the member of the projection evidence that the access goes through, if any.
+    /// unknown type does: the member that it takes is known only with `mode`. Also tells whether
+    /// the access goes through projection evidence.
     #[allow(clippy::too_many_arguments)]
     fn infer_field_from_record_node(
         &mut self,
@@ -4124,12 +4108,12 @@ impl TypeInference {
         base_span: Location,
         name: UstrSpan,
         expr_span: Location,
-    ) -> Result<(NodeId, Type, MutType, Option<EffType>), InternalCompilationError> {
+    ) -> Result<(NodeId, Type, MutType, bool), InternalCompilationError> {
         let effects = env.ir_arena[record_node_id].effects.clone();
         if record_node_ty == Type::never() {
             let node =
                 self.alloc_diverging_prefix_node(env, vec![record_node_id], effects, expr_span);
-            return Ok((node, Type::never(), MutType::constant(), None));
+            return Ok((node, Type::never(), MutType::constant(), false));
         }
 
         let (field, field_span) = name;
@@ -4202,8 +4186,8 @@ impl TypeInference {
             };
             FieldAccessTakes::Answer(self.add_pub_constraint_by_mode(
                 mode,
-                Some(requirement(Some(member.clone()), None)),
-                Some(requirement(None, Some(member))),
+                requirement(Some(member.clone()), None),
+                requirement(None, Some(member)),
             ))
         } else {
             self.add_pub_constraint(PubTypeConstraint::new_structural_projection_subscript_is(
@@ -4242,7 +4226,7 @@ impl TypeInference {
         let node = env
             .ir_arena
             .alloc(hir::Node::new(kind, element_ty, effects, expr_span));
-        Ok((node, element_ty, record_mut, projection_effects))
+        Ok((node, element_ty, record_mut, uses_projection_evidence))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4479,7 +4463,7 @@ impl TypeInference {
                 } else {
                     // A subscript that the type declares, of which the member to take is not
                     // known here, is asked for as that of a receiver of unknown type is.
-                    let (next_node, next_ty, next_mut, member_effects) = self
+                    let (next_node, next_ty, next_mut, through_evidence) = self
                         .infer_field_from_record_node(
                             env,
                             place_node,
@@ -4491,7 +4475,7 @@ impl TypeInference {
                             *name,
                             *step_span,
                         )?;
-                    if let Some(member_effects) = member_effects {
+                    if through_evidence {
                         // The accessor's mutable member needs a mutable receiver, as a
                         // structural field does.
                         if mode != MutType::constant() {
@@ -4503,13 +4487,10 @@ impl TypeInference {
                             );
                         }
                         // The effects of a subscript that the type declares are known whatever
-                        // member the access takes; those of a receiver of unknown type are not.
-                        let slide_failure = match explicit_subscript {
-                            Some(subscript) => {
-                                self.declared_subscript_slide_failure(env, subscript)
-                            }
-                            None => SlideFailure::uniform(!member_effects.cannot_fail()),
-                        };
+                        // member the access takes. Whether a receiver of unknown type has one
+                        // is known once the requirement of the access is answered.
+                        let slide_failure = explicit_subscript
+                            .map(|subscript| self.declared_subscript_slide_failure(env, subscript));
                         self.infer_prepared_accessor_with_body(
                             env,
                             NamedSubscriptCall {
@@ -5871,20 +5852,20 @@ impl TypeInference {
              _inside_yielded: bool| {
                 this.mark_opened_bindings(env, first_binding, driven);
                 this.pending_places.insert(place);
-                let slides = &env.open_slides[outer_slides..];
-                let within = slides
+                // The chain stays open only if the argument is a mutable place, which each
+                // access on the way then takes with its mutable member: what may fail then is
+                // what may fail for that member.
+                let mut fails_if = env.open_slides[outer_slides..]
                     .iter()
                     .filter_map(|slide| match slide {
-                        OpenSlide::Pending { argument, .. } => Some(*argument),
-                        OpenSlide::MayFail { .. } => None,
+                        OpenSlide::MayFail { failure, .. } => failure.mutable.then(Vec::new),
+                        OpenSlide::Late { fails_if } => Some(fails_if.clone()),
                     })
                     .collect::<Vec<_>>();
-                // The chain stays open only if the argument is a mutable place, which each
-                // access on the way then takes with its mutable member.
-                let may_fail = slides.iter().any(
-                    |slide| matches!(slide, OpenSlide::MayFail { failure, .. } if failure.mutable),
-                );
-                opened = Some((place, env.place_aliases.clone(), within, may_fail));
+                if fails_if.iter().any(Vec::is_empty) {
+                    fails_if = vec![Vec::new()];
+                }
+                opened = Some((place, env.place_aliases.clone(), fails_if));
                 Ok((place, place_ty))
             },
         );
@@ -5900,8 +5881,7 @@ impl TypeInference {
             ty,
             check: PreparedCheck::Type,
         };
-        let Some((place, aliases, mut around, may_fail)) = opened.filter(|_| ty != Type::never())
-        else {
+        let Some((place, aliases, fails_if)) = opened.filter(|_| ty != Type::never()) else {
             // The chain diverges: the call is what is written before it, which ends here.
             prepared.push(argument);
             return build_call(self, env, prepared);
@@ -5920,14 +5900,14 @@ impl TypeInference {
         // that leaves crosses.
         let outer_aliases = mem::replace(&mut env.place_aliases, aliases);
         env.place_aliases.insert(binding, place);
-        if may_fail {
-            around.push(binding);
-        }
-        env.open_slides
-            .extend(around.into_iter().map(|argument| OpenSlide::Pending {
-                argument,
-                held: Vec::new(),
-            }));
+        env.open_slides.extend(fails_if.into_iter().map(|fails_if| {
+            OpenSlide::Late {
+                fails_if: [LateFact::Mutable(mode)]
+                    .into_iter()
+                    .chain(fails_if)
+                    .collect(),
+            }
+        }));
         let rest =
             self.infer_driven_call_from(env, call, index.as_index() + 1, prepared, build_call);
         env.place_aliases = outer_aliases;
@@ -5935,23 +5915,8 @@ impl TypeInference {
         let (body, body_mut) = rest?;
         // The rest gives a value of its own, unless it ends with the place of an argument
         // that this one is within the chain of.
-        let leaves = !self.ends_with_pending_place(env, body) && self.value_is_dropped(env, body);
-        let mut held = Vec::new();
-        let mut held_within = Vec::new();
-        for slide in around {
-            let OpenSlide::Pending {
-                argument,
-                held: values,
-            } = slide
-            else {
-                unreachable!("only the slides of pending arguments are open around the rest");
-            };
-            let values = values.into_iter().chain(leaves.then_some(body));
-            if argument == binding {
-                held.extend(values);
-            } else {
-                held_within.extend(values.map(|value| (argument, value)));
-            }
+        if !self.ends_with_pending_place(env, body) {
+            self.hold_across(env, body, &around, call.expr_span);
         }
         Self::close_binding_scope(env, env_size, span);
         let chain_effects = env.ir_arena[chain].effects.clone();
@@ -5962,8 +5927,6 @@ impl TypeInference {
             place,
             binding,
             body,
-            held,
-            held_within,
         }));
         let node = env.ir_arena.alloc(hir::Node::new(
             node,
@@ -6902,9 +6865,7 @@ impl TypeInference {
     }
 
     /// Requires `Value` for `value`, which leaves what it is in, crossing the open slides from
-    /// `from` on, if it needs a drop and is held while a slide that may fail runs. It is if
-    /// one of these slides may fail for the member that its access takes. Else it may be, if
-    /// the chain of a pending argument among them stays open, which is known with its mode.
+    /// `from` on, if it needs a drop and is held while a slide that may fail runs.
     fn require_drop_of_value_leaving(
         &mut self,
         env: &mut TypingEnv,
@@ -6912,80 +6873,61 @@ impl TypeInference {
         from: usize,
         span: Location,
     ) {
-        let failing = env.open_slides[from..]
-            .iter()
-            .filter_map(|slide| match slide {
-                OpenSlide::MayFail { failure, access } => Some((*failure, *access)),
-                OpenSlide::Pending { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        let mut required = false;
-        for (failure, access) in failing {
-            required |= self.require_drop_across_slide(env, value, failure, access, span);
-        }
-        if !required && from < env.open_slides.len() && self.value_is_dropped(env, value) {
-            for slide in &mut env.open_slides[from..] {
-                if let OpenSlide::Pending { held, .. } = slide {
-                    held.push(value);
-                }
-            }
-        }
+        let slides = env.open_slides[from..].to_vec();
+        self.hold_across(env, value, &slides, span);
     }
 
-    /// Requires `Value` for `value` if it needs a drop and is held while the slide of an
-    /// accessor runs, which `failure` tells may fail for the member that `access` takes. While
-    /// that member is not known, the requirement waits for it. Returns whether it is required
-    /// whatever member the access takes.
-    fn require_drop_across_slide(
+    /// Requires `Value` for `value`, which crosses `slides`, if it needs a drop and is held while
+    /// one of them that may fail runs. If that is known only once types are solved, the
+    /// requirement waits for the facts that tell it, as a value held across that slide.
+    fn hold_across(
         &mut self,
         env: &mut TypingEnv,
         value: NodeId,
-        failure: SlideFailure,
-        access: MutType,
+        slides: &[OpenSlide],
         span: Location,
-    ) -> bool {
-        if failure.by_value == failure.mutable {
-            if failure.by_value {
-                self.require_drop_of_held_value(env, value, span);
-            }
-            return failure.by_value;
+    ) {
+        let fails_if = slides
+            .iter()
+            .filter_map(|slide| match slide {
+                OpenSlide::MayFail { failure, access } => Self::slide_fails_if(*failure, *access),
+                OpenSlide::Late { fails_if } => Some(fails_if.clone()),
+            })
+            .collect::<Vec<_>>();
+        if fails_if.is_empty() || !self.value_is_dropped(env, value) {
+            return;
         }
-        let ty = env.ir_arena[value].ty;
-        if self.value_is_dropped(env, value) && !ty.is_function() {
-            let value_trait_id = value_trait_id(env);
-            let requirement = |may_fail: bool| {
-                may_fail.then(|| {
-                    PubTypeConstraint::new_have_trait(
-                        value_trait_id,
-                        vec![ty],
-                        vec![],
-                        vec![],
-                        span,
-                    )
-                })
-            };
-            self.add_pub_constraint_by_mode(
-                access,
-                requirement(failure.by_value),
-                requirement(failure.mutable),
+        if fails_if.iter().any(Vec::is_empty) {
+            let ty = env.ir_arena[value].ty;
+            self.add_value_constraint_for_unknown_drop(value_trait_id(env), ty, span);
+        } else {
+            env.held_values.extend(
+                fails_if
+                    .into_iter()
+                    .map(|fails_if| HeldValue { value, fails_if }),
             );
         }
-        false
+    }
+
+    /// The facts that tell that the slide of an accessor that `failure` tells may fail for the
+    /// member that `access` takes does fail: none if it may whatever member it takes, and
+    /// `None` if it cannot.
+    fn slide_fails_if(failure: SlideFailure, access: MutType) -> Option<Vec<LateFact>> {
+        if failure.by_value == failure.mutable {
+            return failure.any().then(Vec::new);
+        }
+        match access {
+            MutType::Resolved(mode) if mode.is_mutable() => failure.mutable.then(Vec::new),
+            MutType::Resolved(_) => failure.by_value.then(Vec::new),
+            MutType::Variable(_) if failure.mutable => Some(vec![LateFact::Mutable(access)]),
+            MutType::Variable(_) => Some(vec![LateFact::ByValue(access)]),
+        }
     }
 
     /// Whether `value` has a value that needs a drop.
     fn value_is_dropped(&mut self, env: &mut TypingEnv, value: NodeId) -> bool {
         let ty = env.ir_arena[value].ty;
         ty != Type::never() && self.node_value_needs_semantic_drop(env, value, ty)
-    }
-
-    /// Require `Value` for `value` if it needs a drop: it is held while a slide that may fail runs,
-    /// and must be dropped if the slide does fail.
-    fn require_drop_of_held_value(&mut self, env: &mut TypingEnv, value: NodeId, span: Location) {
-        if self.value_is_dropped(env, value) {
-            let ty = env.ir_arena[value].ty;
-            self.add_value_constraint_for_unknown_drop(value_trait_id(env), ty, span);
-        }
     }
 
     /// Whether `body` ends with the place of an argument whose access chain is built apart.

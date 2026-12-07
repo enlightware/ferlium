@@ -2584,6 +2584,115 @@ fn each_field_known_once_types_are_solved_takes_the_instance_of_its_own_requirem
     }
 }
 
+/// What leaves the body of an access through a field whose type is known only once types are
+/// solved needs its `Value` as when the type is known at once: never through a stored field,
+/// and through a subscript only if what runs after its member yielded may fail. So it is when
+/// which member the access takes is known only once types are published, as for an argument
+/// of a callee whose modes are inferred, or of a subscript value.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_known_once_types_are_solved_holds_what_leaves_as_one_known_at_once() {
+    let subscript = |after_yield: &str| {
+        formatdoc! { "
+            struct S(int)
+            subscript S.a(self) -> int {{
+                ref {{
+                    let n = self.0;
+                    yield n;
+                    {after_yield}
+                    ()
+                }}
+                mut {{
+                    let mut n = self.0;
+                    yield n;
+                    {after_yield}
+                    self.0 = n
+                }}
+            }}
+        " }
+    };
+    // The subscript fails after yielding if the field is then zero: the initial value of the
+    // field for an access that adds one to it, and for one that reads it.
+    let stored = ("struct S { a: int }".to_string(), ["S { a: 3 }"; 2], false);
+    let pure = (subscript(""), ["S(3)"; 2], false);
+    let failing = (subscript("let k = idiv(1, n);"), ["S(-1)", "S(0)"], true);
+    // The result of a call within the access, and a value that breaks out of it, where the
+    // access takes its mutable member; the result of a call through a callee whose mode is
+    // inferred, which reads the field; and a value that breaks out of the argument of a
+    // subscript value, whose mode is known late too.
+    let call = "let w: (&mut int) -> R = |v| {
+            v += 1;
+            make()
+        };
+        w(s.a)";
+    let exit = "let w: (&mut int, int) -> R = |v, n| {
+            v += n;
+            make()
+        };
+        loop {
+            break w(s.a, if c {
+                break make()
+            } else {
+                1
+            })
+        }";
+    let late_call = "let mut w = |v| make();
+        w(s.a)";
+    let late_argument = "let mut t = sel;
+        loop {
+            let q = 0->[t](s.a, if c {
+                break make()
+            } else {
+                1
+            });
+            break make()
+        }";
+    let sel = "subscript sel(k: int, v: &mut int, n: int) -> int {
+            ref {
+                v += n;
+                let r = k + v;
+                yield r
+            }
+        }";
+    let bodies = [
+        (call, true),
+        (exit, true),
+        (late_call, false),
+        (late_argument, true),
+    ];
+    for (decl, inits, needs_value) in [stored, pure, failing] {
+        for (body, adds) in bodies {
+            let init = inits[usize::from(!adds)];
+            for annotation in ["", ": S"] {
+                let src = formatdoc! { "
+                    {decl}
+                    {sel}
+                    fn go<R>(make: () -> R, c: bool) -> R {{
+                        let id = |x| x;
+                        let mut s{annotation} = id({init});
+                        {body}
+                    }}
+                " };
+                let published = signature(&mut experimental_session(), &src, "go");
+                assert_eq!(
+                    published.contains("where R: Value"),
+                    needs_value,
+                    "{published}\n{src}"
+                );
+                // The slide that fails drops what it holds.
+                let run = format!("{src}\ngo(|| [1, 2], false)");
+                if needs_value {
+                    let error = experimental_session().fail_run(&run);
+                    assert_eq!(error, SourceFailureKind::DivisionByZero, "{src}");
+                } else {
+                    let value = experimental_session().run(&run);
+                    assert_val_eq!(value, int_a![1, 2]);
+                }
+            }
+        }
+    }
+}
+
 /// A member yields a place within a local that it owns, such as an element of its array.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

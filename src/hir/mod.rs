@@ -1184,13 +1184,6 @@ pub struct PendingArgument {
     pub binding: LocalDeclId,
     /// What is left of the access, and what uses it.
     pub body: UNodeId,
-    /// The values that are held while a slide of the chain that may fail runs, if the chain
-    /// stays open around `body`: their `Value` is needed then, to drop them if it fails.
-    pub held: Vec<UNodeId>,
-    /// The same for the chains of other arguments, named by their bindings, that are open
-    /// where `place` is: values of `body` that are held while one of their slides runs, if
-    /// that chain and this one both stay open.
-    pub held_within: Vec<(LocalDeclId, UNodeId)>,
 }
 
 impl PendingArgument {

@@ -15,19 +15,21 @@ use crate::{
         error::{InternalCompilationError, UnsafeFeature},
     },
     hir::{
-        LoopId, NodeArena, NodeId,
+        LoopId, NodeArena, NodeId, UNodeId,
         function::{ArgConvention, CallableDefinition},
     },
     module::{
         FunctionId, LocalDecl, LocalDeclId, LocalFunctionId, Module, ModuleEnv, ModuleId,
-        SubscriptDefinition, SubscriptId, TraitId, TypeDefLookupResult, UModuleFunction, id::Id,
+        SubscriptDefinition, SubscriptId, SubscriptMemberKind, TraitId, TypeDefLookupResult,
+        UModuleFunction, id::Id,
     },
     std::{STD_MODULE_ID, array::array_type as std_array_type},
     types::{
         mutability::MutType,
         r#trait::TraitMethodIndex,
-        r#type::{CallResultConvention, Type, TypeVar},
+        r#type::{CallResultConvention, SubscriptMemberType, SubscriptType, Type, TypeVar},
         type_inference::substitution::InstSubst,
+        type_scheme::ConstraintOrigin,
     },
 };
 
@@ -71,11 +73,71 @@ impl SlideFailure {
     pub(crate) fn any(self) -> bool {
         self.by_value || self.mutable
     }
+
+    /// Whether the slide may fail for `member`.
+    pub(crate) fn of(self, member: SubscriptMemberKind) -> bool {
+        match member {
+            SubscriptMemberKind::Ref => self.by_value,
+            SubscriptMemberKind::Mut => self.mutable,
+        }
+    }
+
+    /// Whether the slide of each member of the subscript that `owner` defines as `subscript`
+    /// may fail, as far as its signature tells.
+    pub(crate) fn of_declared(owner: &Module, subscript: &SubscriptDefinition) -> Self {
+        subscript
+            .type_scheme(owner)
+            .map_or(Self::uniform(true), |scheme| Self::of_members(&scheme.ty))
+    }
+
+    /// Whether the slide of each member of a subscript of type `subscript` may fail, as far as
+    /// the type tells. An access takes no member that the type lacks.
+    pub(crate) fn of_members(subscript: &SubscriptType) -> Self {
+        let may_fail = |member: &Option<SubscriptMemberType>| {
+            member.as_ref().is_some_and(Self::member_may_fail)
+        };
+        Self {
+            by_value: may_fail(&subscript.ref_member),
+            mutable: may_fail(&subscript.mut_member),
+        }
+    }
+
+    /// Whether what runs after `member` yielded may fail. A member that returns a place yields
+    /// nothing: what can fail in it runs before the place is given.
+    pub(crate) fn member_may_fail(member: &SubscriptMemberType) -> bool {
+        member.result_convention.requires_yield_driver() && !member.effects.cannot_fail()
+    }
+}
+
+/// A value that is held while slides run, to be dropped if one fails, whose failure is not
+/// known where the value is built: its `Value` is needed if all the facts of `fails_if` hold.
+/// These are known once types are solved, at the latest once they are published.
+#[derive(Debug, Clone)]
+pub struct HeldValue {
+    pub value: UNodeId,
+    pub fails_if: Vec<LateFact>,
+}
+
+/// A fact that decides whether a slide may fail, known only once types are solved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LateFact {
+    /// This mode is mutable: the access chain of an argument taken so stays open around what
+    /// uses it, and an access taken so takes its mutable member.
+    Mutable(MutType),
+    /// This mode is by value: an access taken so takes its `ref` member.
+    ByValue(MutType),
+    /// The slide of an access through a field of a type not known where it is written may
+    /// fail: the access takes a subscript whose member may fail after yielding, or goes through
+    /// evidence. Which it takes is known once the requirement of the access is answered.
+    FieldSlideMayFail {
+        requirement: ConstraintOrigin,
+        access_mode: MutType,
+    },
 }
 
 /// What runs once an accessor open around what is being built ends: a value that leaves
 /// crosses it before it arrives.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum OpenSlide {
     /// The slide of an accessor that may fail, for a member that its access `access` may take.
     /// A value that crosses it is held until it has run, so that it can be dropped if it fails.
@@ -83,13 +145,11 @@ pub(crate) enum OpenSlide {
         failure: SlideFailure,
         access: MutType,
     },
-    /// The slides of the access chain of the argument bound to `argument`, one of which may
-    /// fail, if that chain stays open, which is known with the mode of the argument. The
-    /// values that cross them are `held` until then.
-    Pending {
-        argument: LocalDeclId,
-        held: Vec<NodeId>,
-    },
+    /// A slide that may fail if all the facts of `fails_if` hold, which are known only once
+    /// types are solved: that of an access through a field of a type not known yet, or one of
+    /// the access chain of an argument whose mode is not known yet, which is open only if the
+    /// argument is taken as a mutable place. A value that crosses it is held as `HeldValue`.
+    Late { fails_if: Vec<LateFact> },
 }
 
 #[derive(Debug, new)]
@@ -175,6 +235,9 @@ pub struct TypingEnv<'m> {
     /// The slides open around what is being built, innermost last.
     #[new(default)]
     pub(crate) open_slides: Vec<OpenSlide>,
+    /// The values held while slides run whose failure is known only once types are solved.
+    #[new(default)]
+    pub(crate) held_values: Vec<HeldValue>,
 }
 
 impl<'m> TypingEnv<'m> {
