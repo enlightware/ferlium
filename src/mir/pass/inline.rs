@@ -842,7 +842,8 @@ fn bind_arguments(
             let parameter = &body.parameters()[visible_start + offset - 1];
             if !matches!(
                 parameter.kind,
-                ParameterKind::Value | ParameterKind::Place(ArgConvention::Let)
+                ParameterKind::Value
+                    | ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
             ) {
                 return None;
             }

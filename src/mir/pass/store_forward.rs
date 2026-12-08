@@ -362,7 +362,10 @@ impl Census<'_> {
     fn outlives(&self, func: &Function, place: &mir::Value, cell: ValueId) -> bool {
         match place {
             mir::Value::Parameter(id) => {
-                func.parameters()[id.as_index()].kind == ParameterKind::Place(ArgConvention::Let)
+                matches!(
+                    func.parameters()[id.as_index()].kind,
+                    ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
+                )
             }
             mir::Value::Register(id) => {
                 let (Some(place), Some(cell)) = (self.allocation(*id), self.allocation(cell))

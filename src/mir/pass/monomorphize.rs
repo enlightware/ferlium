@@ -66,7 +66,6 @@ use crate::{
         ResultTransport, ValueId,
         debug_location::InlineRebase,
         edit::FunctionEdit,
-        function::place_base_parameter,
         operation::{SourceFallibility, accepts_value_argument},
         results::{call_result_transport, check_result_limits},
         role::{MirType, ValueRoles},
@@ -1743,12 +1742,10 @@ pub(crate) fn map_types(
     env: ModuleEnv<'_>,
 ) -> Result<(), CompilerLimit> {
     let span = edit.block(edit.entry()).terminator.span.location;
-    let place_base = place_base_parameter(edit.parameters(), edit.result_convention());
-    for (index, parameter) in edit.parameters_mut().iter_mut().enumerate() {
+    for parameter in edit.parameters_mut() {
         parameter.ty = parameter.ty.map(mapper);
         if let ParameterKind::Place(convention) = parameter.kind {
-            parameter.kind =
-                ParameterKind::visible(convention, parameter.ty, place_base == Some(index), &env);
+            parameter.kind = ParameterKind::visible(convention, parameter.ty, &env);
         }
         if parameter.kind == ParameterKind::Return {
             check_result_limits(parameter.ty, &env, span)?;
@@ -2194,8 +2191,10 @@ fn repeated_callback_parameters(body: &Function, identity: FunctionId) -> FxHash
                 return None;
             };
             let definition = &body.parameters()[parameter.as_index()];
-            (definition.kind == ParameterKind::Place(ArgConvention::Let)
-                && definition.ty.is_function())
+            (matches!(
+                definition.kind,
+                ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
+            ) && definition.ty.is_function())
             .then_some((block, parameter))
         })
         .collect::<Vec<_>>();

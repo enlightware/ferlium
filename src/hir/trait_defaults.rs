@@ -9,7 +9,7 @@ use crate::{
     hir::{
         self, CallArgument, ENodeArena, FnInstData, NodeArena, NodeKind,
         dictionary::{DictionaryReq, EvidenceBinding, EvidenceBindingSource},
-        function::{CallableDefinition, ScriptFunction, arg_conventions_for_args},
+        function::{CallableDefinition, ScriptFunction, arg_conventions},
         hir_syn::*,
     },
     module::{
@@ -22,7 +22,7 @@ use crate::{
     },
     types::{
         r#trait::{Trait, TraitDefaultMethod, TraitDictionaryEntryIndex},
-        r#type::{CallImplType, Type},
+        r#type::{CallImplType, CallResultConvention, Type},
         type_scheme::{PubTypeConstraint, TypeScheme},
     },
 };
@@ -66,7 +66,10 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
         call_dictionary_function(
             dictionary,
             TraitDictionaryEntryIndex::from_index(VALUE_EQ_METHOD_INDEX.as_index()),
-            CallArgument::from_values_and_passing(args, arg_conventions_for_args(&eq_ty.args)),
+            CallArgument::from_values_and_passing(
+                args,
+                arg_conventions(&eq_ty.args, CallResultConvention::Value),
+            ),
             definition.arg_names.clone(),
             CallImplType::value(eq_ty),
             None,
@@ -91,7 +94,7 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
     let mut function = ModuleFunction::new_elaborated(
         definition.clone(),
         b(ScriptFunction::new(root, 2)),
-        arg_conventions_for_args(&definition.ty_scheme.ty.args),
+        arg_conventions(&definition.ty_scheme.ty.args, definition.result_convention),
         None,
         locals.into_iter().map(LocalDecl::into_elaborated).collect(),
     );
@@ -138,7 +141,7 @@ fn pending_default_call(
         definition.ty_scheme.ty.clone(),
         CallArgument::from_values_and_passing(
             args,
-            arg_conventions_for_args(&definition.ty_scheme.ty.args),
+            arg_conventions(&definition.ty_scheme.ty.args, CallResultConvention::Value),
         ),
         span,
     );
@@ -182,7 +185,7 @@ pub(crate) fn native_default_call(
         definition.ty_scheme.ty.clone(),
         CallArgument::from_values_and_passing(
             args,
-            arg_conventions_for_args(&definition.ty_scheme.ty.args),
+            arg_conventions(&definition.ty_scheme.ty.args, CallResultConvention::Value),
         ),
         span,
     );
@@ -212,7 +215,7 @@ pub(crate) fn native_default_call(
             span,
         ));
     let count = definition.arg_names.len();
-    let passing = arg_conventions_for_args(&definition.ty_scheme.ty.args);
+    let passing = arg_conventions(&definition.ty_scheme.ty.args, definition.result_convention);
     let mut result = ModuleFunction::new_elaborated(
         definition,
         b(ScriptFunction::new(root, count)),

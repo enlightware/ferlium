@@ -846,7 +846,7 @@ impl CallArgument {
     /// Whether type inference asks for the `Value` of this argument because the call holds it in
     /// a temporary: it is taken by value, and is not a place that the call reads directly.
     pub(crate) fn needs_temporary(&self, arena: &NodeArena) -> bool {
-        self.passing == ArgConvention::Let && !node_is_stable_place_reference(arena, self.value)
+        self.passing.is_read_only() && !node_is_stable_place_reference(arena, self.value)
     }
 }
 

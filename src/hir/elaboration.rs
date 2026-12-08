@@ -91,11 +91,11 @@ use itertools::{Itertools, process_results};
 use crate::{
     containers::{SVec2, b},
     hir::{
-        self, ArgConvention, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node,
-        NodeArena, NodeKind, StaticApplication, StaticCallee, UNodeArena, UNodeId, Unelaborated,
+        self, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, Node, NodeArena, NodeKind,
+        StaticApplication, StaticCallee, UNodeArena, UNodeId, Unelaborated,
         VariantPayloadStorageSource, elaborated_final_call, elaborated_node_is_place_reference,
         elaborated_place_names_storage, emit_value_impl::function_value_method,
-        value::LiteralValue,
+        function::arg_convention, value::LiteralValue,
     },
     std::value::{
         check_representation, dynamic_product_member_layouts, generated_value_evidence_types,
@@ -2402,11 +2402,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             )
         });
         let inst_fn_args = subscript_ty.member_args(access_mode);
-        let passing = if inst_fn_args[0].mut_ty.is_mutable() {
-            ArgConvention::MutableRef
-        } else {
-            ArgConvention::Let
-        };
+        let result_convention = CallResultConvention::Subscript(member_ty.result_convention);
+        let passing = arg_convention(0, inst_fn_args[0].mut_ty.is_mutable(), result_convention);
         SubscriptApply(b(hir::SubscriptApplication {
             subscript,
             mut_member: access_mode.mut_member(),
@@ -2416,7 +2413,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             }],
             ty: CallImplType::new(
                 FnType::new(inst_fn_args, node_ty, member_ty.effects.clone()),
-                CallResultConvention::Subscript(member_ty.result_convention),
+                result_convention,
             ),
         }))
     }
@@ -2574,7 +2571,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     )
                 };
                 ArgumentLifetimePlan::Snapshot { clone, drop }
-            } else if argument.passing == ArgConvention::Let
+            } else if argument.passing.is_read_only()
                 && (!hir::node_is_place_reference(src, source)
                     // A generic trait method is place-like only while type inference represents
                     // dictionary dispatch. Elaboration produces a fresh function value, so its

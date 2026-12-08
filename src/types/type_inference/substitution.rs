@@ -6,7 +6,7 @@ use crate::{
     FxHashMap,
     compiler::error::InternalCompilationError,
     format::FormatWith,
-    hir::{self, FnInstData, dictionary::DictionaryReq, function::arg_convention_for_arg},
+    hir::{self, FnInstData, dictionary::DictionaryReq, function::arg_conventions},
     module::{LocalDecl, LocalStorage, ModuleEnv, PendingModuleFunction, SubscriptMemberKind},
     types::{
         effects::{EffType, EffectVar, EffectsInstSubst},
@@ -621,8 +621,8 @@ fn debug_assert_passing_follows_callee(arguments: &[hir::CallArgument], ty: &Cal
     debug_assert!(
         arguments
             .iter()
-            .zip(&ty.fn_ty.args)
-            .all(|(argument, arg_ty)| argument.passing == arg_convention_for_arg(arg_ty)),
+            .map(|argument| argument.passing)
+            .eq(arg_conventions(&ty.fn_ty.args, ty.result_convention)),
         "a call through a value passes its arguments as its callee takes them"
     );
 }

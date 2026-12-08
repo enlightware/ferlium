@@ -39,7 +39,7 @@ use crate::{
     emit_mir::lower_static_evidence,
     graph,
     hir::{
-        function::{ArgConvention, arg_convention_for_arg},
+        function::{ArgConvention, arg_convention_at},
         value::LiteralValue,
     },
     mir::{
@@ -1712,10 +1712,8 @@ pub(crate) fn escaping_roots(
     (escaped, register_places)
 }
 
-/// How a call uses a visible argument.
-///
-/// The convention alone does not tell: a call that returns a place can return one in an argument
-/// that it only reads, and its caller can then write there.
+/// How a call uses a visible argument, as its convention tells: a call that returns a place
+/// returns one in its base, which it only reads, and its caller can then write there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ArgumentUse {
     /// Only read, and only during the call.
@@ -1728,18 +1726,22 @@ pub(crate) enum ArgumentUse {
 }
 
 impl ArgumentUse {
-    /// The use of an argument that a call of type `ty` passes under `convention`.
-    pub(crate) fn new(convention: ArgConvention, ty: &CallImplType) -> Self {
+    /// The use of an argument that a call passes under `convention`.
+    pub(crate) fn new(convention: ArgConvention) -> Self {
         match convention {
             ArgConvention::MutableRef => Self::Written,
-            ArgConvention::Let if ty.returns_place() => Self::Lent,
+            ArgConvention::Base => Self::Lent,
             ArgConvention::Let => Self::Read,
         }
     }
 
     /// The use of the visible argument at `index` of a call of type `ty`.
     pub(crate) fn of(ty: &CallImplType, index: usize) -> Self {
-        Self::new(arg_convention_for_arg(&ty.fn_ty.args[index]), ty)
+        Self::new(arg_convention_at(
+            &ty.fn_ty.args,
+            index,
+            ty.result_convention,
+        ))
     }
 }
 

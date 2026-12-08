@@ -93,27 +93,26 @@ A parameter written as `&mut T` is a `MutableRef` access: the callee receives ex
 It permits the caller to share existing storage when that is safe.
 The value observed through a `Let` argument must not change because of later argument evaluation
 or mutation inside the callee. If these accesses overlap, the caller supplies a snapshot of the
-value at the argument's evaluation point, except for the base of a returned place (below). Two
-`Let` arguments may share storage; overlapping mutable arguments are invalid.
+value at the argument's evaluation point. Two `Let` arguments may share storage; overlapping
+mutable arguments are invalid.
+
+A callable that returns a place returns one within its first visible argument, its base: a
+`MutableRef` if the callable may write it, and otherwise a `Base`, immutable access to the caller's
+storage for as long as the returned place is used. A `Base` argument is never snapshotted: it
+observes what later arguments write to it, and must not overlap a mutable argument.
 
 Physical argument passing is derived from the lowered parameter type:
 
 | Semantic convention and representation | Physical ABI form |
 |-----------------------------------|-------------------|
 | `MutableRef` | Mutable reference/pointer to caller storage |
-| `Let` base of a returned place, of any representation | Shared reference/pointer to caller storage |
-| Other `Let` with a scalar ABI representation | Direct scalar value |
+| `Base` | Shared reference/pointer to caller storage |
+| `Let` with a scalar ABI representation | Direct scalar value |
 | Other concrete `Let` | Shared reference/pointer to storage containing the observed value |
 | Generic `Let` | Shared reference/pointer to storage containing the observed value |
 
 Unit has no scalar representation: a concrete `Let` unit argument is indirect, while a unit
 result is omitted from the machine return.
-
-A callable that returns a place returns one within its first visible argument, its base.
-The base is therefore indirect whatever its representation, and points to storage of the caller
-that lives as long as the place is used: the place may be the whole of the base.
-It is never snapshotted, so it observes what later arguments write to it, and its overlap with a
-mutable argument is invalid.
 
 Generic `Let` parameters are physically indirect, even if they have a `T: TrivialCopy` constraint.
 This gives every generic function one stable ABI independent of later concrete instantiations.

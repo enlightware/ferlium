@@ -587,7 +587,7 @@ fn dictionary_abi(
         // The leading pointer borrows the complete dictionary reference, including self evidence.
         parameters: iter::once(Ok(ParameterTransport::Indirect))
             .chain(ty.args.iter().enumerate().map(|(offset, arg)| {
-                if is_value_argument(arg, offset, convention, &env) {
+                if is_value_argument(&ty.args, offset, convention, &env) {
                     value_transport(arg.ty, &env)
                 } else {
                     Ok(ParameterTransport::Indirect)

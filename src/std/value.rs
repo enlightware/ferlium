@@ -55,7 +55,7 @@ use crate::{
         },
         trait_solver::TraitSolver,
         r#type::{
-            CallImplType, FnArgType, FnType, REPRESENTATION_HEIGHT_LIMIT,
+            CallImplType, CallResultConvention, FnArgType, FnType, REPRESENTATION_HEIGHT_LIMIT,
             REPRESENTATION_SIZE_LIMIT, Type, TypeKind, tuple_type,
         },
         type_like::TypeLike,
@@ -1901,6 +1901,7 @@ impl<'s, 'm> ValueBodyCtx<'s, 'm> {
                 self.solver,
                 &mut arguments,
                 &fn_ty.args,
+                CallResultConvention::Value,
                 span,
             )?;
             let call = arena.alloc(hir::Node::new(
@@ -1932,6 +1933,7 @@ impl<'s, 'm> ValueBodyCtx<'s, 'm> {
             self.solver,
             &mut arguments,
             &fn_ty.args,
+            CallResultConvention::Value,
             span,
         )?;
         let arguments = CallArgument::from_values_and_passing(arguments, prepared.argument_passing);

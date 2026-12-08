@@ -221,7 +221,6 @@ mod tests {
         compiler::error::RuntimeErrorKind,
         eval::EvalCtx,
         hir::value::NativeValueType,
-        module::id::Id,
         types::{effects::no_effects, r#type::CallResultConvention},
     };
 

@@ -3160,19 +3160,21 @@ fn eval_call_arg(
     match passing {
         ArgConvention::MutableRef => eval_node_as_place(arena, arg, ctx, locals)
             .map(|result| result.map_continue(ValOrMut::Mut)),
-        ArgConvention::Let => match try_eval_node_as_place(arena, arg, ctx, locals) {
-            Ok(ControlFlow::Continue(Some(place))) => {
-                Ok(ControlFlow::Continue(ValOrMut::Mut(place)))
+        ArgConvention::Let | ArgConvention::Base => {
+            match try_eval_node_as_place(arena, arg, ctx, locals) {
+                Ok(ControlFlow::Continue(Some(place))) => {
+                    Ok(ControlFlow::Continue(ValOrMut::Mut(place)))
+                }
+                Ok(ControlFlow::Continue(None)) if is_dictionary_metadata_node(arena, arg) => {
+                    eval_dictionary_metadata_node(arena, arg, ctx)
+                        .map(|result| result.map_continue(ValOrMut::Dictionary))
+                }
+                Ok(ControlFlow::Continue(None)) => eval_node_with_ctx(arena, arg, ctx, locals)
+                    .map(|result| result.map_continue(ValOrMut::Val)),
+                Ok(transfer) => Ok(transfer.map_continue(unreachable_continue)),
+                Err(err) => Err(err),
             }
-            Ok(ControlFlow::Continue(None)) if is_dictionary_metadata_node(arena, arg) => {
-                eval_dictionary_metadata_node(arena, arg, ctx)
-                    .map(|result| result.map_continue(ValOrMut::Dictionary))
-            }
-            Ok(ControlFlow::Continue(None)) => eval_node_with_ctx(arena, arg, ctx, locals)
-                .map(|result| result.map_continue(ValOrMut::Val)),
-            Ok(transfer) => Ok(transfer.map_continue(unreachable_continue)),
-            Err(err) => Err(err),
-        },
+        }
     }
 }
 

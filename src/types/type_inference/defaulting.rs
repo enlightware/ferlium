@@ -21,7 +21,7 @@ use crate::{
         borrow_checker::{
             BorrowContext, argument_snapshots, bound_place_needs_snapshot, call_arguments,
         },
-        function::ArgConvention,
+        function::arg_convention,
     },
     module::{
         FunctionId, LocalDecl, LocalDeclId, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
@@ -638,18 +638,14 @@ impl UnifiedTypeInference {
                 }
             }
         }
-        let arguments = match &mut arena[node].kind {
-            NodeKind::FunctionApply(app) => &mut app.arguments,
-            NodeKind::SubscriptApply(app) => &mut app.arguments,
-            NodeKind::StaticApply(app) => &mut app.arguments,
+        let (arguments, result_convention) = match &mut arena[node].kind {
+            NodeKind::FunctionApply(app) => (&mut app.arguments, app.ty.result_convention),
+            NodeKind::SubscriptApply(app) => (&mut app.arguments, app.ty.result_convention),
+            NodeKind::StaticApply(app) => (&mut app.arguments, app.ty.result_convention),
             _ => unreachable!("matched above"),
         };
-        for (argument, mode) in arguments.iter_mut().zip(modes) {
-            argument.passing = if mode.is_mutable() {
-                ArgConvention::MutableRef
-            } else {
-                ArgConvention::Let
-            };
+        for (offset, (argument, mode)) in arguments.iter_mut().zip(modes).enumerate() {
+            argument.passing = arg_convention(offset, mode.is_mutable(), result_convention);
         }
         calls.push(node);
         Ok(binds_values)
@@ -1814,11 +1810,9 @@ fn declared_field_call(
         required.ret,
         required_member.effects.clone(),
     );
-    let passing = if fn_ty.args[0].mut_ty.is_mutable() {
-        ArgConvention::MutableRef
-    } else {
-        ArgConvention::Let
-    };
+    let result_convention =
+        CallResultConvention::Subscript(subscript_result_convention(function.provenance));
+    let passing = arg_convention(0, fn_ty.args[0].mut_ty.is_mutable(), result_convention);
     // A use of a subscript of the group gets the instance of the member that it calls, as a
     // use by name does.
     let inst_data = if field_use.of_group {
@@ -1840,10 +1834,7 @@ fn declared_field_call(
         }],
         argument_names: definition.argument_names(owner),
         argument_name_hint_policy: UnnamedArg::None,
-        ty: CallImplType::new(
-            fn_ty,
-            CallResultConvention::Subscript(subscript_result_convention(function.provenance)),
-        ),
+        ty: CallImplType::new(fn_ty, result_convention),
         inst_data,
     }))
 }

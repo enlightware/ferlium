@@ -11,7 +11,7 @@ use crate::{
         dictionary::DictElaborationCtx,
         elaboration::trait_dictionary_evidence_binding,
         emit_value_impl::function_value_method,
-        function::{ArgConvention, arg_conventions_for_args},
+        function::{ArgConvention, arg_conventions},
     },
     internal_compilation_error,
     module::{
@@ -32,7 +32,7 @@ use crate::{
         mutability::MutType,
         r#trait::TraitMethodIndex,
         trait_solver::TraitSolver,
-        r#type::{CallImplType, FnArgType, FnType, Type},
+        r#type::{CallImplType, CallResultConvention, FnArgType, FnType, Type},
         type_like::TypeLike,
     },
     ustr,
@@ -201,6 +201,7 @@ pub(crate) fn static_apply_generated_with_locals(
         trait_solver,
         &mut arguments,
         &fn_ty.args,
+        CallResultConvention::Value,
         span,
     )?;
     let call = arena.alloc(hir::Node::new(
@@ -257,6 +258,7 @@ pub(crate) fn trait_apply_generated_with_locals(
         trait_solver,
         &mut arguments,
         &definition.ty_scheme.ty.args,
+        definition.result_convention,
         span,
     )?;
     let arguments =
@@ -306,6 +308,7 @@ pub(crate) fn prepare_generated_call_arguments_with_locals(
     trait_solver: &mut TraitSolver<'_>,
     arguments: &mut [NodeId],
     arg_tys: &[FnArgType],
+    result_convention: CallResultConvention,
     span: Location,
 ) -> Result<GeneratedCallArgumentPreparation, InternalCompilationError> {
     assert_eq!(arguments.len(), arg_tys.len());
@@ -360,7 +363,7 @@ pub(crate) fn prepare_generated_call_arguments_with_locals(
         *arg = load;
     }
 
-    let argument_passing = arg_conventions_for_args(arg_tys);
+    let argument_passing = arg_conventions(arg_tys, result_convention);
     Ok(GeneratedCallArgumentPreparation {
         argument_passing,
         temp_stores,

@@ -7,7 +7,7 @@
 use super::*;
 use crate::types::r#type::TypeKind;
 use crate::{
-    hir::function::arg_conventions_for_args, hir::native_functions::NativeParameter,
+    hir::function::arg_conventions, hir::native_functions::NativeParameter,
     mir::pass::dataflow::call_operands, types::type_properties::concrete_type_is_trivial_copy,
 };
 
@@ -233,7 +233,7 @@ pub(super) fn verify(
                 let start = end - ty.fn_ty.args.len();
                 for (index, (argument, passing)) in operands[start..end]
                     .iter()
-                    .zip(arg_conventions_for_args(&ty.fn_ty.args))
+                    .zip(arg_conventions(&ty.fn_ty.args, ty.result_convention))
                     .enumerate()
                 {
                     if passing == ArgConvention::MutableRef && flags(argument) & READ_ONLY != 0 {

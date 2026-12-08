@@ -300,7 +300,7 @@ pub(super) fn is_proven_pure_call(
         .arguments
         .into_iter()
         .zip(&function.parameter_passing)
-        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention, ty)))
+        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention)))
         .collect();
     !metadata
         .as_deref()

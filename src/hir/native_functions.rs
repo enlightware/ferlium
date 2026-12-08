@@ -93,7 +93,9 @@ use ustr::ustr;
 pub use super::native_addressors::*;
 pub use super::native_variants::*;
 
-use super::function::{self, ArgConvention, CallArgsStorageGuard, Callable, CallableDefinition};
+use super::function::{
+    self, ArgConvention, CallArgsStorageGuard, Callable, CallableDefinition, arg_convention,
+};
 use crate::{
     compiler::error::SourceFailureKind,
     eval::{EvalCtx, EvalResult, RuntimeError, ValOrMut},
@@ -749,11 +751,19 @@ pub struct NativeCallable<E: EntryFunction> {
 impl<E: EntryFunction> NativeCallable<E> {
     pub(super) fn new(function: E) -> Self {
         let entry = function.entry();
+        let result = if matches!(entry.signature.result, NativeResult::Addressor { .. }) {
+            CallResultConvention::ADDRESSOR_PLACE
+        } else {
+            CallResultConvention::Value
+        };
         let passing = entry
             .signature
             .parameters
             .iter()
-            .map(|arg| arg.passing())
+            .enumerate()
+            .map(|(offset, arg)| {
+                arg_convention(offset, arg.passing() == ArgConvention::MutableRef, result)
+            })
             .collect();
         Self {
             function,

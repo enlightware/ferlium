@@ -365,9 +365,9 @@ fn call_operands_for_cse<'a>(
     operation: &'a Operation,
     env: ModuleEnv<'_>,
 ) -> Option<CallOperands<'a>> {
-    let OperationKind::Call { ty, .. } = &operation.kind else {
+    if !matches!(operation.kind, OperationKind::Call { .. }) {
         return None;
-    };
+    }
     let mut call = call_operands(operation)?;
     let mir::Value::Function(callee) = call.callee else {
         return Some(call);
@@ -386,7 +386,7 @@ fn call_operands_for_cse<'a>(
         .arguments
         .into_iter()
         .zip(parameter_passing)
-        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention, ty)))
+        .map(|((argument, _), convention)| (argument, ArgumentUse::new(*convention)))
         .collect();
     Some(call)
 }

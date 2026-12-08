@@ -493,6 +493,18 @@ pub enum ArgConvention {
     MutableRef,
     /// Give the callee immutable, non-escaping access for the duration of the call.
     Let,
+    /// Give the callee immutable access to the argument place that the place it returns is
+    /// within, its base: the access lasts as long as that place is used. The base is the caller's
+    /// storage, never a snapshot, whatever its type. A base that the callee may write is a
+    /// `MutableRef`, which is a place already.
+    Base,
+}
+
+impl ArgConvention {
+    /// Whether the callee only reads the argument.
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::Let | Self::Base)
+    }
 }
 
 /// Formatting behavior for call-argument metadata.
@@ -505,24 +517,48 @@ impl CallArgConventionMetadata for ArgConvention {
         match self {
             Self::MutableRef => "by mut",
             Self::Let => "by let",
+            Self::Base => "by base",
         }
     }
 }
 
-pub(crate) fn arg_convention_for_arg(arg: &FnArgType) -> ArgConvention {
-    if arg
-        .mut_ty
-        .as_resolved()
-        .is_some_and(|mut_ty| mut_ty.is_mutable())
-    {
+/// The convention of the visible argument at `offset`, taken with mode `mutable`, of a callable
+/// whose result has `result`. A callable that returns a place returns one within its first visible
+/// argument, its base.
+pub(crate) fn arg_convention(
+    offset: usize,
+    mutable: bool,
+    result: CallResultConvention,
+) -> ArgConvention {
+    if mutable {
         ArgConvention::MutableRef
+    } else if offset == 0 && result.returns_place() {
+        ArgConvention::Base
     } else {
         ArgConvention::Let
     }
 }
 
-pub fn arg_conventions_for_args(args: &[FnArgType]) -> Vec<ArgConvention> {
-    args.iter().map(arg_convention_for_arg).collect()
+/// The convention of the visible argument at `offset` among `args` of a callable whose result has
+/// `result`. A mode not known yet is taken as immutable.
+pub(crate) fn arg_convention_at(
+    args: &[FnArgType],
+    offset: usize,
+    result: CallResultConvention,
+) -> ArgConvention {
+    let mutable = args[offset]
+        .mut_ty
+        .as_resolved()
+        .is_some_and(|mut_ty| mut_ty.is_mutable());
+    arg_convention(offset, mutable, result)
+}
+
+/// The conventions of the visible arguments `args` of a callable whose result has `result`. A
+/// mode not known yet is taken as immutable.
+pub fn arg_conventions(args: &[FnArgType], result: CallResultConvention) -> Vec<ArgConvention> {
+    (0..args.len())
+        .map(|offset| arg_convention_at(args, offset, result))
+        .collect()
 }
 
 /// An empty dummy function returning (), used as placeholder

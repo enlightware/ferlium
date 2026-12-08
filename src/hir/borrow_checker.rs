@@ -432,7 +432,7 @@ fn let_arguments_overlapping_later_argument_writes(
         .iter()
         .enumerate()
         .filter(|(_, argument)| {
-            argument.passing == ArgConvention::Let
+            argument.passing.is_read_only()
                 && node_is_place_reference(arena, argument.value)
                 && !matches!(arena[argument.value].kind, NodeKind::GetTraitMethod(_))
         })
@@ -533,7 +533,7 @@ fn let_arguments_overlapping_mutable(
         .iter()
         .enumerate()
         .filter(|(_, argument)| {
-            argument.passing == ArgConvention::Let
+            argument.passing.is_read_only()
                 && node_is_place_reference(arena, argument.value)
                 // A generic trait method is place-like for dictionary dispatch, but the
                 // method value is metadata rather than aliasable source storage.

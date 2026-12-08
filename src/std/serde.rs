@@ -582,6 +582,7 @@ impl Deriver for AlgebraicTypeDeserializeDeriver {
                         solver,
                         &mut arguments,
                         &ty.args,
+                        CallResultConvention::ADDRESSOR_PLACE,
                         span,
                     )?;
                     let arguments =

@@ -16,7 +16,7 @@ use crate::{
         CallArgument, FnInstData, Node, NodeArena, NodeKind, StaticApplication,
         dictionary::DictionaryReq,
         emit_value_impl::{function_value_method, generic_value_methods_for_type},
-        function::{CallableDefinition, arg_conventions_for_args},
+        function::{CallableDefinition, arg_conventions},
         hir_syn::{get_dictionary, load_local},
         value::LiteralValue,
     },
@@ -658,7 +658,8 @@ impl<'a> TraitSolver<'a> {
                 ))
             })
             .collect();
-        let argument_passing = arg_conventions_for_args(&definition.ty_scheme.ty.args);
+        let argument_passing =
+            arg_conventions(&definition.ty_scheme.ty.args, definition.result_convention);
         let arguments = CallArgument::from_values_and_passing(argument_values, argument_passing);
 
         let apply = NodeKind::StaticApply(b(StaticApplication {

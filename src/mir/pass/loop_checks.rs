@@ -149,7 +149,7 @@ impl Sources<'_> {
                     && matches!(
                         parameter.kind,
                         ParameterKind::Value
-                            | ParameterKind::Place(ArgConvention::Let)
+                            | ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
                             | ParameterKind::Owned
                     )
             }

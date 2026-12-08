@@ -56,7 +56,7 @@ See [mir-error-propagation.md](mir-error-propagation.md) for the MIR cleanup CFG
 [runtime-sandboxing.md](runtime-sandboxing.md) for executor poisoning.
 
 A member without `yield` uses `SubscriptResultConvention::AddressorPlace`, exposed on selected HIR calls as `CallResultConvention::ADDRESSOR_PLACE`, and keeps caller-rooted projection behavior.
-Its place-producing base argument uses `Let` (or `MutableRef`) access, so the returned place remains rooted in caller storage rather than a short-lived copied argument.
+Its place-producing base argument uses `Base` (or `MutableRef`) access, so the returned place remains rooted in caller storage rather than a short-lived copied argument.
 When a subscript use must evaluate an addressor projection exactly once, HIR uses `WithPlace { place, binding, body }`.
 `WithPlace` evaluates `place` as a caller-rooted place, binds it to an internal non-owning `binding`, and evaluates `body`.
 It does not suspend an accessor and has no epilogue.

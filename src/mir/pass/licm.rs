@@ -528,7 +528,7 @@ fn hoist_invariant_loads(
                 Root::Parameter(id)
                     if matches!(
                         func.parameters()[id.as_index()].kind,
-                        ParameterKind::Place(ArgConvention::Let)
+                        ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
                     ) => {}
                 Root::Alloca(id) => {
                     let Some(alloca) = allocas.get(&id) else {
@@ -716,7 +716,7 @@ fn invariant_place(
     let mir::Value::Register(id) = source else {
         return matches!(source, mir::Value::Parameter(id)
             if matches!(func.parameters()[id.as_index()].kind,
-                ParameterKind::Place(ArgConvention::Let)));
+                ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)));
     };
     let Some(site) = definitions.get(id).copied() else {
         return false;

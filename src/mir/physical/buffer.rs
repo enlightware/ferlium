@@ -6,7 +6,6 @@
 
 use super::*;
 use crate::{
-    mir::operation::is_place_base,
     primitive::INVALID_BUFFER_CLONE,
     std::{
         STD_MODULE_ID,
@@ -74,10 +73,8 @@ impl PhysicalLowerer<'_> {
             .args
             .iter()
             .zip(passing)
-            .enumerate()
-            .map(|(offset, (arg, passing))| {
-                let place_base = is_place_base(offset, definition.result_convention);
-                let kind = ParameterKind::visible(*passing, arg.ty, place_base, &self.env);
+            .map(|(arg, passing)| {
+                let kind = ParameterKind::visible(*passing, arg.ty, &self.env);
                 Value::Parameter(builder.add_parameter(arg.ty, kind))
             })
             .collect::<Vec<_>>();

@@ -33,7 +33,7 @@ use crate::{
         elaboration::elaborate_hir_with_warnings,
         function::{
             ArgConvention, CallableDefinition, Function, PendingScriptFunction, ScriptFunction,
-            StructuralFieldAddressor, VoidFunction, arg_conventions_for_args,
+            StructuralFieldAddressor, VoidFunction, arg_conventions,
         },
     },
     internal_compilation_error,
@@ -657,8 +657,10 @@ impl PendingModuleFunction {
         // Record the source-level conventions of visible parameters for later
         // elaboration and lowering.
         let arg_count = self.definition.arg_names.len();
-        let parameter_passing =
-            arg_conventions_for_args(&self.definition.ty_scheme.ty.args[..arg_count]);
+        let parameter_passing = arg_conventions(
+            &self.definition.ty_scheme.ty.args[..arg_count],
+            self.definition.result_convention,
+        );
         let place_return_check = if self.definition.returns_place() {
             if self.code.arena[root].ty != Type::never() {
                 return Err(internal_compilation_error!(InvalidSubscriptDefinition {

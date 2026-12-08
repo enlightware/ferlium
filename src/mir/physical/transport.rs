@@ -163,12 +163,14 @@ impl<'a> Transports<'a> {
                     .trait_def(trait_id)
                     .methods
                     .get(entry.as_index())
-                    .and_then(|(_, method)| {
-                        let argument = method.ty_scheme.ty.args.get(offset)?;
-                        Some((argument, method.result_convention))
-                    })
-                    .is_some_and(|(argument, convention)| {
-                        operation::is_value_argument(argument, offset, convention, &self.env)
+                    .is_some_and(|(_, method)| {
+                        offset < method.ty_scheme.ty.args.len()
+                            && operation::is_value_argument(
+                                &method.ty_scheme.ty.args,
+                                offset,
+                                method.result_convention,
+                                &self.env,
+                            )
                     })
             }),
             _ => false,
@@ -249,14 +251,12 @@ impl<'a> Transports<'a> {
             );
         }
         let definition = &function.definition;
-        let place_base = operation::is_place_base(offset, definition.result_convention);
         match (
             function.parameter_passing.get(offset),
             definition.ty_scheme.ty.args.get(offset),
         ) {
             (Some(&passing), Some(argument)) => {
-                ParameterKind::visible(passing, argument.ty, place_base, &self.env)
-                    == ParameterKind::Value
+                ParameterKind::visible(passing, argument.ty, &self.env) == ParameterKind::Value
             }
             _ => false,
         }

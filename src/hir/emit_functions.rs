@@ -40,7 +40,7 @@ use crate::{
             substitute_and_canonicalize_functions,
         },
         emit_value_impl::value_layout_getters_requirements,
-        function::{CallableDefinition, arg_conventions_for_args},
+        function::{CallableDefinition, arg_conventions},
         hir_syn,
     },
     internal_compilation_error,
@@ -3430,7 +3430,7 @@ where
                 default_id,
                 ty.clone(),
                 arguments,
-                arg_conventions_for_args(&ty.args),
+                arg_conventions(&ty.args, CallResultConvention::Value),
                 function.span,
             );
             if let hir::NodeKind::StaticApply(app) = &mut call {

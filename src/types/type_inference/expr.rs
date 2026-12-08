@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Borrow, iter::once, mem, slice::from_ref};
+use std::{borrow::Borrow, iter::once, mem};
 
 use derive_new::new;
 use ena::unify::InPlaceUnificationTable;
@@ -34,7 +34,7 @@ use crate::{
         StoreLocal, SubscriptMemberCallee, SubscriptMemberFunction, Variant as HirVariant,
         addressor_place_base_argument_index,
         borrow_checker::{BorrowContext, argument_snapshots},
-        function::{ArgConvention, CallableDefinition, arg_conventions_for_args},
+        function::{ArgConvention, CallableDefinition, arg_convention},
         hir_syn, node_is_place_reference, node_is_stable_place_reference,
         node_is_stable_storage_place_reference, node_may_be_place_reference,
         place_resolution_may_create_temp,
@@ -3700,7 +3700,7 @@ impl TypeInference {
             &mut args_node_ids,
             &inst_fn_ty.args,
             &inst_fn_ty.args,
-            member_ty.result_convention.returns_caller_rooted_place(),
+            CallResultConvention::Subscript(member_ty.result_convention),
             expr_span,
             None,
         );
@@ -5264,7 +5264,7 @@ impl TypeInference {
             &mut call.args_node_ids,
             &call.inst_fn_ty.args,
             &call.abi_arg_tys,
-            call.result_convention.returns_place(),
+            call.result_convention,
             expr_span,
             call.visible_arg_passing.as_deref(),
         );
@@ -5328,6 +5328,7 @@ impl TypeInference {
         let arg_passing = self.argument_passing_for_args(
             &target.inst_fn_ty.args,
             &target.abi_arg_tys,
+            target.result_convention,
             target.visible_arg_passing.as_deref(),
         );
         // A function of the group being inferred may not know yet how it takes an argument.
@@ -5336,8 +5337,10 @@ impl TypeInference {
             .zip(&target.inst_fn_ty.args)
             .map(|(passing, arg_ty)| match passing {
                 ArgConvention::MutableRef => MutType::mutable(),
-                ArgConvention::Let if arg_ty.mut_ty.is_variable() => arg_ty.mut_ty,
-                ArgConvention::Let => MutType::constant(),
+                ArgConvention::Let | ArgConvention::Base if arg_ty.mut_ty.is_variable() => {
+                    arg_ty.mut_ty
+                }
+                ArgConvention::Let | ArgConvention::Base => MutType::constant(),
             })
             .collect::<Vec<_>>();
         self.driven_access_chain_args(env, args, modes)
@@ -6051,12 +6054,16 @@ impl TypeInference {
         args: &mut [NodeId],
         arg_tys: &[FnArgType],
         abi_arg_tys: &[FnArgType],
-        returns_place: bool,
+        result_convention: CallResultConvention,
         span: Location,
         visible_arg_passing_override: Option<&[ArgConvention]>,
     ) -> Vec<CallArgument> {
-        let arg_passing =
-            self.argument_passing_for_args(arg_tys, abi_arg_tys, visible_arg_passing_override);
+        let arg_passing = self.argument_passing_for_args(
+            arg_tys,
+            abi_arg_tys,
+            result_convention,
+            visible_arg_passing_override,
+        );
         for (arg, passing) in args.iter_mut().zip(&arg_passing) {
             match passing {
                 ArgConvention::MutableRef => {
@@ -6065,7 +6072,7 @@ impl TypeInference {
                         *arg = self.wrap_prepared_call_place(env, prepared, *arg);
                     }
                 }
-                ArgConvention::Let => {
+                ArgConvention::Let | ArgConvention::Base => {
                     if Self::node_is_scoped_place_value(env.ir_arena, *arg) {
                         let prepared = self.prepare_scoped_place_value_for_consumer(env, *arg);
                         *arg = self.wrap_prepared_call_place(env, prepared, *arg);
@@ -6085,7 +6092,7 @@ impl TypeInference {
         let snapshots = argument_snapshots(
             env.ir_arena,
             &arguments,
-            returns_place,
+            result_convention.returns_place(),
             &BorrowContext::new(env.module_env.modules, &env.place_aliases),
         );
         for ((argument, arg_ty), snapshot) in arguments.iter().zip(arg_tys).zip(snapshots.needed) {
@@ -6109,10 +6116,13 @@ impl TypeInference {
         abi_arg_tys: &[FnArgType],
         span: Location,
     ) -> Vec<CallArgument> {
-        let arg_passing = self.argument_passing_for_args(arg_tys, abi_arg_tys, None);
+        // How the callee gives its result is known with its modes, which set the passing then:
+        // see `set_value_call_passing`.
+        let arg_passing =
+            self.argument_passing_for_args(arg_tys, abi_arg_tys, CallResultConvention::Value, None);
         for ((arg, arg_ty), passing) in args.iter_mut().zip(arg_tys).zip(&arg_passing) {
             let open = arg_ty.mut_ty.is_variable();
-            let by_value = open || *passing == ArgConvention::Let;
+            let by_value = open || passing.is_read_only();
             let mutable = open || *passing == ArgConvention::MutableRef;
             if by_value && Self::node_is_scoped_place_value(env.ir_arena, *arg) {
                 let prepared = self.prepare_scoped_place_value_for_consumer(env, *arg);
@@ -6169,10 +6179,13 @@ impl TypeInference {
         }
     }
 
+    /// How a callee whose result has `result_convention` takes `arg_tys`, as far as their modes
+    /// are known: a mode not known yet is taken as immutable.
     fn argument_passing_for_args(
         &self,
         arg_tys: &[FnArgType],
         abi_arg_tys: &[FnArgType],
+        result_convention: CallResultConvention,
         visible_arg_passing_override: Option<&[ArgConvention]>,
     ) -> Vec<ArgConvention> {
         assert_eq!(arg_tys.len(), abi_arg_tys.len());
@@ -6184,19 +6197,14 @@ impl TypeInference {
         arg_tys
             .iter()
             .zip(abi_arg_tys)
-            .map(|(arg_ty, abi_arg_ty)| {
-                if abi_arg_ty
-                    .mut_ty
-                    .as_resolved()
-                    .is_some_and(|mut_ty| mut_ty.is_mutable())
-                {
-                    ArgConvention::MutableRef
-                } else {
-                    arg_conventions_for_args(from_ref(arg_ty))
-                        .into_iter()
-                        .next()
-                        .unwrap()
-                }
+            .enumerate()
+            .map(|(offset, (arg_ty, abi_arg_ty))| {
+                let mutable = [abi_arg_ty, arg_ty].iter().any(|arg| {
+                    arg.mut_ty
+                        .as_resolved()
+                        .is_some_and(|mut_ty| mut_ty.is_mutable())
+                });
+                arg_convention(offset, mutable, result_convention)
             })
             .collect()
     }

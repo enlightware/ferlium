@@ -79,7 +79,7 @@ impl PendingExprEntry {
     ) -> LocalFunctionId {
         use crate::{
             containers::b,
-            hir::function::{ScriptFunction, arg_conventions_for_args},
+            hir::function::{ScriptFunction, arg_conventions},
         };
 
         let effects = module.hir_arena[self.expr].effects.clone();
@@ -92,7 +92,7 @@ impl PendingExprEntry {
             .iter()
             .map(|local| local.name.0)
             .collect::<Vec<_>>();
-        let parameter_passing = arg_conventions_for_args(&arguments);
+        let parameter_passing = arg_conventions(&arguments, CallResultConvention::Value);
         let definition = hir::function::CallableDefinition::new(
             TypeScheme::new_infer_quantifiers_with_constraints(
                 FnType::new(arguments, self.ty.ty, effects),

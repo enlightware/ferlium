@@ -23,7 +23,6 @@ use crate::{
         self, BlockId, CallMetadata, Function, Instantiation, Operation, OperationKind,
         OperationResult, ParameterId, ParameterKind, ResultTransport, ValueId,
         dominance::Dominance,
-        function::place_base_parameter,
         operation::{SourceFallibility, accepts_value_argument, is_scalar_value_type},
         physical,
         results::{call_result_transport, is_zero_sized_result},
@@ -560,27 +559,27 @@ impl<'a> Verifier<'a> {
         self.verify_register_ownership();
     }
 
-    /// Verifies that a `Let` parameter is a value exactly when its type is a scalar value type and
-    /// it is not the base of a returned place, as call arguments are.
+    /// Verifies that a read-only parameter has the form of its convention, as call arguments do: a
+    /// `Base` exactly for the first visible parameter of a function that returns a place, and a
+    /// value exactly for a `Let` of a scalar value type.
     fn verify_parameter_form(&self) {
-        let place_base =
-            place_base_parameter(self.func.parameters(), self.func.result_convention());
+        let base = place_base_parameter(self.func.parameters(), self.func.result_convention());
         for (index, parameter) in self.func.parameters().iter().enumerate() {
-            if !matches!(
-                parameter.kind,
-                ParameterKind::Value | ParameterKind::Place(ArgConvention::Let)
-            ) {
-                continue;
-            }
-            let expected = ParameterKind::visible(
-                ArgConvention::Let,
-                parameter.ty,
-                place_base == Some(index),
-                &self.env,
-            );
+            let convention = match parameter.kind {
+                ParameterKind::Value
+                | ParameterKind::Place(ArgConvention::Let | ArgConvention::Base) => {
+                    if base == Some(index) {
+                        ArgConvention::Base
+                    } else {
+                        ArgConvention::Let
+                    }
+                }
+                _ => continue,
+            };
+            let expected = ParameterKind::visible(convention, parameter.ty, &self.env);
             assert!(
                 parameter.kind == expected,
-                "MIR function `{}`: `let` parameter {index} of type {} is {:?} where the ABI \
+                "MIR function `{}`: read-only parameter {index} of type {} is {:?} where the ABI \
                  takes {expected:?}",
                 self.func.name,
                 parameter.ty.format_with(&self.env),
@@ -1367,9 +1366,8 @@ impl<'a> Verifier<'a> {
         );
     }
 
-    /// Verifies the visible arguments of a `call` or a `project`: a read-only concrete scalar that
-    /// is not the base of a returned place is a value in semantic MIR; any other argument is a
-    /// place of its type.
+    /// Verifies the visible arguments of a `call` or a `project`: a concrete scalar taken as `Let` is
+    /// a value in semantic MIR; any other argument is a place of its type.
     fn verify_visible_arguments(
         &self,
         node: NodeId,
@@ -2427,6 +2425,23 @@ impl<'a> Verifier<'a> {
         }
         result
     }
+}
+
+/// The index, among `parameters`, of the base of the place that a function whose result has
+/// `convention` returns, if it returns one: its first source-visible parameter, as such a function
+/// captures nothing. The verifier checks with it the convention that HIR gave each parameter.
+fn place_base_parameter(
+    parameters: &[mir::Parameter],
+    convention: CallResultConvention,
+) -> Option<usize> {
+    convention
+        .returns_place()
+        .then(|| {
+            parameters
+                .iter()
+                .position(|parameter| parameter.kind.is_visible())
+        })
+        .flatten()
 }
 
 #[cfg(test)]
