@@ -2429,12 +2429,71 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     ) -> Result<ENodeId, InternalCompilationError> {
         let effects = self.dst[source].effects.clone();
         let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, span)?;
-        Ok(self.alloc_elaborated_node(
-            NodeKind::CloneValue(hir::CloneValue { source, clone }),
+        let read = self.read_place(hir::CloneValue { source, clone }, ty, &effects, span);
+        Ok(self.alloc_elaborated_node(read, ty, effects, span))
+    }
+
+    /// The read of a place. Argument cleanup is introduced during elaboration, so a place within
+    /// a temporary of a call is given under the cleanup that ends the temporary: the read takes
+    /// that cleanup over, and so comes before it.
+    fn read_place(
+        &mut self,
+        read: hir::CloneValue<Elaborated>,
+        ty: Type,
+        effects: &EffType,
+        span: Location,
+    ) -> NodeKind<Elaborated> {
+        let mut cleanup = Vec::new();
+        let source = self.take_place_cleanup(read.source, &mut cleanup);
+        let read = NodeKind::CloneValue(hir::CloneValue { source, ..read });
+        self.wrap_cleanup(read, cleanup, ty, effects, span)
+    }
+
+    /// `node` without the cleanups under which it gives a place, which are added to `cleanup` in
+    /// declaration order: what uses the place then ends them. A node that gives a value keeps
+    /// its cleanups, which end before the value is used.
+    fn take_place_cleanup(&mut self, node: ENodeId, cleanup: &mut Vec<LocalDeclId>) -> ENodeId {
+        if !elaborated_node_is_place_reference(self.dst, node) || !self.is_under_cleanup(node) {
+            return node;
+        }
+        let Node {
+            kind,
             ty,
             effects,
             span,
-        ))
+        } = self.dst[node].clone();
+        let kind = match kind {
+            NodeKind::Block(mut block) => {
+                cleanup.append(&mut block.cleanup);
+                let tail = block
+                    .body
+                    .pop()
+                    .expect("a block that gives a place has a tail");
+                block.body.push(self.take_place_cleanup(tail, cleanup));
+                NodeKind::Block(block)
+            }
+            NodeKind::WithPlace(mut node) => {
+                node.body = self.take_place_cleanup(node.body, cleanup);
+                NodeKind::WithPlace(node)
+            }
+            _ => unreachable!("a place under a cleanup is given by a block or a place scope"),
+        };
+        self.alloc_elaborated_node(kind, ty, effects, span)
+    }
+
+    /// Whether the place that `node` gives is given under a cleanup: by a block with one, or by
+    /// a block or a place scope that ends with such a place.
+    fn is_under_cleanup(&self, node: ENodeId) -> bool {
+        match &self.dst[node].kind {
+            NodeKind::Block(block) => {
+                !block.cleanup.is_empty()
+                    || block
+                        .tail_node()
+                        .is_some_and(|tail| self.is_under_cleanup(tail))
+            }
+            NodeKind::WithPlace(node) => self.is_under_cleanup(node.body),
+            _ => false,
+        }
     }
 
     fn elaborate_node_iter(
@@ -2544,13 +2603,24 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             let source_node = &src[source];
             let mut value = self.elaborate_node(src, source)?;
             let drop = match plan {
-                ArgumentLifetimePlan::Direct => None,
+                ArgumentLifetimePlan::Direct => {
+                    // A place within a temporary of a call is used by this call: the temporary
+                    // lives as long as its own.
+                    value = self.take_place_cleanup(value, &mut cleanup);
+                    None
+                }
                 ArgumentLifetimePlan::Snapshot { clone, drop } => {
-                    value = self.alloc_elaborated_node(
-                        NodeKind::CloneValue(hir::CloneValue {
+                    let read = self.read_place(
+                        hir::CloneValue {
                             source: value,
                             clone,
-                        }),
+                        },
+                        source_node.ty,
+                        &source_node.effects,
+                        source_node.span,
+                    );
+                    value = self.alloc_elaborated_node(
+                        read,
                         source_node.ty,
                         source_node.effects.clone(),
                         source_node.span,
@@ -2589,7 +2659,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         })
     }
 
-    fn wrap_call_cleanup(
+    /// `node` in a block that ends `cleanup` after it, or `node` itself if there is none.
+    fn wrap_cleanup(
         &mut self,
         call: NodeKind<Elaborated>,
         cleanup: Vec<LocalDeclId>,
@@ -2618,15 +2689,16 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, span)?;
         let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, span)?;
         self.locals[node.binding.as_index()].set_owned_storage(drop);
-        let value = self.alloc_elaborated_node(
-            NodeKind::CloneValue(hir::CloneValue {
+        let read = self.read_place(
+            hir::CloneValue {
                 source: place,
                 clone,
-            }),
+            },
             ty,
-            effects.clone(),
+            &effects,
             place_span,
         );
+        let value = self.alloc_elaborated_node(read, ty, effects.clone(), place_span);
         let store = self.alloc_elaborated_node(
             NodeKind::StoreLocal(hir::StoreLocal {
                 value,
@@ -2645,6 +2717,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
 
     /// Argument cleanup is introduced during elaboration. Keep it outside the consumer of an
     /// addressor's pointer; otherwise a temporary receiver is destroyed before its member is read.
+    /// The scope is built inside the block that gives the place, which keeps its statements;
+    /// other consumers take the cleanup over instead, see [`Self::take_place_cleanup`].
     fn with_place_scope(
         &mut self,
         mut node: hir::WithPlace<Elaborated>,
@@ -2758,11 +2832,17 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                         node_span,
                     )?
                     .into_elaborated();
-                    function = self.alloc_elaborated_node(
-                        NodeKind::CloneValue(hir::CloneValue {
+                    let read = self.read_place(
+                        hir::CloneValue {
                             source: function,
                             clone,
-                        }),
+                        },
+                        function_node.ty,
+                        &function_node.effects,
+                        function_node.span,
+                    );
+                    function = self.alloc_elaborated_node(
+                        read,
                         function_node.ty,
                         function_node.effects.clone(),
                         function_node.span,
@@ -2778,6 +2858,9 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     );
                     function = materialized;
                     cleanup.push(local);
+                } else {
+                    // A function value within a temporary of a call is used by this call.
+                    function = self.take_place_cleanup(function, &mut cleanup);
                 }
                 let arguments = self.elaborate_call_arguments(
                     src,
@@ -2791,7 +2874,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     arguments: arguments.arguments,
                     ty,
                 }));
-                self.wrap_call_cleanup(call, cleanup, node_ty, node_effects, node_span)
+                self.wrap_cleanup(call, cleanup, node_ty, node_effects, node_span)
             }
             CloneClosureEnv(node) => {
                 let source = node.source;
@@ -2828,10 +2911,11 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                         node_span,
                     )?);
                 }
-                CloneValue(hir::CloneValue {
+                let read = hir::CloneValue {
                     source: self.elaborate_node(src, source)?,
                     clone: clone.into_elaborated(),
-                })
+                };
+                self.read_place(read, node_ty, node_effects, node_span)
             }
             DropValue(node) => {
                 let target = node.target;
@@ -2915,7 +2999,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     ty,
                     inst_data,
                 }));
-                self.wrap_call_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
+                self.wrap_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
             }
             SubscriptApply(app) => {
                 let subscript = app.subscript;
@@ -2935,7 +3019,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     arguments: arguments.arguments,
                     ty,
                 }));
-                self.wrap_call_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
+                self.wrap_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
             }
             TraitMethodApply(app) => {
                 let trait_id = app.trait_id;
@@ -3015,7 +3099,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                         Some(output_effs),
                     )
                 };
-                self.wrap_call_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
+                self.wrap_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
             }
             GetFunction(get_fn) => {
                 let mut get_fn = (**get_fn).clone();
@@ -3314,7 +3398,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     ty,
                     output_effs,
                 }));
-                self.wrap_call_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
+                self.wrap_cleanup(call, arguments.cleanup, node_ty, node_effects, node_span)
             }
             Return(node) => {
                 let value = self.elaborate_node(src, *node)?;

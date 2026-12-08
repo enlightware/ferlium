@@ -17,6 +17,7 @@ MIR does not treat every `LoadLocal` as an owned read: ownership transfer, clone
 
 When a place-producing projection or call needs a non-place base, HIR generation stores that base in an explicit owned temporary local first.
 The consumer then uses a normal place rooted at that temporary, and the surrounding `Block.cleanup` releases the temporary after the consumer.
+Elaboration, which introduces this cleanup, keeps it after the consumer: what uses the place takes the cleanup over, whether a read of it, a call that takes it as an argument or as the function to call, or a scope that binds it.
 
 Addressor-place call nodes are place-like nodes.
 Native addressors are registered as subscript members when they model projection, and source subscript members without `yield` infer `SubscriptResultConvention::AddressorPlace` from their body shape.

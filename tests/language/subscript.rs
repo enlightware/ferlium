@@ -8428,6 +8428,64 @@ fn a_mutable_accessor_of_a_member_sees_the_write() {
         .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
 }
 
+/// A temporary given to a member that returns a place within it lives until that place is read,
+/// wherever the read is written, and as long as the call that takes the place.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_temporary_lives_until_the_place_within_it_is_used() {
+    let declarations = indoc! { r#"
+        subscript head(x: &access [int]) -> int { ref mut { return x[0] } }
+        subscript text(x: &access [string]) -> string { ref mut { return x[0] } }
+        subscript inner(x: &access [[int]]) -> [int] { ref mut { return x[0] } }
+        subscript function(x: &access [(int) -> int]) -> (int) -> int { ref mut { return x[0] } }
+        subscript group(x: &access [[(int) -> int]]) -> [(int) -> int] { ref mut { return x[0] } }
+        subscript yielded(x: &access [string]) -> string { ref { let local = x[0]; yield local } }
+        struct Named { name: string }
+        fn ints() -> [int] { [1, 2] }
+        fn texts() -> [string] { ["b", "c"] }
+        fn nested() -> [[int]] { [[1, 2], [3]] }
+        fn functions(k: int) -> [(int) -> int] { [|x| x + k, |x| x * k] }
+        fn groups(k: int) -> [[(int) -> int]] { [[|x| x + k, |x| x * k], [|x| x - k]] }
+        fn three(a: string, b: string, c: string) -> string { string_concat(a, string_concat(b, c)) }
+    "# };
+    for (use_, expected) in [
+        ("let xs = [10, 20, 30]; xs[ints()->[head]]", "20"),
+        ("let xs = [10, 20, 30]; xs[xs[ints()->[head]] - 19]", "20"),
+        ("let xs = [10, 20, 30]; xs[nested()->[inner]->[head]]", "20"),
+        ("let xs = [10, 20, 30]; xs[nested()->[inner][1]]", "30"),
+        ("let a = 1; match a { 1 => ints()->[head], _ => 0 }", "1"),
+        (
+            "let a = 1; match a { 1 => texts()->[text], _ => \"z\" }",
+            "\"b\"",
+        ),
+        ("let f = |x| texts()->[text]; f(1)", "\"b\""),
+        ("Named { name: texts()->[text] }.name", "\"b\""),
+        (
+            "fn early(a: int) -> string { if a == 1 { return texts()->[text] }; \"z\" } early(1)",
+            "\"b\"",
+        ),
+        ("(functions(2)->[function])(3)", "5"),
+        ("(functions(2)->[function])(ints()->[head])", "3"),
+        // The function and an earlier argument are read before a later argument writes.
+        (
+            "let mut k = 2; (groups(k)->[group]->[function])({ k = 5; k })",
+            "7",
+        ),
+        (
+            "let mut ss = texts(); three(ss[ints()->[head]], texts()->[yielded], { ss[1] = \"z\"; \"!\" })",
+            "\"cb!\"",
+        ),
+    ] {
+        let mut session = experimental_session();
+        let value = session.run_value(&format!("{declarations}{use_}"));
+        assert_eq!(
+            session.value_to_inspect_text(value.module_id, value.value, value.ty),
+            expected,
+            "{use_}"
+        );
+    }
+}
+
 /// A projection subscript on a temporary keeps the temporary while a call reads the place it
 /// gives, also when that place is reached through another accessor.
 #[test]
