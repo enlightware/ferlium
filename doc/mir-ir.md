@@ -117,7 +117,8 @@ Parameters appear in this order:
 3. `@ret`: the caller-provided result storage, absent for a scalar value result or a `NoValue`
    result (see below).
 
-Arguments and parameters are places, except for concrete scalars. `Let` is immutable non-escaping
+Arguments and parameters are places, except for concrete scalars that are not the base of a
+returned place. `Let` is immutable non-escaping
 access, `MutableRef` is exclusive mutable access, and `owned` transfers the pointee into a private
 callee variant which must consume it on every exit. Raw semantic MIR uses only the first two
 conventions; an optimized `owned` argument requires proof that the caller relinquishes ownership.
@@ -128,7 +129,9 @@ its signature says so (`@arg value`): a value's role is read from MIR, never fro
 verifier checks the type. A generic parameter is a place, so specializing it to a scalar turns it
 into a value. A `Let` argument of such a type is a value whatever the callee takes, read where the
 argument is evaluated; the verifier rejects the place form. This holds for the visible arguments of
-a `project` too, such as a scoped subscript's index. A substitution that makes an argument's type
+a `project` too, such as a scoped subscript's index. The base of a returned place, the first visible
+argument of a callable that returns one, is the exception: the place is within it, so it is a place
+of the caller whatever its type. A substitution that makes an argument's type
 such a scalar reads it before its call, which is equivalent to the callee reading it, since
 overlapping mutable arguments are invalid.
 

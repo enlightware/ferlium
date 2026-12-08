@@ -21,7 +21,8 @@ use crate::{
         self, BlockId, Instantiation, Operation, ResultTransport,
         builder::FunctionBuilder,
         operation::{
-            SourceFallibility, accepts_value_argument, accepts_value_result, is_scalar_value_type,
+            SourceFallibility, accepts_value_argument, accepts_value_result, is_place_base,
+            is_scalar_value_type,
         },
         results::{call_result_transport, definition_result_transport, zero_sized_result},
         ssa_construction::Variables,
@@ -423,18 +424,26 @@ impl<'a> Emitter<'a> {
         let runtime_arg_count = syntax.runtime_arg_count;
         let visible_arg_count = f.definition.arg_names.len();
         let capture_count = runtime_arg_count - visible_arg_count;
+        assert!(
+            capture_count == 0 || !f.definition.result_convention.returns_place(),
+            "a function that returns a place captures nothing"
+        );
         let mut locals: FxHashMap<LocalDeclId, mir::Value> = FxHashMap::default();
         let mut value_locals = FxHashMap::default();
         for i in 0..runtime_arg_count {
-            let passing = if i < capture_count {
+            let (passing, place_base) = if i < capture_count {
                 // A captured-environment slot is read-only: the call lends the environment
                 // (`doc/abi.md`).
-                ArgConvention::Let
+                (ArgConvention::Let, false)
             } else {
-                f.parameter_passing[i - capture_count]
+                let offset = i - capture_count;
+                (
+                    f.parameter_passing[offset],
+                    is_place_base(offset, f.definition.result_convention),
+                )
             };
             let ty = f.locals[i].ty;
-            let kind = mir::ParameterKind::visible(passing, ty, &env);
+            let kind = mir::ParameterKind::visible(passing, ty, place_base, &env);
             let param = mir::Value::Parameter(lowered.add_parameter(ty, kind));
             if kind == mir::ParameterKind::Value {
                 value_locals.insert(LocalDeclId::from_index(i), param);
@@ -2423,9 +2432,9 @@ impl<'a> Emitter<'a> {
 
     /// Lowers the visible `arguments` of a call of type `ty` to their call operands.
     ///
-    /// A read-only argument of a concrete scalar type is a value: a literal is a constant, a value
-    /// parameter is passed as it arrived, and an existing place is read where the argument is
-    /// evaluated, since a later argument may write it.
+    /// A read-only argument of a concrete scalar type that is not the base of a returned place is
+    /// a value: a literal is a constant, a value parameter is passed as it arrived, and an existing
+    /// place is read where the argument is evaluated, since a later argument may write it.
     /// A value materialized into a temporary is read just before the call, as nothing else writes
     /// it. Any other argument is a pointer to its storage.
     fn lower_arguments(

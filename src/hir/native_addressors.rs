@@ -276,23 +276,27 @@ mod tests {
         signature
             .parameters
             .push(NativeParameter::Shared(NativeLayout::of::<isize>()));
-        for root in [ArgumentId::new(0), ArgumentId::new(1)] {
-            let other = 1 - root.as_index();
-            definition.result_rooted_in = Some(root);
-            signature.result = NativeResult::Addressor {
-                pointee: NativeLayout::of::<isize>(),
-                root,
-                mutable: false,
-            };
-            assert_eq!(
-                signature.validate(&definition),
-                Err(NativeContractError::ArgumentTransport { index: other })
-            );
-            signature.parameters[other] =
-                NativeParameter::Scalar(NativeLayout::of::<isize>(), NativeScalar::Int);
-            signature.validate(&definition).unwrap();
-            signature.parameters[other] = NativeParameter::Shared(NativeLayout::of::<isize>());
-        }
+        assert_eq!(
+            signature.validate(&definition),
+            Err(NativeContractError::ArgumentTransport { index: 1 })
+        );
+        signature.parameters[1] =
+            NativeParameter::Scalar(NativeLayout::of::<isize>(), NativeScalar::Int);
+        signature.validate(&definition).unwrap();
+        // The root is the receiver, even when the signature and the declaration agree on another
+        // argument that could hold the place.
+        let root = ArgumentId::new(1);
+        signature.parameters[1] = NativeParameter::Shared(NativeLayout::of::<isize>());
+        signature.result = NativeResult::Addressor {
+            pointee: NativeLayout::of::<isize>(),
+            root,
+            mutable: false,
+        };
+        definition.result_rooted_in = Some(root);
+        assert_eq!(
+            signature.validate(&definition),
+            Err(NativeContractError::AddressorRoot)
+        );
     }
 
     #[test]

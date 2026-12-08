@@ -23,6 +23,7 @@ use crate::{
         self, BlockId, CallMetadata, Function, Instantiation, Operation, OperationKind,
         OperationResult, ParameterId, ParameterKind, ResultTransport, ValueId,
         dominance::Dominance,
+        function::place_base_parameter,
         operation::{SourceFallibility, accepts_value_argument, is_scalar_value_type},
         physical,
         results::{call_result_transport, is_zero_sized_result},
@@ -559,28 +560,32 @@ impl<'a> Verifier<'a> {
         self.verify_register_ownership();
     }
 
-    /// Verifies that a `Let` parameter is a value exactly when its type is a scalar value type, as
-    /// call arguments are.
+    /// Verifies that a `Let` parameter is a value exactly when its type is a scalar value type and
+    /// it is not the base of a returned place, as call arguments are.
     fn verify_parameter_form(&self) {
-        for parameter in self.func.parameters() {
-            let scalar = is_scalar_value_type(parameter.ty, &self.env);
-            match parameter.kind {
-                ParameterKind::Value => assert!(
-                    scalar,
-                    "MIR function `{}`: value parameter of type {}, which is not a scalar value \
-                     type",
-                    self.func.name,
-                    parameter.ty.format_with(&self.env)
-                ),
-                ParameterKind::Place(ArgConvention::Let) => assert!(
-                    !scalar,
-                    "MIR function `{}`: `let` parameter of scalar type {} is a place instead of \
-                     a value",
-                    self.func.name,
-                    parameter.ty.format_with(&self.env)
-                ),
-                _ => {}
+        let place_base =
+            place_base_parameter(self.func.parameters(), self.func.result_convention());
+        for (index, parameter) in self.func.parameters().iter().enumerate() {
+            if !matches!(
+                parameter.kind,
+                ParameterKind::Value | ParameterKind::Place(ArgConvention::Let)
+            ) {
+                continue;
             }
+            let expected = ParameterKind::visible(
+                ArgConvention::Let,
+                parameter.ty,
+                place_base == Some(index),
+                &self.env,
+            );
+            assert!(
+                parameter.kind == expected,
+                "MIR function `{}`: `let` parameter {index} of type {} is {:?} where the ABI \
+                 takes {expected:?}",
+                self.func.name,
+                parameter.ty.format_with(&self.env),
+                parameter.kind
+            );
         }
     }
 
@@ -1362,8 +1367,9 @@ impl<'a> Verifier<'a> {
         );
     }
 
-    /// Verifies the visible arguments of a `call` or a `project`: a read-only concrete scalar is a
-    /// value in semantic MIR; any other argument is a place of its type.
+    /// Verifies the visible arguments of a `call` or a `project`: a read-only concrete scalar that
+    /// is not the base of a returned place is a value in semantic MIR; any other argument is a
+    /// place of its type.
     fn verify_visible_arguments(
         &self,
         node: NodeId,

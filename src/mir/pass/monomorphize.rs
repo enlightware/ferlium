@@ -66,6 +66,7 @@ use crate::{
         ResultTransport, ValueId,
         debug_location::InlineRebase,
         edit::FunctionEdit,
+        function::place_base_parameter,
         operation::{SourceFallibility, accepts_value_argument},
         results::{call_result_transport, check_result_limits},
         role::{MirType, ValueRoles},
@@ -1742,10 +1743,12 @@ pub(crate) fn map_types(
     env: ModuleEnv<'_>,
 ) -> Result<(), CompilerLimit> {
     let span = edit.block(edit.entry()).terminator.span.location;
-    for parameter in edit.parameters_mut() {
+    let place_base = place_base_parameter(edit.parameters(), edit.result_convention());
+    for (index, parameter) in edit.parameters_mut().iter_mut().enumerate() {
         parameter.ty = parameter.ty.map(mapper);
         if let ParameterKind::Place(convention) = parameter.kind {
-            parameter.kind = ParameterKind::visible(convention, parameter.ty, &env);
+            parameter.kind =
+                ParameterKind::visible(convention, parameter.ty, place_base == Some(index), &env);
         }
         if parameter.kind == ParameterKind::Return {
             check_result_limits(parameter.ty, &env, span)?;

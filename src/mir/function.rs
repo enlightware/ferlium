@@ -26,7 +26,7 @@ pub enum ParameterKind {
     /// A source-visible runtime parameter passed as a place, and its semantic call convention.
     Place(ArgConvention),
     /// A source-visible `Let` parameter of a concrete scalar type, which the direct entry receives
-    /// as a value (`doc/abi.md`).
+    /// as a value (`doc/abi.md`). The base of a returned place is never one.
     Value,
     /// An optimized-MIR-only visible parameter that takes ownership of the caller's value.
     /// The callee must leave its incoming place moved out on every exit.
@@ -39,9 +39,19 @@ pub enum ParameterKind {
 
 impl ParameterKind {
     /// The kind of a source-visible parameter of type `ty`: a value for a `Let` parameter of a
-    /// concrete scalar type, as the direct entry receives it, and a place otherwise.
-    pub(crate) fn visible(convention: ArgConvention, ty: Type, env: &impl TypeLayoutEnv) -> Self {
-        if convention == ArgConvention::Let && operation::is_scalar_value_type(ty, env) {
+    /// concrete scalar type, as the direct entry receives it, and a place otherwise. `place_base`
+    /// tells that the parameter is the base of the place that the function returns (see
+    /// [`operation::is_place_base`]), which is a place whatever its type.
+    pub(crate) fn visible(
+        convention: ArgConvention,
+        ty: Type,
+        place_base: bool,
+        env: &impl TypeLayoutEnv,
+    ) -> Self {
+        if convention == ArgConvention::Let
+            && !place_base
+            && operation::is_scalar_value_type(ty, env)
+        {
             Self::Value
         } else {
             Self::Place(convention)
@@ -66,6 +76,23 @@ impl Parameter {
     pub fn is_value(&self) -> bool {
         self.kind == ParameterKind::Value
     }
+}
+
+/// The index, among `parameters`, of the base of the place that a function whose result has
+/// `convention` returns, if it returns one: its first source-visible parameter, as such a function
+/// captures nothing.
+pub(crate) fn place_base_parameter(
+    parameters: &[Parameter],
+    convention: CallResultConvention,
+) -> Option<usize> {
+    convention
+        .returns_place()
+        .then(|| {
+            parameters
+                .iter()
+                .position(|parameter| parameter.kind.is_visible())
+        })
+        .flatten()
 }
 
 define_id_type!(

@@ -1012,18 +1012,15 @@ impl<'a> Interpreter<'a> {
                 ..
             } => {
                 // A value argument stays a value as far as the callee takes one; a cell given to a
-                // callee taking a place, or holding a value result, is reclaimed after the call,
-                // unless the call returns a place, which may be rooted in such a cell (as for a
-                // `project` completing at once).
+                // callee taking a place, or holding a value result, is reclaimed after the call.
+                // A place that the call returns is within its base, which is no such cell.
                 let frame_top = self.ctx.environment.len();
                 let (rebound, has_values) =
                     self.bind_constant_arguments(func, slots, operation, ty);
                 let result =
                     self.exec_call(slots, &operation.operands, *result_transport, span.location);
                 Self::unbind_constant_arguments(slots, rebound);
-                if (has_values && !ty.returns_place())
-                    || *result_transport != ResultTransport::Place
-                {
+                if has_values || *result_transport != ResultTransport::Place {
                     self.reclaim_frame_storage(frame_top);
                 }
                 if let Some(value) = result? {
@@ -1769,46 +1766,22 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// The cell for a native addressor's receiver passed as a value: the returned place is rooted
-    /// in it (`result_rooted_in`), so it must be a place, which stays until the caller's stack
-    /// region ends. Allocated before any other native argument, which a failure would leak.
-    fn rooted_receiver_cell(
-        &mut self,
-        slots: &FxHashMap<mir::Value, Binding>,
-        f: &ModuleFunction,
-        visible_ops: &[mir::Value],
-        span: Location,
-    ) -> Result<Option<(usize, Place)>, RuntimeError> {
-        let Some(root) = f.definition.result_rooted_in.map(Id::as_index) else {
-            return Ok(None);
-        };
-        let Some(value) = Self::value_argument(slots, &visible_ops[root]) else {
-            return Ok(None);
-        };
-        let value = read_copy(value).expect("a scalar value argument is copyable");
-        Ok(Some((root, self.alloc_cell(value, span)?)))
-    }
-
     /// Pushes a native's visible arguments per its passing: a value argument as the value, as the
-    /// HIR interpreter passes a computed argument, except the receiver in `root`'s cell, and
-    /// anything else as its place.
+    /// HIR interpreter passes a computed argument, and anything else as its place. The root of a
+    /// place that the native returns is its first argument, which is always a place.
     fn push_native_arguments(
         &self,
         slots: &FxHashMap<mir::Value, Binding>,
         passing: &[ArgConvention],
         visible_ops: &[mir::Value],
-        mut root: Option<(usize, Place)>,
         args: &mut Vec<ValOrMut>,
     ) {
-        for (index, (arg_passing, op)) in passing.iter().zip(visible_ops).enumerate() {
-            args.push(match root.take_if(|(root, _)| *root == index) {
-                Some((_, cell)) => ValOrMut::Mut(cell),
-                None => match (arg_passing, Self::value_argument(slots, op)) {
-                    (ArgConvention::Let, Some(value)) => ValOrMut::Val(
-                        read_copy(value).expect("a scalar value argument is copyable"),
-                    ),
-                    _ => ValOrMut::Mut(self.place_operand(slots, op)),
-                },
+        for (arg_passing, op) in passing.iter().zip(visible_ops) {
+            args.push(match (arg_passing, Self::value_argument(slots, op)) {
+                (ArgConvention::Let, Some(value)) => {
+                    ValOrMut::Val(read_copy(value).expect("a scalar value argument is copyable"))
+                }
+                _ => ValOrMut::Mut(self.place_operand(slots, op)),
             });
         }
     }
@@ -1921,7 +1894,6 @@ impl<'a> Interpreter<'a> {
                 );
             }
             let (extra_ops, visible_ops) = arg_ops.split_at(operand_extra_count);
-            let root = self.rooted_receiver_cell(slots, f, visible_ops, span)?;
             let mut args: Vec<ValOrMut> = Vec::with_capacity(extra_count + n_vis);
             for binding in leading {
                 args.push(match binding {
@@ -1947,7 +1919,7 @@ impl<'a> Interpreter<'a> {
                 };
                 args.push(arg);
             }
-            self.push_native_arguments(slots, passing, visible_ops, root, &mut args);
+            self.push_native_arguments(slots, passing, visible_ops, &mut args);
             let value = self.ctx.call_native(
                 FunctionId {
                     module: key.module,
@@ -2316,7 +2288,6 @@ impl<'a> Interpreter<'a> {
         let (extra_ops, rest) = arg_ops.split_at(operand_extra_count);
         let (visible_ops, ret_op) = rest.split_at(n_vis);
         let ret_place = ret_op.first().map(|op| self.place_operand(slots, op));
-        let root = self.rooted_receiver_cell(slots, f, visible_ops, span)?;
 
         let mut args: Vec<ValOrMut> = Vec::with_capacity(extra_count + n_vis);
         // Captured hidden evidence from a first-class constrained native. Trait dictionaries remain
@@ -2350,7 +2321,7 @@ impl<'a> Interpreter<'a> {
             };
             args.push(arg);
         }
-        self.push_native_arguments(slots, passing, visible_ops, root, &mut args);
+        self.push_native_arguments(slots, passing, visible_ops, &mut args);
 
         // Delegate to the shared runtime with the callee's module given explicitly; the delegate
         // rotates its own ambient module internally, so the MIR interpreter never touches

@@ -573,21 +573,21 @@ fn dictionary_abi(
 ) -> Result<CallAbi, String> {
     let definition = env.trait_def(trait_id);
     let getter;
-    let ty = if let Some((_, method)) = definition.methods.get(entry.as_index()) {
-        &method.ty_scheme.ty
+    let (ty, convention) = if let Some((_, method)) = definition.methods.get(entry.as_index()) {
+        (&method.ty_scheme.ty, method.result_convention)
     } else {
         let constant = definition
             .associated_consts
             .get(entry.as_index() - definition.methods.len())
             .ok_or("missing dictionary entry declaration")?;
         getter = FnType::new_by_val([], constant.ty, EffType::empty());
-        &getter
+        (&getter, CallResultConvention::Value)
     };
     Ok(CallAbi {
         // The leading pointer borrows the complete dictionary reference, including self evidence.
         parameters: iter::once(Ok(ParameterTransport::Indirect))
-            .chain(ty.args.iter().map(|arg| {
-                if is_value_argument(arg, &env) {
+            .chain(ty.args.iter().enumerate().map(|(offset, arg)| {
+                if is_value_argument(arg, offset, convention, &env) {
                     value_transport(arg.ty, &env)
                 } else {
                     Ok(ParameterTransport::Indirect)

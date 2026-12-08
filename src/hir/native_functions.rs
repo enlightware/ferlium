@@ -340,7 +340,8 @@ impl fmt::Display for NativeContractError {
                 f.write_str("native destruction requires one consuming argument and a unit result")
             }
             Self::AddressorRoot => f.write_str(
-                "native addressor root or access permission differs from its declaration",
+                "native addressor root is not its first argument, or it or its access permission \
+                 differs from its declaration",
             ),
         }
     }
@@ -382,7 +383,10 @@ impl NativeSignature {
         }
         if let NativeResult::Addressor { root, mutable, .. } = self.result {
             let receiver = self.parameters.get(root.as_index());
-            if definition.result_rooted_in != Some(root)
+            // The place is within the first argument, as for a member written in the language:
+            // the ABI passes that argument as a place whatever its type.
+            if root != ArgumentId::RECEIVER
+                || definition.result_rooted_in != Some(root)
                 || !matches!(
                     (receiver, mutable),
                     (Some(NativeParameter::Shared(_)), false)

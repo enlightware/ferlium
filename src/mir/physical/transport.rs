@@ -27,12 +27,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     compiler::MirArtifacts,
-    hir::{
-        function::ArgConvention,
-        native_functions::{NativeParameter, NativeResult},
-    },
+    hir::native_functions::{NativeParameter, NativeResult},
     mir::{
-        Function, Operation, OperationKind, Parameter, ResultTransport, Value, ValueId,
+        Function, Operation, OperationKind, Parameter, ParameterKind, ResultTransport, Value,
+        ValueId,
         edit::FunctionEdit,
         operation,
         results::definition_result_transport,
@@ -165,8 +163,13 @@ impl<'a> Transports<'a> {
                     .trait_def(trait_id)
                     .methods
                     .get(entry.as_index())
-                    .and_then(|(_, method)| method.ty_scheme.ty.args.get(offset))
-                    .is_some_and(|argument| operation::is_value_argument(argument, &self.env))
+                    .and_then(|(_, method)| {
+                        let argument = method.ty_scheme.ty.args.get(offset)?;
+                        Some((argument, method.result_convention))
+                    })
+                    .is_some_and(|(argument, convention)| {
+                        operation::is_value_argument(argument, offset, convention, &self.env)
+                    })
             }),
             _ => false,
         }
@@ -246,12 +249,16 @@ impl<'a> Transports<'a> {
             );
         }
         let definition = &function.definition;
-        function.parameter_passing.get(offset) == Some(&ArgConvention::Let)
-            && definition
-                .ty_scheme
-                .ty
-                .args
-                .get(offset)
-                .is_some_and(|argument| operation::is_scalar_value_type(argument.ty, &self.env))
+        let place_base = operation::is_place_base(offset, definition.result_convention);
+        match (
+            function.parameter_passing.get(offset),
+            definition.ty_scheme.ty.args.get(offset),
+        ) {
+            (Some(&passing), Some(argument)) => {
+                ParameterKind::visible(passing, argument.ty, place_base, &self.env)
+                    == ParameterKind::Value
+            }
+            _ => false,
+        }
     }
 }

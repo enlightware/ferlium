@@ -705,7 +705,6 @@ impl PendingModuleFunction {
             check_elaborated_place_return_roots(
                 dst_arena,
                 elaborated.root,
-                &elaborated.locals,
                 base_parameter_index,
                 subject,
                 ctx.trait_solver.others,

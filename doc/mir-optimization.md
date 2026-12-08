@@ -1120,15 +1120,16 @@ storage must move.
 
 ## Scalar call arguments
 
-The ABI passes a read-only argument of a concrete scalar type by value, and semantic MIR does too
-(see `doc/mir-ir.md`), so every pass sees the read the callee would make through a place as a `load`
-of the caller. Load CSE reads a place read twice once: two calls taking the same argument compare
-equal, and folding's identities see `x - x` as one value on both sides. Store forwarding turns the
-load of a known cell into the constant itself, so a literal argument needs no cell, and LICM hoists
-a load the loop does not change. An array loop thus reads the array's `start` once, where the read
-sat inside an addition that also took the cursor. A repeatable addressor, such as an array element
-access, takes its storage mutably only to address into it, so it does not invalidate earlier loads:
-a second loop over an array reads the length loaded before the first.
+The ABI passes a read-only argument of a concrete scalar type by value, unless it is the base of a
+returned place, and semantic MIR does too (see `doc/mir-ir.md`), so every pass sees the read the
+callee would make through a place as a `load` of the caller. Load CSE reads a place read twice once:
+two calls taking the same argument compare equal, and folding's identities see `x - x` as one value
+on both sides. Store forwarding turns the load of a known cell into the constant itself, so a
+literal argument needs no cell, and LICM hoists a load the loop does not change. An array loop thus
+reads the array's `start` once, where the read sat inside an addition that also took the cursor. A
+repeatable addressor, such as an array element access, takes its storage mutably only to address
+into it, so it does not invalidate earlier loads: a second loop over an array reads the length
+loaded before the first.
 
 The passes read through values: folding and the integer relations take a value argument's fact as
 they take a place's, folding follows a negation through the value loaded from its result, LICM

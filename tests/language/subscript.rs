@@ -424,18 +424,6 @@ fn subscript_member_without_yield_is_addressor_place() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn addressor_subscript_rejects_direct_by_value_parameter_root() {
-    assert_experimental_compile_error(indoc! { r#"
-        subscript cell(value: int) -> int {
-            ref {
-                value
-            }
-        }
-    "# });
-}
-
-#[test]
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn addressor_subscript_rejects_owned_local_return_root() {
     assert_invalid_subscript_definition(
         indoc! { r#"
@@ -484,27 +472,106 @@ fn addressor_subscript_rejects_addressor_rooted_in_non_base_parameter() {
     );
 }
 
+/// A member that is written through does not give back a parameter that it takes by value,
+/// whole or in part.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn addressor_subscript_rejects_whole_parameter_taken_by_value() {
+fn a_written_member_does_not_give_back_a_parameter_taken_by_value() {
     for (parameter, body) in [
-        ("value: A", "ref { value }"),
-        ("value: &access A", "ref { value }"),
-        ("value: &access A", "ref mut { value }"),
-        ("value: &access A", "ref mut { return value }"),
+        ("v: int", "mut { v }"),
+        ("v: int", "ref mut { v }"),
+        ("v: int", "mut { return v }"),
+        ("v: (int, int)", "mut { v.0 }"),
     ] {
-        assert_invalid_subscript_definition(
-            &format!("subscript cell<A>({parameter}) -> A {{ {body} }}"),
-            SubscriptDefinitionSubject::SubscriptMember(ustr("cell")),
-            InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue,
+        experimental_session()
+            .fail_compilation(&format!("subscript cell({parameter}) -> int {{ {body} }}"))
+            .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+    }
+    experimental_session()
+        .fail_compilation("subscript cell<T>(v: T) -> T { mut { v } }")
+        .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+    // Read only, a parameter that says nothing about how it is taken is taken by value.
+    assert_val_eq!(
+        experimental_session().run("subscript id(v) -> int { ref { v } } let b = 7; b->[id]"),
+        int(7)
+    );
+}
+
+/// A member may give back the whole of its first parameter, however it takes it and whatever its
+/// type: the place is the storage of the caller, also for a scalar and for a temporary.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_member_gives_back_the_whole_of_its_first_parameter() {
+    for (program, expected) in [
+        (
+            "subscript id(v: &access int) -> int { ref mut { v } }
+             let mut a = 1; a->[id] = 5; let b = 7; (a, a->[id], b->[id], (a + 2)->[id])",
+            "(5, 5, 7, 7)",
+        ),
+        (
+            "subscript id(v: &access int) -> int { ref mut { return v } }
+             let mut a = 1; a->[id] += 4; (a, 3->[id])",
+            "(5, 3)",
+        ),
+        (
+            "subscript id(v: int) -> int { ref { v } }
+             let a = 1; (a->[id], (a + 2)->[id])",
+            "(1, 3)",
+        ),
+        (
+            "subscript id<T>(v: &access T) -> T { ref mut { v } }
+             let mut a = 1; a->[id] = 5; let mut b = [1]; b->[id][0] = 6; (a, a->[id], b, \"x\"->[id], 2.5->[id], true->[id])",
+            "(5, 5, [6], \"x\", 2.5, true)",
+        ),
+        (
+            "subscript id<T>(v: T) -> T { ref { v } }
+             fn through<T>(v: T) -> T { v->[id] }
+             (through(4), through((1, 2)), through([3]))",
+            "(4, (1, 2), [3])",
+        ),
+        (
+            "subscript id(v: &access (int, int)) -> (int, int) { ref mut { v } }
+             let mut a = (1, 2); a->[id] = (3, 4); a->[id].0 = 9; let b = (7, 8); (a, b->[id], (5, 6)->[id].1)",
+            "((9, 4), (7, 8), 6)",
+        ),
+        (
+            "struct P { raw: int }
+             subscript positive(v: &access int) -> int { ref mut { if v < 0 { panic(\"negative\") }; v } }
+             let mut p = P { raw: 3 }; p.raw->[positive] += 1; p.raw->[positive]",
+            "4",
+        ),
+        (
+            "struct Cell { value: int }
+             subscript Cell.whole(self) -> Cell { ref { self } }
+             subscript Cell.all(self) -> Cell { ref mut { self } }
+             let mut c = Cell { value: 1 }; c.all = Cell { value: 2 }; c.all.value += 1; (c.whole.value, Cell { value: 8 }.whole.value)",
+            "(3, 8)",
+        ),
+        // A scalar base is the storage of the caller, as any base: a later argument that writes
+        // it is seen, where an ordinary argument is the value that it has where it is written.
+        (
+            "subscript at(v: &access int, n: int) -> int { ref mut { v } }
+             fn add(a: int, b: int) -> int { a + b }
+             let mut k = 1; let a = k->[at]({ k = 5; 0 }); let b = add(k, { k = 9; 0 }); (a, b, k)",
+            "(5, 5, 9)",
+        ),
+        // A member that calls itself is called, not inlined: a scalar base is then passed as a
+        // place of the caller, also where it is a constant or another parameter.
+        (
+            "subscript deep(v: &access int, n: int) -> int { ref mut { if n == 0 { return v }; return v->[deep](n - 1) } }
+             fn f(k: int) -> int { let c = 7; let mut m = 1; m->[deep](k) = c->[deep](k) + 7->[deep](k); m->[deep](k) += 1; m + k->[deep](1) }
+             f(2)",
+            "17",
+        ),
+    ] {
+        let mut session = experimental_session();
+        let value = session.run_value(program);
+        assert_eq!(
+            session.value_to_inspect_text(value.module_id, value.value, value.ty),
+            expected,
+            "{program}"
         );
     }
-    assert_invalid_subscript_definition(
-        "struct Cell { value: int }
-         subscript Cell.whole(self) -> Cell { ref { self } }",
-        SubscriptDefinitionSubject::SubscriptMember(ustr("whole")),
-        InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue,
-    );
 }
 
 #[test]

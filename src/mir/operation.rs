@@ -1380,15 +1380,25 @@ pub struct CallMetadata {
 ///
 /// The ABI passes a read-only argument of a concrete scalar type directly, so semantic MIR may too:
 /// the callee observes the argument's value at the call, which a read just before it produces.
-/// Mutable and owned arguments stay places. The type is the call site's, so a generic callee may
-/// receive a value too; whatever needs a place for it, such as inlining, spills it into one.
+/// Mutable and owned arguments stay places, and so does the base of a returned place (see
+/// [`is_place_base`]). The type is the call site's, so a generic callee may receive a value too;
+/// whatever needs a place for it, such as inlining, spills it into one.
 pub(crate) fn accepts_value_argument(
     ty: &CallImplType,
     metadata: Option<&CallMetadata>,
     offset: usize,
     env: &impl TypeLayoutEnv,
 ) -> bool {
-    reads_argument(ty, metadata, offset) && is_scalar_value_type(ty.fn_ty.args[offset].ty, env)
+    reads_argument(ty, metadata, offset)
+        && is_scalar_value_type(ty.fn_ty.args[offset].ty, env)
+        && !is_place_base(offset, ty.result_convention)
+}
+
+/// Whether visible argument `offset` of a callable whose result has `convention` is the base of
+/// the place that it returns: the first one. That place is within the base, so the base is
+/// borrowed from the caller's storage whatever its type, and never arrives as a value.
+pub(crate) fn is_place_base(offset: usize, convention: CallResultConvention) -> bool {
+    offset == 0 && convention.returns_place()
 }
 
 /// Whether visible argument `offset` of a `call` is only read: neither mutable nor owned.
@@ -1401,9 +1411,18 @@ pub(crate) fn reads_argument(
         && !metadata.is_some_and(|metadata| metadata.owned_arguments.contains(offset))
 }
 
-/// Whether an entry declaring `argument` takes it as a value: a read-only concrete scalar.
-pub(crate) fn is_value_argument(argument: &FnArgType, env: &impl TypeLayoutEnv) -> bool {
-    is_read_only(argument) && is_scalar_value_type(argument.ty, env)
+/// Whether an entry declaring `argument` as its visible argument `offset`, with a result of
+/// `convention`, takes it as a value: a read-only concrete scalar that is not the base of a
+/// returned place.
+pub(crate) fn is_value_argument(
+    argument: &FnArgType,
+    offset: usize,
+    convention: CallResultConvention,
+    env: &impl TypeLayoutEnv,
+) -> bool {
+    is_read_only(argument)
+        && is_scalar_value_type(argument.ty, env)
+        && !is_place_base(offset, convention)
 }
 
 fn is_read_only(argument: &FnArgType) -> bool {

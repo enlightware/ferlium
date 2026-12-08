@@ -3,12 +3,13 @@
 
 //! Scalar call arguments and results.
 //!
-//! The ABI passes a read-only argument of a concrete scalar type by value, and semantic MIR does
-//! too (see [`accepts_value_argument`]): HIR emission reads it where the argument is evaluated, and
-//! a substitution that makes an argument such a scalar reads it with [`read_before`]. The read is
-//! an ordinary `load` of the caller, which the caller's passes see: LICM hoists one that a loop does
-//! not change, where a read inside a call was invisible to it. A non-fallible scalar result is a
-//! register the call defines, likewise (see [`accepts_value_result`]).
+//! The ABI passes a read-only argument of a concrete scalar type by value, unless it is the base of
+//! a returned place, and semantic MIR does too (see [`accepts_value_argument`]): HIR emission reads
+//! it where the argument is evaluated, and a substitution that makes an argument such a scalar
+//! reads it with [`read_before`]. The read is an ordinary `load` of the caller, which the caller's
+//! passes see: LICM hoists one that a loop does not change, where a read inside a call was
+//! invisible to it. A non-fallible scalar result is a register the call defines, likewise (see
+//! [`accepts_value_result`]).
 //!
 //! Physical MIR passes such an argument as a place where the callee's entry takes it through a
 //! pointer ([`spill_value_arguments`]), and such a result as a place where the entry returns it

@@ -1420,7 +1420,6 @@ fn elaborated_node_declares_local(
 pub fn check_elaborated_place_return_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &[ELocalDecl],
     base_parameter_index: Option<usize>,
     subject: SubscriptDefinitionSubject,
     modules: &Modules,
@@ -1434,7 +1433,6 @@ pub fn check_elaborated_place_return_roots(
             NodeKind::Return(value) => check_elaborated_place_return_root(
                 arena,
                 *value,
-                locals,
                 base_parameter_index,
                 subject,
                 context,
@@ -1447,7 +1445,6 @@ pub fn check_elaborated_place_return_roots(
 fn check_elaborated_place_return_root(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &[ELocalDecl],
     base_parameter_index: Option<usize>,
     subject: SubscriptDefinitionSubject,
     context: &BorrowContext<'_, Elaborated>,
@@ -1465,7 +1462,7 @@ fn check_elaborated_place_return_root(
     }
     let Some(Path {
         variable: Some(root),
-        parts,
+        ..
     }) = Path::try_from_enode(arena, node_id, context)
     else {
         return Err(internal_compilation_error!(InvalidSubscriptDefinition {
@@ -1474,16 +1471,14 @@ fn check_elaborated_place_return_root(
             span: arena[node_id].span,
         }));
     };
-    let kind = if Some(root) != base_parameter_index {
-        InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter
-    } else if parts.is_empty() && !locals[root].mut_ty.is_mutable() {
-        InvalidSubscriptDefinitionKind::AddressorReturnsWholeParameterTakenByValue
-    } else {
+    // The base is in the caller's storage whatever its type, so the place may be the whole of it;
+    // inference requires a place that is written through to be mutable.
+    if Some(root) == base_parameter_index {
         return Ok(());
-    };
+    }
     Err(internal_compilation_error!(InvalidSubscriptDefinition {
         subject,
-        kind,
+        kind: InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter,
         span: arena[node_id].span,
     }))
 }
