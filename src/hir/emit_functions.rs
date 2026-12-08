@@ -49,7 +49,8 @@ use crate::{
         LocalDecl, LocalDeclId, LocalFunctionId, LocalSubscriptId, Module, ModuleCheckpoint,
         ModuleEnv, ModuleFunction, ModuleFunctionSpans, PendingFunctionBody, PendingModuleFunction,
         ProjectionKey, QualifiedNameEnv, SubscriptId, SubscriptMemberFunctionKind,
-        SubscriptMemberKind, SubscriptSignature, TraitId, Visibility, YieldProvenance, id::Id,
+        SubscriptMemberKind, SubscriptSignature, TraitId, Visibility, WrittenWhereClause,
+        YieldProvenance, id::Id,
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -2331,6 +2332,23 @@ fn function_spans(function: &ast::DModuleFunction) -> ModuleFunctionSpans {
         ret_ty: function
             .ret_ty
             .map(|ret_ty| (ret_ty.1, ret_ty.0.is_constant())),
+        where_clause: function.where_span.map(|span| WrittenWhereClause {
+            span,
+            requirements: function.where_clause.clone(),
+            // A hole is a variable above the written generics.
+            has_hole: function.where_clause.iter().any(|requirement| {
+                let type_count = function.generic_params.type_params().len();
+                let effect_count = function.generic_params.effect_params().len();
+                let inner_ty_vars = requirement.inner_ty_vars();
+                let inner_effect_vars = requirement.inner_effect_vars();
+                inner_ty_vars
+                    .iter()
+                    .any(|var| var.name() as usize >= type_count)
+                    || inner_effect_vars
+                        .iter()
+                        .any(|var| var.name() as usize >= effect_count)
+            }),
+        }),
         span: function.span,
     }
 }
@@ -5457,6 +5475,28 @@ where
                 "each written effect generic has its variable"
             );
             descr.definition.generic_effect_params = retained_effect_params.clone();
+            if let Some(written) = descr
+                .spans
+                .as_mut()
+                .and_then(|spans| spans.where_clause.as_mut())
+            {
+                // The written requirements are numbered as the signature. A written type generic
+                // keeps its number, as the written ones are the first quantifiers, in order; a
+                // written effect generic becomes the row that the scheme gives its variable, none
+                // if the scheme drops it.
+                let effects = written_effects
+                    .iter()
+                    .enumerate()
+                    .map(|(index, var)| {
+                        let row = subst.1.get(var).cloned().unwrap_or_else(EffType::empty);
+                        (EffectVar::new(index as u32), row)
+                    })
+                    .collect();
+                let written_subst = (TypeInstSubst::default(), effects);
+                for requirement in &mut written.requirements {
+                    *requirement = requirement.instantiate_simple(&written_subst);
+                }
+            }
             if function_id != *id {
                 descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
                 descr.definition.ty_scheme.ty_quantifiers =

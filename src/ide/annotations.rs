@@ -11,7 +11,9 @@ use crate::{
     CompilationOutput, CompilerSession, SourceId, ast,
     format::{FormatWith, format_generic_param_list},
     hir::{ENode, ENodeArena, ENodeId, NodeKind},
-    module::{ELocalDecl as LocalDecl, Module, ModuleEnv, SubscriptMemberKind, id::Id},
+    module::{
+        ELocalDecl as LocalDecl, Module, ModuleEnv, SubscriptMemberKind, WrittenWhereClause, id::Id,
+    },
     types::{
         effects::EffectVar,
         r#type::{
@@ -19,7 +21,7 @@ use crate::{
             display_effect_binding_value_with_env,
         },
         type_scheme::TypeScheme,
-        type_scheme_display::TypeSchemeConstraintRenderMode,
+        type_scheme_display::{TypeSchemeConstraintRenderMode, tells_more_than},
     },
 };
 use ustr::Ustr;
@@ -109,6 +111,7 @@ pub(super) fn display_annotations(
                 ret_end: spans.span.end_usize(),
                 after_ret: [None, None],
                 constraints: None,
+                written_constraints: None,
             });
         }
     }
@@ -247,7 +250,19 @@ pub(super) fn display_annotations(
             None => Some(format!("-> {rendered_ret}")),
         };
         let effects = (!displayed_effect_set.is_empty()).then(|| format!("! {displayed_effects}"));
-        let constraints = (!ty_scheme.is_just_type_and_effects())
+        // Written constraints are not repeated: the inferred ones follow them only where they tell
+        // more, as an inferred type follows a written one. A hole asks for them.
+        let written = spans.where_clause.as_ref();
+        let tells_more = |written: &WrittenWhereClause| {
+            written.has_hole
+                || tells_more_than(
+                    &ty_scheme.constraints,
+                    &written.requirements,
+                    &env,
+                    constraint_mode,
+                )
+        };
+        let constraints = (!ty_scheme.is_just_type_and_effects() && written.is_none_or(tells_more))
             .then(|| {
                 ty_scheme
                     .display_constraints_with_mode(&type_env, constraint_mode)
@@ -264,6 +279,7 @@ pub(super) fn display_annotations(
                 .end_usize(),
             after_ret: [ret, effects],
             constraints,
+            written_constraints: written.map(|written| written.span),
         });
     }
     merge_hints(signatures, src, &mut annotations);
@@ -347,8 +363,10 @@ struct FunctionHints {
     ret_end: usize,
     /// What follows the return type: the inferred type, and the effects.
     after_ret: [Option<String>; 2],
-    /// What follows `source`, which ends with the written constraints.
+    /// The constraints, which follow `source`, or the written ones if they tell more.
     constraints: Option<String>,
+    /// Where the constraints are written, if they are.
+    written_constraints: Option<Location>,
 }
 
 /// Adds to `annotations` the hints of `functions`. Functions made of one source, as the members of
@@ -378,7 +396,13 @@ fn merge_hints(functions: Vec<FunctionHints>, src: &str, annotations: &mut Vec<(
         let constraints = part(&|function| &mut function.constraints);
         let (ret_end, end) = (group[0].ret_end, group[0].source.end_usize());
         let [ret, effects] = after_ret;
-        if ret_end == end {
+        if let Some(written) = group[0].written_constraints {
+            push_hint_after(annotations, src, ret_end, &[ret, effects]);
+            if !constraints.is_empty() {
+                let inferred = format!("⇨ {constraints}");
+                push_hint_after(annotations, src, written.end_usize(), &[inferred]);
+            }
+        } else if ret_end == end {
             push_hint_after(annotations, src, end, &[ret, effects, constraints]);
         } else {
             push_hint_after(annotations, src, ret_end, &[ret, effects]);
@@ -424,7 +448,11 @@ fn push_hint_after(
         return;
     }
     let start = if src[..pos].ends_with(' ') { "" } else { " " };
-    let end = if src[pos..].starts_with(' ') { "" } else { " " };
+    let end = if src[pos..].starts_with(char::is_whitespace) {
+        ""
+    } else {
+        " "
+    };
     annotations.push((pos, format!("{start}{hint}{end}")));
 }
 

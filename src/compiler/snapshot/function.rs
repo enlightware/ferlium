@@ -4,7 +4,7 @@
 use super::{
     NativeCallableCatalog, SnapshotCallableDefinition, SnapshotError, SnapshotFunctionBody,
     SnapshotTypeGraphBuilder, SnapshotTypeId, hir::SnapshotDictionaryReq,
-    mir::SnapshotStaticEvidence,
+    mir::SnapshotStaticEvidence, semantic::SnapshotConstraint,
 };
 use crate::{
     Location,
@@ -16,7 +16,7 @@ use crate::{
         DebugLocationRange, ELocalDecl, EvidenceBindingId, ExtraParameterId, FunctionDebugInfo,
         LocalAssignmentMode, LocalDebugInfo, LocalDebugOrigin, LocalFrameSlot, LocalStorage,
         ModuleFunction, ModuleFunctionSpans, ResolvedLocalClone, ResolvedLocalDrop, SubscriptId,
-        TraitDictionaryId, id::Id,
+        TraitDictionaryId, WrittenWhereClause, id::Id,
     },
     types::{mutability::MutType, r#trait::TraitParentSlotIndex, r#type::Type},
 };
@@ -28,6 +28,7 @@ struct SnapshotFunctionSpans {
     args: Vec<(Location, Option<(Location, bool)>)>,
     args_span: Location,
     ret_ty: Option<(Location, bool)>,
+    where_clause: Option<(Location, Vec<SnapshotConstraint>, bool)>,
     span: Location,
 }
 
@@ -174,24 +175,55 @@ fn live_ty(types: &[Type], id: SnapshotTypeId) -> Result<Type, SnapshotError> {
 }
 
 impl SnapshotFunctionSpans {
-    fn capture(value: &ModuleFunctionSpans) -> Self {
-        Self {
+    fn capture(
+        value: &ModuleFunctionSpans,
+        graph: &mut SnapshotTypeGraphBuilder<'_>,
+    ) -> Result<Self, SnapshotError> {
+        let where_clause = value
+            .where_clause
+            .as_ref()
+            .map(|clause| {
+                let requirements = clause
+                    .requirements
+                    .iter()
+                    .map(|requirement| SnapshotConstraint::capture(requirement, graph))
+                    .collect::<Result<_, _>>()?;
+                Ok::<_, SnapshotError>((clause.span, requirements, clause.has_hole))
+            })
+            .transpose()?;
+        Ok(Self {
             name: value.name,
             args: value.args.clone(),
             args_span: value.args_span,
             ret_ty: value.ret_ty,
+            where_clause,
             span: value.span,
-        }
+        })
     }
 
-    fn materialize(&self) -> ModuleFunctionSpans {
-        ModuleFunctionSpans {
+    fn materialize(&self, types: &[Type]) -> Result<ModuleFunctionSpans, SnapshotError> {
+        let where_clause = self
+            .where_clause
+            .as_ref()
+            .map(|(span, requirements, has_hole)| {
+                Ok::<_, SnapshotError>(WrittenWhereClause {
+                    span: *span,
+                    has_hole: *has_hole,
+                    requirements: requirements
+                        .iter()
+                        .map(|requirement| requirement.materialize(types))
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .transpose()?;
+        Ok(ModuleFunctionSpans {
             name: self.name,
             args: self.args.clone(),
             args_span: self.args_span,
             ret_ty: self.ret_ty,
+            where_clause,
             span: self.span,
-        }
+        })
     }
 }
 
@@ -298,7 +330,11 @@ impl SnapshotModuleFunction {
                     })
                 })
                 .collect::<Result<_, SnapshotError>>()?,
-            spans: value.spans.as_ref().map(SnapshotFunctionSpans::capture),
+            spans: value
+                .spans
+                .as_ref()
+                .map(|spans| SnapshotFunctionSpans::capture(spans, graph))
+                .transpose()?,
             locals: value
                 .locals
                 .iter()
@@ -330,7 +366,11 @@ impl SnapshotModuleFunction {
                     })
                 })
                 .collect::<Result<_, SnapshotError>>()?,
-            spans: self.spans.as_ref().map(SnapshotFunctionSpans::materialize),
+            spans: self
+                .spans
+                .as_ref()
+                .map(|spans| spans.materialize(types))
+                .transpose()?,
             locals: self
                 .locals
                 .iter()

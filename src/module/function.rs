@@ -43,6 +43,7 @@ use crate::{
         mutability::MutType,
         trait_solver::EvidencePlan,
         r#type::{FnArgType, Type},
+        type_scheme::PubTypeConstraint,
         typing_env::HeldValue,
     },
 };
@@ -97,9 +98,22 @@ pub type ModuleFunctionArgSpan = (Location, Option<(Location, bool)>);
 pub struct ModuleFunctionSpans {
     pub name: Location,
     pub args: Vec<ModuleFunctionArgSpan>,
+    /// From the arguments to the return type, if one is written.
     pub args_span: Location,
     pub ret_ty: Option<(Location, bool)>,
+    /// The `where` clause, if one is written.
+    pub where_clause: Option<WrittenWhereClause>,
     pub span: Location,
+}
+
+/// A `where` clause as written.
+#[derive(Debug, Clone)]
+pub struct WrittenWhereClause {
+    pub span: Location,
+    /// The written requirements, numbered as the published signature once it is.
+    pub requirements: Vec<PubTypeConstraint>,
+    /// Whether a requirement has a hole, which asks for what is inferred.
+    pub has_hole: bool,
 }
 
 /// Local variable declaration within a function.

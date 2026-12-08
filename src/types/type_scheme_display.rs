@@ -408,23 +408,9 @@ enum ConstraintDisplayItem<'a> {
 }
 
 impl<'a> DisplayConstraints<'a> {
-    fn full(constraints: &'a [PubTypeConstraint]) -> Self {
+    fn new(constraints: impl IntoIterator<Item = &'a PubTypeConstraint>) -> Self {
         let mut display_constraints = Self::default();
         for constraint in constraints {
-            display_constraints.push(constraint);
-        }
-        display_constraints
-    }
-
-    fn light(constraints: &'a [PubTypeConstraint], env: &ModuleEnv<'_>) -> Self {
-        let parent_constraints = transitive_parent_constraints(constraints, env);
-        let mut display_constraints = Self::default();
-        for constraint in constraints {
-            if is_hidden_light_constraint(constraint, env)
-                || parent_constraints.contains(constraint)
-            {
-                continue;
-            }
             display_constraints.push(constraint);
         }
         display_constraints
@@ -464,7 +450,9 @@ impl<'a> DisplayConstraints<'a> {
                 collect_aggregated_constraint(&mut self.structural_constraints, constraint);
             }
             PubTypeConstraint::VariantPayloadLayout { .. }
-            | PubTypeConstraint::VariantPayloadStorage { .. } => {}
+            | PubTypeConstraint::VariantPayloadStorage { .. } => {
+                unreachable!("the evidence of variant payloads is not shown")
+            }
         }
     }
 
@@ -613,6 +601,38 @@ impl ConstraintDisplayItem<'_> {
     }
 }
 
+/// The constraints that `mode` shows. Neither mode shows the evidence of variant payloads; the
+/// light one also hides `Value` and the constraints that a shown one implies as a parent.
+pub(crate) fn shown_constraints<'a>(
+    constraints: &'a [PubTypeConstraint],
+    env: &ModuleEnv<'_>,
+    mode: TypeSchemeConstraintRenderMode,
+) -> Vec<&'a PubTypeConstraint> {
+    match mode {
+        TypeSchemeConstraintRenderMode::Full => shown_in_full(constraints).collect(),
+        TypeSchemeConstraintRenderMode::Light => {
+            let parent_constraints = transitive_parent_constraints(constraints, env);
+            shown_in_full(constraints)
+                .filter(|constraint| {
+                    !is_hidden_light_constraint(constraint, env)
+                        && !parent_constraints.contains(*constraint)
+                })
+                .collect()
+        }
+    }
+}
+
+/// The constraints that the full mode shows: all but the evidence of variant payloads.
+fn shown_in_full(constraints: &[PubTypeConstraint]) -> impl Iterator<Item = &PubTypeConstraint> {
+    constraints.iter().filter(|constraint| {
+        !matches!(
+            constraint,
+            PubTypeConstraint::VariantPayloadLayout { .. }
+                | PubTypeConstraint::VariantPayloadStorage { .. }
+        )
+    })
+}
+
 fn is_hidden_light_constraint(constraint: &PubTypeConstraint, env: &ModuleEnv<'_>) -> bool {
     match constraint {
         PubTypeConstraint::VariantPayloadLayout { .. }
@@ -667,6 +687,68 @@ fn collect_transitive_parent_constraints(
         let parent_constraint = parent_constraint.instantiate_simple(&subst);
         if parent_constraints.insert(parent_constraint.clone()) {
             collect_transitive_parent_constraints(&parent_constraint, env, parent_constraints);
+        }
+    }
+}
+
+/// Whether `constraints` holds a requirement shown in `mode` that `written` neither states nor
+/// implies. A trait requirement implies the requirements that its trait asks of its parameters,
+/// transitively, as `T: Real` implies `T: Num`.
+pub(crate) fn tells_more_than(
+    constraints: &[PubTypeConstraint],
+    written: &[PubTypeConstraint],
+    env: &ModuleEnv<'_>,
+    mode: TypeSchemeConstraintRenderMode,
+) -> bool {
+    let mut implied = written.iter().cloned().collect::<FxHashSet<_>>();
+    for requirement in written {
+        collect_implied_requirements(requirement, env, &mut implied);
+    }
+    shown_constraints(constraints, env, mode)
+        .into_iter()
+        .any(|constraint| !implied.contains(constraint))
+}
+
+/// Adds to `implied` the requirements that `requirement` implies, transitively.
+fn collect_implied_requirements(
+    requirement: &PubTypeConstraint,
+    env: &ModuleEnv<'_>,
+    implied: &mut FxHashSet<PubTypeConstraint>,
+) {
+    let PubTypeConstraint::HaveTrait {
+        trait_id,
+        input_tys,
+        output_tys,
+        output_effs,
+        ..
+    } = requirement
+    else {
+        return;
+    };
+    let trait_def = env.trait_def(*trait_id);
+    let subst = trait_def.param_subst_for(input_tys, output_tys, output_effs);
+    let type_count = trait_def.input_type_count() + trait_def.output_type_count();
+    let effect_count = trait_def.output_effect_count();
+    for asked in trait_def
+        .parent_constraints
+        .iter()
+        .chain(&trait_def.constraints)
+    {
+        // One on a type that the parameters do not give is not one of the application.
+        let on_parameters = asked
+            .inner_ty_vars()
+            .iter()
+            .all(|var| var.name() < type_count)
+            && asked
+                .inner_effect_vars()
+                .iter()
+                .all(|var| var.name() < effect_count);
+        if !on_parameters {
+            continue;
+        }
+        let asked = asked.instantiate_simple(&subst);
+        if implied.insert(asked.clone()) {
+            collect_implied_requirements(&asked, env, implied);
         }
     }
 }
@@ -731,9 +813,11 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         mode: TypeSchemeConstraintRenderMode,
     ) -> fmt::Result {
         let constraints = match mode {
-            TypeSchemeConstraintRenderMode::Full => DisplayConstraints::full(&self.constraints),
+            TypeSchemeConstraintRenderMode::Full => {
+                DisplayConstraints::new(shown_in_full(&self.constraints))
+            }
             TypeSchemeConstraintRenderMode::Light => {
-                DisplayConstraints::light(&self.constraints, env.module_env)
+                DisplayConstraints::new(shown_constraints(&self.constraints, env.module_env, mode))
             }
         };
         if constraints.is_empty() {
@@ -919,7 +1003,7 @@ where
     Type: FormatWith<Env>,
     Env: TypeFormatEnv,
 {
-    DisplayConstraints::full(constraints).format(f, env)
+    DisplayConstraints::new(shown_in_full(constraints)).format(f, env)
 }
 
 pub(crate) struct DisplayConstraintsWithTypeEnv<'a, 'm, T: TypeLike> {

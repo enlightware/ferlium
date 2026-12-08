@@ -1368,6 +1368,7 @@ impl ModuleEmission<'_> {
                     None,
                     vec![],
                     WhereClauseKind::Partial,
+                    None,
                     vec![],
                     body,
                     imp.span,

@@ -70,13 +70,8 @@ fn light_annotation_hints(compiler: &mut IdeCompiler) -> String {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn light_annotations_hide_value_and_parent_constraints() {
     let src = indoc! { r#"
-        fn needs_real<T>(value: T) -> T
-        where
-            T: Num,
-            T: Div,
-            T: Real
-        {
-            value
+        fn needs_real<T>(value: T) -> T {
+            sin(value) / value + value
         }
     "# };
     let mut compiler = compile_source(src);
@@ -100,14 +95,16 @@ fn light_annotations_hide_value_and_parent_constraints() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn light_annotations_group_simple_unary_trait_constraints() {
     let src = indoc! { r#"
-        trait Alpha<Self> {}
-        trait Beta<Self> {}
+        trait Alpha<Self> {
+            fn alpha(value: Self) -> ();
+        }
+        trait Beta<Self> {
+            fn beta(value: Self) -> ();
+        }
 
-        fn constrained<T>(value: T) -> T
-        where
-            T: Beta,
-            T: Alpha
-        {
+        fn constrained<T>(value: T) -> T {
+            beta(value);
+            alpha(value);
             value
         }
     "# };
@@ -750,6 +747,109 @@ fn annotations_of_the_members_of_a_subscript_are_given_once() {
         assert!(compiler.compile(src).is_none(), "{src}");
         assert_eq!(annotated_ide_source(&mut compiler, src), expected);
     }
+}
+
+/// A written `where` clause is not repeated: what is inferred before it comes before it, and the
+/// inferred constraints follow it only if they tell more than it states or implies, or if it has a
+/// hole.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_do_not_repeat_a_written_where_clause() {
+    for (src, expected) in [
+        (
+            "fn f<T>(x: T) -> T where T: Value { x }",
+            "fn f<T>(x: T) -> T where T: Value { x }",
+        ),
+        (
+            "fn f<T>(x: T) where T: Value { x }",
+            "fn f<T>(x: T) -> T where T: Value { x }",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T: Num, .. { x + x }",
+            "fn f<T>(x: T) -> T where T: Num, .. { x + x }",
+        ),
+        (
+            "fn f<T>(x: T) where .. { x + x }",
+            "fn f<T>(x: T) -> T where .. ⇨ where T: Num { x + x }",
+        ),
+        (
+            "fn f(x) where nothing { x }",
+            "fn f<A>(x: A) -> A where nothing ⇨ where A: Value { x }",
+        ),
+        (
+            "fn f<T>(x: T) -> T\nwhere\n\tT: Num,\n\tT: Div\n{\n\tx\n}",
+            "fn f<T>(x: T) -> T\nwhere\n\tT: Num,\n\tT: Div ⇨ where T: Div + Num + Value\n{\n\tx\n}",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T: Num, T: Value { x + x }",
+            "fn f<T>(x: T) -> T where T: Num, T: Value { x + x }",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T: Real { x / x }",
+            "fn f<T>(x: T) -> T ! fallible where T: Real { x / x }",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T: Real, .. { x / x }",
+            "fn f<T>(x: T) -> T ! fallible where T: Real, .. { x / x }",
+        ),
+        (
+            "fn f<T>(x: T) -> T where T: Num, .. { x / x }",
+            "fn f<T>(x: T) -> T ! fallible where T: Num, .. ⇨ where T: Div + Num { x / x }",
+        ),
+        (
+            "trait Src<Self |-> Out> { fn get(x: Self) -> Out; }\nfn f<T>(x: T) where T: Src<Out = _> { get(x) }",
+            "trait Src<Self |-> Out> { fn get(x: Self) -> Out; }\nfn f<T, B>(x: T) -> B where T: Src<Out = _> ⇨ where T: Src <Out = B> { get(x) }",
+        ),
+        (
+            "trait Src<Self |-> Out> { fn get(x: Self) -> Out; }\nfn f<T, U>(x: T) where T: Src<Out = U> { get(x) }",
+            "trait Src<Self |-> Out> { fn get(x: Self) -> Out; }\nfn f<T, U>(x: T) -> U where T: Src<Out = U> { get(x) }",
+        ),
+        (
+            "trait Run<Self |-> ! E> { fn run(x: Self) -> int ! E; }\nfn f<T, ! Unused, E>(x: T) where T: Run<! E = E> { run(x) }",
+            "trait Run<Self |-> ! E> { fn run(x: Self) -> int ! E; }\nfn f<T, ! Unused, E>(x: T) -> int ! E where T: Run<! E = E> { run(x) }",
+        ),
+        (
+            "subscript head<T>(xs: &access [T]) -> T where T: Value { ref mut { xs[0] } }",
+            "subscript head<T>(xs: &access [T]) -> T ! fallible where T: Value { ref mut { xs[0] } }",
+        ),
+    ] {
+        let mut compiler = IdeCompiler::new();
+        compiler.set_allow_experimental(true);
+        assert!(compiler.compile(src).is_none(), "{src}");
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
+}
+
+/// What the light annotations hide is not more than a written `where` clause tells.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn light_annotations_do_not_repeat_a_written_where_clause_for_what_they_hide() {
+    let src = "fn f<T>(x: T) -> T where T: Num { x }";
+    let mut compiler = IdeCompiler::new();
+    assert!(compiler.compile(src).is_none(), "{src}");
+    assert_eq!(
+        annotated_ide_source(&mut compiler, src),
+        "fn f<T>(x: T) -> T where T: Num ⇨ where T: Num + Value { x }"
+    );
+    assert_eq!(light_annotated_ide_source(&mut compiler, src), src);
+    // A requirement that the light annotations hide as a parent of a written one is not more.
+    let src = "trait Source<Self |-> ! E> { fn src(x: Self) -> int ! E; }\ntrait Child<Self>: Source<Self> { fn chi(x: Self) -> int; }\nfn f<T>(x: T) where T: Child, T: Value, .. { src(x) }";
+    let mut compiler = IdeCompiler::new();
+    assert!(compiler.compile(src).is_none(), "{src}");
+    assert_eq!(
+        light_annotated_ide_source(&mut compiler, src),
+        src.replace("(x: T) where", "(x: T) -> int where")
+    );
+    // The full ones show it, as it tells the effect.
+    assert_eq!(
+        annotated_ide_source(&mut compiler, src),
+        src.replace("(x: T) where", "(x: T) -> int ! e₀ where")
+            .replace("fn f<T>", "fn f<T ! e₀>")
+            .replace(
+                ".. {",
+                ".. ⇨ where T: Child + Value, T: Source < ! E = e₀> {"
+            )
+    );
 }
 
 /// The effects of a function are shown also where its written return type needs no hint.

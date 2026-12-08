@@ -1195,6 +1195,7 @@ impl TypeInference {
             args: args.iter().map(|(_, span)| (*span, None)).collect(),
             args_span: Location::new(span.start(), body_span.start(), span.source_id()),
             ret_ty: None,
+            where_clause: None,
             span,
         };
         let function = PendingModuleFunction::from_body(

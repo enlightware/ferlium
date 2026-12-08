@@ -66,10 +66,13 @@ pub struct ModuleFunction<P: Phase> {
     pub name: UstrSpan,
     pub generic_params: GenericParams,
     pub args: Vec<ModuleFunctionArg<P>>,
+    /// From the arguments to the return type, if one is written.
     pub args_span: Location,
     pub ret_ty: Option<TypeSpan<P>>,
     pub where_clause: Vec<P::WhereClause>,
     pub where_kind: WhereClauseKind,
+    /// Where the `where` clause is written, if it is.
+    pub where_span: Option<Location>,
     pub attributes: Vec<Attribute>,
     pub body: ExprId<P>,
     pub span: Location,
@@ -126,10 +129,13 @@ pub struct SubscriptDefinition<P: Phase> {
     pub projection_receiver: Option<TypeSpan<P>>,
     pub generic_params: GenericParams,
     pub args: Vec<ModuleFunctionArg<P>>,
+    /// From the arguments to the return type, if one is written.
     pub args_span: Location,
     pub ret_ty: Option<TypeSpan<P>>,
     pub where_clause: Vec<P::WhereClause>,
     pub where_kind: WhereClauseKind,
+    /// Where the `where` clause is written, if it is.
+    pub where_span: Option<Location>,
     pub members: Vec<SubscriptMember<P>>,
     pub span: Location,
     pub doc: Option<String>,

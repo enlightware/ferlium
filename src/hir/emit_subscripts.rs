@@ -282,6 +282,7 @@ pub(super) fn synthetic_subscript_member_function(
         ret_ty: subscript.ret_ty,
         where_clause: subscript.where_clause.clone(),
         where_kind: subscript.where_kind,
+        where_span: subscript.where_span,
         attributes: Vec::new(),
         body: member.body,
         span: member.span,
