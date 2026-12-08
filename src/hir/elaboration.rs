@@ -2524,7 +2524,9 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             {
                 let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, node_span)?
                     .into_elaborated();
-                if drop == ResolvedLocalDrop::Skip {
+                // The place that a call returns is within its base, whose storage then lives as
+                // long as that place is used, whether or not the value needs a drop.
+                if drop == ResolvedLocalDrop::Skip && snapshots.base != Some(index) {
                     ArgumentLifetimePlan::Direct
                 } else {
                     ArgumentLifetimePlan::MaterializeOwned { drop }

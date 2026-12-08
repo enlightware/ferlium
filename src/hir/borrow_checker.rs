@@ -373,6 +373,9 @@ pub(crate) fn bound_place_needs_snapshot(
 pub(crate) struct ArgumentSnapshots {
     /// For each argument, whether it is snapshotted.
     pub needed: Vec<bool>,
+    /// The base of the returned place, if the call returns one: the argument that the place is
+    /// within.
+    pub base: Option<usize>,
     /// The base of the returned place and the mutable argument that it overlaps, if it does. The
     /// base stays rooted in the caller's storage, so it cannot be snapshotted: it is an error.
     pub base_overlap: Option<(usize, usize)>,
@@ -408,6 +411,7 @@ pub(crate) fn argument_snapshots(
     }
     ArgumentSnapshots {
         needed,
+        base,
         base_overlap,
     }
 }

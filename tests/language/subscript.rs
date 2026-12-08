@@ -8461,6 +8461,38 @@ fn a_projection_subscript_on_a_temporary_keeps_it_for_the_call() {
     );
 }
 
+/// A temporary that needs no drop, given to a member that returns a place within it, is kept
+/// as long as that place is used.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_plain_temporary_lives_as_long_as_the_place_within_it() {
+    let declarations = indoc! { r#"
+        subscript first(x: &access (int, int)) -> int {
+            ref mut {
+                return x.0
+            }
+        }
+        fn make(a: int) -> (int, int) {
+            (a, 4)
+        }
+        fn id(v: int) -> int {
+            v
+        }
+    "# };
+    for (use_, expected) in [
+        ("(3, 4)->[first]", 3),
+        ("(3, 4)->[first] + make(5)->[first]", 8),
+        ("id((3, 4)->[first])", 3),
+        ("let f = |v| v; f(make(6)->[first])", 6),
+        ("let mut a = [0]; a[0] = (7, 8)->[first]; a[0]", 7),
+    ] {
+        assert_val_eq!(
+            experimental_session().run(&format!("{declarations}{use_}")),
+            int(expected)
+        );
+    }
+}
+
 /// The accessor fails before it yields: what its call was given is dropped all the same.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
