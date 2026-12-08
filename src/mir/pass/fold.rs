@@ -324,11 +324,14 @@ pub(crate) struct Folded {
     /// rewrite that hands the *next* round something it did not have. A fold that produces a
     /// constant does, and so does a decided branch, which deletes an arm.
     ///
-    /// **A rewrite whose result stays unknown does not.** Replacing a call with a copy of an
-    /// unknown argument, or with a comparison of one, is a smaller body computing the same unknown
-    /// value: the next round's analysis learns nothing from it. Rewriting binary arithmetic to
-    /// negation is an exception: it may expose a double negation. Measured on std, granting rounds
-    /// for those cost 0.14% of MIR optimization time and changed no optimized body.
+    /// So does a rewrite to a copy of an argument, even an unknown one: the result is that
+    /// argument from now on, so a later call may have become one of the same operand twice, as
+    /// `x < --x` is, which a comparison or a subtraction folds. And so does rewriting binary
+    /// arithmetic to negation, which may expose a double negation.
+    ///
+    /// **Another rewrite whose result stays unknown does not.** Replacing a call with a comparison
+    /// of an unknown argument is a smaller body computing the same unknown value: the next round's
+    /// analysis learns nothing from it.
     ///
     /// **Devirtualization does.** Closed-dictionary lowering deliberately makes even concrete trait
     /// dispatch uniform. Naming the selected entry exposes script callees, their hidden static
@@ -976,8 +979,7 @@ fn plan_folds_with(
                     .reserve(block, 1, call_rewrite_operation_count(&result))
                 {
                     // Known results and newly exposed arithmetic negations can enable another fold.
-                    plan.warrants_another_round |=
-                        warrants_another_fold_round(&result, &state, analysis);
+                    plan.warrants_another_round |= warrants_another_fold_round(&result);
                     match &destination {
                         FoldDestination::Place(place) => {
                             if let Some(place) = analysis.tracked_place_of(place) {
@@ -1128,12 +1130,13 @@ fn plan_folds_with(
     plan
 }
 
-/// Whether a rewrite exposes a known value or arithmetic negation to the next folding round.
+/// Whether a rewrite exposes a known value, a repeated operand or an arithmetic negation to the
+/// next folding round.
 ///
 /// Deliberately answers without building the fact: literal and array facts require cloning their
 /// representation, and this is asked about every planned fold rather than only those writing a
 /// place the analysis tracks.
-fn warrants_another_fold_round(rewrite: &CallRewrite, state: &State, analysis: &Analysis) -> bool {
+fn warrants_another_fold_round(rewrite: &CallRewrite) -> bool {
     match rewrite {
         CallRewrite::Reification(
             Reification::Constant(_)
@@ -1149,9 +1152,9 @@ fn warrants_another_fold_round(rewrite: &CallRewrite, state: &State, analysis: &
         CallRewrite::Negate(_) => false,
         // A binary operation rewritten to negation can expose a double negation next round.
         CallRewrite::ArithmeticNegation { .. } => true,
-        CallRewrite::Copy(source) | CallRewrite::Store(source) => {
-            analysis.read_is_known(source, state)
-        }
+        // The result is its source from now on, known or not: a later call may have become one
+        // of the same operand twice, as `x < --x` is.
+        CallRewrite::Copy(_) | CallRewrite::Store(_) => true,
     }
 }
 
@@ -2700,6 +2703,19 @@ mod tests {
                     assert!(body.contains("ret @c"), "{body}");
                 }
             }
+        }
+    }
+
+    /// A double negation becomes its operand, and what then has the same operand twice folds too.
+    #[test]
+    fn a_removed_double_negation_exposes_a_repeated_operand() {
+        for (ty, expression) in [
+            ("bool", "x < --x"),
+            ("bool", "----x < x"),
+            ("int", "x - --x"),
+        ] {
+            let body = optimized_main(&format!("fn main(x: int) -> {ty} {{ {expression} }}"));
+            assert!(body.contains("ret @c") && !body.contains("call"), "{body}");
         }
     }
 

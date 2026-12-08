@@ -280,9 +280,12 @@ fn normalize_physical(
             Pass {
                 id: NormalizingPass::DiscardedResults,
                 run: &discarded_results,
+                // A local copied into a removed one loses that read, which can leave a store
+                // into it overwritten.
                 enables: &[
                     NormalizingPass::CommonCalls,
                     NormalizingPass::CommonSubexpressions,
+                    NormalizingPass::OverwrittenStores,
                 ],
             },
             Pass {

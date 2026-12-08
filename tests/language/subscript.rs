@@ -9125,3 +9125,38 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
         }
     }
 }
+
+/// Removing a discarded result can leave a store overwritten: normalization of physical MIR
+/// removes that store too, which its internal check requires.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn normalization_settles_after_a_discarded_result() {
+    let value = experimental_session().run(indoc! { r#"
+        struct P { a: int, b: int }
+        struct O { p: P, c: int }
+        subscript mut1(v: &mut int, c: &mut int) -> int { ref { c += 1; v } mut { c += 2; v } }
+        subscript rdv1(v: int, n: int) -> int { ref { let r = v * 10 + n; yield r } mut { let mut r = v * 10 + n; yield r } }
+        fn pair(a: int, b: int) -> int { a * 10 + b }
+        fn mix(h: int, n: int) -> int { mod(h * 31 + n, 1000003) }
+        fn run() -> int {
+            let mut h = 7;
+            let mut a = 3;
+            let mut b = 8;
+            let mut i = 0;
+            let mut q = P { a: 2, b: 6 };
+            let mut o = O { p: P { a: 1, b: 8 }, c: 5 };
+            let mut ps = [P { a: 3, b: 5 }, P { a: 9, b: 2 }];
+            h = mix(h, pair(({ q.b = 9; a }), ({ i = 1; 2 })));
+            h = mix(h, (b->[mut1](a))->[rdv1](a));
+            h = mix(h, q.a);
+            h = mix(h, q.b);
+            h = mix(h, o.p.a);
+            h = mix(h, o.p.b);
+            h = mix(h, o.c);
+            h = mix(h, ps[1].b);
+            h
+        }
+        run()
+    "# });
+    assert_val_eq!(value, int(54762));
+}
