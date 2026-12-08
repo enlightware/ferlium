@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use super::types::written_type;
 use super::{expr::desugar, *};
 use crate::{
     ast::{Attribute, FunctionAstIndex},
@@ -1072,6 +1073,7 @@ impl PModule {
                                 name: arg.name,
                                 ty: Some((arg.ty.mut_ty, arg.ty.ty.0.clone(), arg.ty.span)),
                                 mut_binding: false,
+                                written: (),
                             })
                             .collect(),
                         method.args_span,
@@ -1708,21 +1710,23 @@ impl PModuleFunction {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Collect function dependencies
-        let ret_ty = self
+        let (ret_ty, ret_written) = self
             .ret_ty
             .map(|(ty, span)| {
-                Ok((
-                    ty.desugar_annotation(
-                        span,
-                        env,
-                        &generic_ty_params,
-                        Some(&generic_eff_params),
-                        modules_used,
-                    )?,
+                let has_hole = ty.has_hole();
+                let ty = ty.desugar_annotation(
                     span,
-                ))
+                    env,
+                    &generic_ty_params,
+                    Some(&generic_eff_params),
+                    modules_used,
+                )?;
+                let written =
+                    written_type(ty, has_hole, &generic_ty_params, Some(&generic_eff_params));
+                Ok(((ty, span), written))
             })
-            .transpose()?;
+            .transpose()?
+            .unzip();
         let mut next_effect_var = once(implicit_effect_var(Some(&generic_eff_params)).name() + 1)
             .chain(
                 args.iter()
@@ -1754,6 +1758,7 @@ impl PModuleFunction {
             args,
             args_span: self.args_span,
             ret_ty,
+            ret_written,
             where_clause,
             where_kind: self.where_kind,
             where_span: self.where_span,
@@ -1803,21 +1808,23 @@ impl ast::PSubscriptDefinition {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ret_ty = self
+        let (ret_ty, ret_written) = self
             .ret_ty
-            .map(|(ret_ty, span)| {
-                Ok((
-                    ret_ty.desugar_annotation(
-                        span,
-                        env,
-                        &generic_ty_params,
-                        Some(&generic_eff_params),
-                        modules_used,
-                    )?,
+            .map(|(ty, span)| {
+                let has_hole = ty.has_hole();
+                let ty = ty.desugar_annotation(
                     span,
-                ))
+                    env,
+                    &generic_ty_params,
+                    Some(&generic_eff_params),
+                    modules_used,
+                )?;
+                let written =
+                    written_type(ty, has_hole, &generic_ty_params, Some(&generic_eff_params));
+                Ok(((ty, span), written))
             })
-            .transpose()?;
+            .transpose()?
+            .unzip();
 
         let mut next_effect_var = once(implicit_effect_var(Some(&generic_eff_params)).name() + 1)
             .chain(
@@ -1898,6 +1905,7 @@ impl ast::PSubscriptDefinition {
                 args,
                 args_span: self.args_span,
                 ret_ty,
+                ret_written,
                 where_clause,
                 where_kind: self.where_kind,
                 where_span: self.where_span,

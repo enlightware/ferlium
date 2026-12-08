@@ -289,6 +289,7 @@ SubscriptDefinition: SubscriptDefinition = {
             args,
             args_span: span(al, ar, source_id),
             ret_ty: ret,
+            ret_written: (),
             where_clause: where_clause.0,
             where_kind: where_clause.1,
             where_span,
@@ -373,7 +374,7 @@ TraitAssociatedConstImpl: TraitAssociatedConstImpl = {
 
 ModuleFunctionArgs: Vec<ModuleFunctionArg> = {
     <args:StrWithOptTypeArgs> => args.into_iter().map(|(is_mut, name, ty)| {
-        ModuleFunctionArg { name, ty, mut_binding: is_mut }
+        ModuleFunctionArg { name, ty, mut_binding: is_mut, written: () }
     }).collect(),
 }
 
@@ -384,7 +385,7 @@ SubscriptArgs: Vec<ModuleFunctionArg> = {
 
 SubscriptArg: ModuleFunctionArg = {
     <is_mut:"mut"?> <name:Sp<UIdentifier>> <ty:SubscriptArgAscription?> =>
-        ModuleFunctionArg { name, ty, mut_binding: is_mut.is_some() },
+        ModuleFunctionArg { name, ty, mut_binding: is_mut.is_some(), written: () },
 }
 
 SubscriptArgAscription: MutTypeTypeSpan = {
@@ -1399,16 +1400,17 @@ Stmt = {
 
 LetStmt: ExprKind = {
     "let" <pattern:LetBindingPattern> <ty:TypeAscription?> "=" <e:Expr> ";" => {
-        let (e, ty_span_and_complete) = if let Some((ty, ty_span)) = ty {
+        let (e, ty_ascription) = if let Some((ty, ty_span)) = ty {
             let e_span = arena[e].span;
+            let has_hole = ty.has_hole();
             (
                 arena.alloc(Expr::new(ExprKind::type_ascription(e, ty, ty_span), e_span)),
-                Some((ty_span, ()))
+                Some((ty_span, has_hole))
             )
         } else {
             (e, None)
         };
-        ExprKind::let_(pattern, e, ty_span_and_complete)
+        ExprKind::let_(pattern, e, ty_ascription)
     }
 }
 

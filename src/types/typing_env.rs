@@ -206,6 +206,10 @@ pub struct TypingEnv<'m> {
     /// Source or synthetic name of the function currently being inferred.
     #[new(default)]
     pub(crate) function_name: Option<Ustr>,
+    /// The function of the module currently being inferred, whose generics are in scope in its
+    /// lambdas, if this is one.
+    #[new(default)]
+    pub(crate) function_id: Option<LocalFunctionId>,
     /// Source subscript member currently being inferred.
     #[new(default)]
     pub(crate) subscript_member: Option<SubscriptMemberTypingContext>,

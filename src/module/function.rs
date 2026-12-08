@@ -40,9 +40,10 @@ use crate::{
     module::{FunctionDebugInfo, ModuleEnv, ModuleId, id::Id},
     primitive::BufferPrimitive,
     types::{
+        effects::EffectVar,
         mutability::MutType,
         trait_solver::EvidencePlan,
-        r#type::{FnArgType, Type},
+        r#type::{FnArgType, Type, TypeVar},
         type_scheme::PubTypeConstraint,
         typing_env::HeldValue,
     },
@@ -91,7 +92,8 @@ impl FormatWith<ModuleEnv<'_>> for FunctionId {
 }
 
 /// A module function argument span, with the span of the optional type ascription.
-pub type ModuleFunctionArgSpan = (Location, Option<(Location, bool)>);
+/// The span of the name of an argument, and of its type with the type, if one is written.
+pub type ModuleFunctionArgSpan = (Location, Option<(Location, WrittenType)>);
 
 /// If the module function is from code, this struct contains the spans of the function.
 #[derive(Debug, Clone)]
@@ -100,9 +102,13 @@ pub struct ModuleFunctionSpans {
     pub args: Vec<ModuleFunctionArgSpan>,
     /// From the arguments to the return type, if one is written.
     pub args_span: Location,
-    pub ret_ty: Option<(Location, bool)>,
+    pub ret_ty: Option<(Location, WrittenType)>,
     /// The `where` clause, if one is written.
     pub where_clause: Option<WrittenWhereClause>,
+    /// The function of the module in whose body this one, a lambda, is written: the generics of
+    /// that function are in scope in its annotations. None for a function written on its own,
+    /// or a lambda of an expression outside any function, where no generic is.
+    pub enclosing: Option<LocalFunctionId>,
     pub span: Location,
 }
 
@@ -116,14 +122,29 @@ pub struct WrittenWhereClause {
     pub has_hole: bool,
 }
 
+/// A type as written in an annotation, which inference fills: its holes, and the generics that are
+/// not rigid, as those of an impl without generic parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WrittenType {
+    /// The type, numbered as the source.
+    pub ty: Type,
+    /// Whether it is written with a `_` or a `&?`, which asks for what is inferred.
+    pub has_hole: bool,
+    /// The first type variable that is not a generic: those above are its `_`.
+    pub first_type_hole: TypeVar,
+    /// The first effect variable that is not a generic: those above are the effects that its
+    /// function types leave unwritten, holes that read as none.
+    pub first_effect_hole: EffectVar,
+}
+
 /// Local variable declaration within a function.
 #[derive(Debug, Clone, new)]
 pub struct LocalDecl<P: HirPhase = Unelaborated> {
     pub name: UstrSpan,
     pub mut_ty: MutType,
     pub ty: Type,
-    /// Span of the type ascription (only for let), if any, and whether it is complete (i.e. not an inferred type)
-    pub ty_span: Option<(Location, bool)>,
+    /// Span of the type ascription (only for let), if any, and the type as written.
+    pub ty_span: Option<(Location, WrittenType)>,
     pub scope: Location,
     /// Whether this local aliases existing storage or owns storage with lexical cleanup.
     #[new(default)]

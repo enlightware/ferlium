@@ -353,6 +353,25 @@ pub enum PType {
     Subscript(B<PSubscriptType>),
 }
 impl PType {
+    /// Whether this type, as written, has a hole: a `_`, or a `&?` on an argument of a function or
+    /// subscript type. A hole asks for what is inferred, even where an alias then discards it.
+    pub fn has_hole(&self) -> bool {
+        use PType::*;
+        let arg_has_hole =
+            |arg: &PFnArgType| arg.mut_ty == Some(PMutType::Infer) || arg.ty.0.has_hole();
+        match self {
+            Infer => true,
+            Never | Unit | Resolved(_) | Path(_) => false,
+            AppliedPath { args, .. } | Tuple(args) => args.iter().any(|(ty, _)| ty.has_hole()),
+            Variant(items) | Record(items) => items.iter().any(|(_, (ty, _))| ty.has_hole()),
+            Array(inner) => inner.0.has_hole(),
+            Function(fn_type) => fn_type.args.iter().any(arg_has_hole) || fn_type.ret.0.has_hole(),
+            Subscript(subscript_type) => {
+                subscript_type.args.iter().any(arg_has_hole) || subscript_type.ret.0.has_hole()
+            }
+        }
+    }
+
     /// The span of the first `_` in this type, a type to infer, if there is one.
     pub fn first_hole(&self, span: Location) -> Option<Location> {
         use PType::*;

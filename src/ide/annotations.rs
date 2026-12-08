@@ -12,12 +12,13 @@ use crate::{
     format::{FormatWith, format_generic_param_list},
     hir::{ENode, ENodeArena, ENodeId, NodeKind},
     module::{
-        ELocalDecl as LocalDecl, Module, ModuleEnv, SubscriptMemberKind, WrittenWhereClause, id::Id,
+        ELocalDecl as LocalDecl, Module, ModuleEnv, ModuleFunction, SubscriptMemberKind,
+        WrittenType, WrittenWhereClause, id::Id,
     },
     types::{
-        effects::EffectVar,
+        effects::{EffType, EffectVar},
         r#type::{
-            FnType, SubscriptArgType, Type, TypeDisplayEnv, TypeVar,
+            FnType, SubscriptArgType, Type, TypeDisplayEnv, TypeFormatEnv, TypeKind, TypeVar,
             display_effect_binding_value_with_env,
         },
         type_scheme::TypeScheme,
@@ -64,6 +65,7 @@ pub(super) fn display_annotations(
     let mut annotations = vec![];
 
     let members = subscript_member_functions(module);
+    let written_types = WrittenTypes::of_module(module);
 
     // Function and expression bodies.
     let mut bodies = Vec::new();
@@ -97,12 +99,16 @@ pub(super) fn display_annotations(
                 &hidden_effect_vars,
             );
             let mut hints = Vec::new();
+            let scope = BodyScope {
+                locals: &function.locals,
+                written_types: &written_types[&generic_scope(index, function)],
+                env: &type_env,
+            };
             variable_type_annotations(
                 &module.hir_arena,
                 script_fn.entry_node_id,
                 &mut hints,
-                &function.locals,
-                &type_env,
+                &scope,
             );
             bodies.push(FunctionHints {
                 source: spans.span,
@@ -116,19 +122,39 @@ pub(super) fn display_annotations(
         }
     }
     merge_hints(bodies, src, &mut annotations);
+    // The type of the expression, if any, which ends the annotations.
+    let mut expr_type = None;
     if let Some(expr) = &module_and_expr.expr {
         let function = module.get_function_by_id(*expr).unwrap();
         let script = function.code.as_script().unwrap();
-        let root_span = module.hir_arena[script.entry_node_id].span;
-        if root_span.source_id == source_id {
+        let root = &module.hir_arena[script.entry_node_id];
+        let ty_scheme = &function.definition.ty_scheme;
+        let ty_var_names = ty_scheme.display_ty_var_names_with_source_params(&[]);
+        let eff_var_names = ty_scheme.display_eff_var_names_with_source_params(&[]);
+        let hidden_effect_vars = light_hidden_effect_vars(ty_scheme, constraint_mode);
+        let type_env = annotation_type_display_env(
+            ty_scheme,
+            &env,
+            &ty_var_names,
+            &eff_var_names,
+            constraint_mode,
+            &hidden_effect_vars,
+        );
+        if root.span.source_id == source_id {
+            let scope = BodyScope {
+                locals: &function.locals,
+                written_types: &written_types[&expr.as_index()],
+                env: &type_env,
+            };
             variable_type_annotations(
                 &module.hir_arena,
                 script.entry_node_id,
                 &mut annotations,
-                &function.locals,
-                &env,
+                &scope,
             );
         }
+        let ty = ty_scheme.ty.ret.format_with(&type_env);
+        expr_type = Some((root.span.end_usize(), format!(": {ty}")));
     }
 
     // Trait default signatures are already declared in the trait. Their bodies still
@@ -158,6 +184,7 @@ pub(super) fn display_annotations(
         }
         let mut hints = Vec::new();
         let member = members.get(&index);
+        let written_types = &written_types[&generic_scope(index, function)];
         let ty_scheme = &function.definition.ty_scheme;
         let ty_var_names =
             ty_scheme.display_ty_var_names_with_source_params(&function.definition.generic_params);
@@ -214,27 +241,26 @@ pub(super) fn display_annotations(
             .zip(&function.definition.ty_scheme.ty.args)
             .enumerate()
         {
-            if let Some((ty_span, ty_constant)) = ty_span {
-                if !ty_constant {
-                    let source = src[ty_span.as_range()].trim();
-                    let mut rendered = arg_ty.format_with(&type_env).to_string();
-                    // An argument that the members take according to the access is written so,
-                    // unless it is `self`, whatever the function of one member takes.
-                    if member.is_some_and(|(_, args)| args[arg_index].is_access()) {
-                        if !source.starts_with('&') {
-                            continue;
-                        }
-                        rendered = format!("&access {}", arg_ty.ty.format_with(&type_env));
+            // An argument that the members take according to the access is written so, whatever
+            // the function of one member takes, or is `self`, of the type of the receiver.
+            let access = member.is_some_and(|(_, args)| args[arg_index].is_access());
+            match ty_span {
+                Some((ty_span, written)) => {
+                    if !written_types.tells_more(arg_ty.ty, written, &type_env) {
+                        continue;
                     }
-                    if source != rendered {
-                        hints.push((ty_span.end_usize(), format!(" ⇨ {rendered}")));
-                    }
+                    let rendered = if access {
+                        format!("&access {}", arg_ty.ty.format_with(&type_env))
+                    } else {
+                        arg_ty.format_with(&type_env).to_string()
+                    };
+                    hints.push((ty_span.end_usize(), format!(" ⇨ {rendered}")));
                 }
-            } else {
-                hints.push((
+                None if access => {}
+                None => hints.push((
                     name_span.end_usize(),
                     format!(": {}", arg_ty.format_with(&type_env)),
-                ));
+                )),
             }
         }
         let displayed_effect_set =
@@ -243,9 +269,9 @@ pub(super) fn display_annotations(
             display_effect_binding_value_with_env(&displayed_effect_set, &type_env);
         let ret_ty = function.definition.ty_scheme.ty.ret;
         let rendered_ret = ret_ty.format_with(&type_env).to_string();
-        let ret = match spans.ret_ty {
-            Some((_, true)) => None,
-            Some((ret_span, false)) => (src[ret_span.as_range()].trim() != rendered_ret)
+        let ret = match &spans.ret_ty {
+            Some((_, written)) => written_types
+                .tells_more(ret_ty, written, &type_env)
                 .then(|| format!("⇨ {rendered_ret}")),
             None => Some(format!("-> {rendered_ret}")),
         };
@@ -283,20 +309,8 @@ pub(super) fn display_annotations(
         });
     }
     merge_hints(signatures, src, &mut annotations);
+    annotations.extend(expr_type);
 
-    // Return type of the expression, if any.
-    if let Some(expr) = &module_and_expr.expr {
-        let function = module.get_function_by_id(*expr).unwrap();
-        let script = function.code.as_script().unwrap();
-        let root_span = module.hir_arena[script.entry_node_id].span;
-        annotations.push((
-            root_span.end_usize(),
-            format!(
-                ": {}",
-                function.definition.ty_scheme.ty.ret.format_with(&env)
-            ),
-        ));
-    }
     // FIXME: this need better behaviour to be useful.
     // For each end of line, we also show the type of the expression.
     // let newline_indices = newline_indices_of_non_empty_lines(src);
@@ -600,6 +614,270 @@ fn find_effect_generic_bang(
         .map(|offset| start + offset)
 }
 
+/// The types written in the annotations of a function and of its lambdas, in which its generics
+/// are in scope: their arguments, results and locals, with how inference fills them.
+struct WrittenTypes {
+    /// The generics that are not filled by a variable of their own: the same everywhere they are
+    /// written, and filling no other generic. Being in scope over the whole function, a generic is
+    /// so whatever annotation is checked.
+    unowned_generics: FxHashSet<TypeVar>,
+}
+
+impl WrittenTypes {
+    /// Of each function of `module` with its lambdas, by the index of the function.
+    fn of_module(module: &Module) -> FxHashMap<usize, Self> {
+        let mut annotations = FxHashMap::<usize, Vec<_>>::default();
+        for (index, function) in module.iter_functions().enumerate() {
+            annotations
+                .entry(generic_scope(index, function))
+                .or_default()
+                .extend(written_annotations(function));
+        }
+        annotations
+            .into_iter()
+            .map(|(index, annotations)| (index, Self::new(annotations)))
+            .collect()
+    }
+
+    /// Of the written types `annotations`, each with what inference fills it with.
+    fn new<'a>(annotations: impl IntoIterator<Item = (&'a WrittenType, Type)>) -> Self {
+        let mut fillings = FxHashMap::<TypeVar, FxHashSet<Type>>::default();
+        for (written, inferred) in annotations {
+            let mut filling = Filling::new(written);
+            filling.fills(written.ty, inferred);
+            for (generic, filled) in filling.generics {
+                fillings.entry(generic).or_default().insert(filled);
+            }
+        }
+        let mut generics_filled = FxHashMap::<Type, usize>::default();
+        for filled in fillings.values().flatten() {
+            *generics_filled.entry(*filled).or_default() += 1;
+        }
+        let unowned_generics = fillings
+            .into_iter()
+            .filter(|(_, filled)| {
+                let mut filled = filled.iter();
+                let own = match (filled.next(), filled.next()) {
+                    (Some(filled), None) => {
+                        matches!(*filled.data(), TypeKind::Variable(_))
+                            && generics_filled[filled] == 1
+                    }
+                    _ => false,
+                };
+                !own
+            })
+            .map(|(generic, _)| generic)
+            .collect();
+        Self { unowned_generics }
+    }
+
+    /// Whether the hint after the type written for `local` tells more than it.
+    fn tells_more_of_local(
+        &self,
+        local: &LocalDecl,
+        written: &WrittenType,
+        env: &impl TypeFormatEnv,
+    ) -> bool {
+        match held_type(local) {
+            Some(ty) => self.tells_more(ty, written, env),
+            // A hole still asks for what is inferred.
+            None => written.has_hole,
+        }
+    }
+
+    /// Whether the hint after the type `written` tells more than it, `inferred` being how
+    /// inference fills it. A hole asks for what fills it. A generic tells what fills it if that is
+    /// a variable of its own, as a written generic is, though one of an impl without generic
+    /// parameters is not. An effect that a function type leaves unwritten reads as none, so the
+    /// hint tells it only where `env` shows it otherwise.
+    fn tells_more(&self, inferred: Type, written: &WrittenType, env: &impl TypeFormatEnv) -> bool {
+        if written.has_hole {
+            return true;
+        }
+        let mut filling = Filling::new(written);
+        !filling.fills(written.ty, inferred)
+            || filling
+                .generics
+                .iter()
+                .any(|(generic, _)| self.unowned_generics.contains(generic))
+            || filling
+                .unwritten_effects
+                .iter()
+                .any(|effects| !env.displayed_effects(effects).is_empty())
+    }
+}
+
+/// The index of the function whose generics are in scope in the function at `index`: the one in
+/// whose body it is written if it is a lambda, else itself.
+fn generic_scope(index: usize, function: &ModuleFunction) -> usize {
+    function
+        .spans
+        .as_ref()
+        .and_then(|spans| spans.enclosing)
+        .map_or(index, |enclosing| enclosing.as_index())
+}
+
+/// The types written in the annotations of `function`, each with what inference fills it with.
+fn written_annotations(function: &ModuleFunction) -> impl Iterator<Item = (&WrittenType, Type)> {
+    let ty = &function.definition.ty_scheme.ty;
+    let signature = function.spans.iter().flat_map(|spans| {
+        let args = spans
+            .args
+            .iter()
+            .zip(&ty.args)
+            .filter_map(|((_, written), arg)| {
+                written.as_ref().map(|(_, written)| (written, arg.ty))
+            });
+        let ret = spans.ret_ty.iter().map(|(_, written)| (written, ty.ret));
+        args.chain(ret)
+    });
+    let locals = function.locals.iter().filter_map(|local| {
+        let (_, written) = local.ty_span.as_ref()?;
+        Some((written, held_type(local)?))
+    });
+    signature.chain(locals)
+}
+
+/// The type of the values that `local` holds, none if it holds none, as its initializer diverges:
+/// such a local, of type never, fills its written type with nothing.
+fn held_type(local: &LocalDecl) -> Option<Type> {
+    (local.ty != Type::never()).then_some(local.ty)
+}
+
+/// How an inferred type fills a written one.
+struct Filling {
+    /// The first variable of a `_`.
+    first_type_hole: TypeVar,
+    /// The first variable of an effect that a function type leaves unwritten.
+    first_effect_hole: EffectVar,
+    /// What fills the effects left unwritten.
+    unwritten_effects: Vec<EffType>,
+    /// What fills each generic, where it is met.
+    generics: Vec<(TypeVar, Type)>,
+    /// The pairs entered, to which a recursive type leads back.
+    visited: FxHashSet<(Type, Type)>,
+}
+
+impl Filling {
+    fn new(written: &WrittenType) -> Self {
+        Self {
+            first_type_hole: written.first_type_hole,
+            first_effect_hole: written.first_effect_hole,
+            unwritten_effects: Vec::new(),
+            generics: Vec::new(),
+            visited: FxHashSet::default(),
+        }
+    }
+
+    /// Whether `inferred` has the shape of `written`, gathering what fills its generics and the
+    /// effects it leaves unwritten.
+    fn fills(&mut self, written: Type, inferred: Type) -> bool {
+        use TypeKind::*;
+        if !self.visited.insert((written, inferred)) {
+            return true;
+        }
+        let pairs: Vec<(Type, Type)> = match (&*written.data(), &*inferred.data()) {
+            (Variable(var), _) => {
+                if var.name() < self.first_type_hole.name() {
+                    self.generics.push((*var, inferred));
+                }
+                return true;
+            }
+            (Never, Never) => return true,
+            (Native(written), Native(inferred))
+                if written.bare_ty == inferred.bare_ty
+                    && written.arguments.len() == inferred.arguments.len() =>
+            {
+                zip_types(&written.arguments, &inferred.arguments)
+            }
+            (Tuple(written), Tuple(inferred)) if written.len() == inferred.len() => {
+                zip_types(written, inferred)
+            }
+            (Record(written), Record(inferred)) | (Variant(written), Variant(inferred))
+                if written.len() == inferred.len()
+                    && written
+                        .iter()
+                        .zip(inferred)
+                        .all(|(written, inferred)| written.0 == inferred.0) =>
+            {
+                written
+                    .iter()
+                    .zip(inferred)
+                    .map(|(written, inferred)| (written.1, inferred.1))
+                    .collect()
+            }
+            (Function(written), Function(inferred))
+                if written.args.len() == inferred.args.len() =>
+            {
+                self.effects_of(&written.effects, &inferred.effects);
+                written
+                    .args
+                    .iter()
+                    .zip(&inferred.args)
+                    .map(|(written, inferred)| (written.ty, inferred.ty))
+                    .chain([(written.ret, inferred.ret)])
+                    .collect()
+            }
+            (Subscript(written), Subscript(inferred))
+                if written.args.len() == inferred.args.len()
+                    && written.ref_member.is_some() == inferred.ref_member.is_some()
+                    && written.mut_member.is_some() == inferred.mut_member.is_some() =>
+            {
+                let members = [
+                    (&written.ref_member, &inferred.ref_member),
+                    (&written.mut_member, &inferred.mut_member),
+                ];
+                for (written, inferred) in members {
+                    if let (Some(written), Some(inferred)) = (written, inferred) {
+                        self.effects_of(&written.effects, &inferred.effects);
+                    }
+                }
+                written
+                    .args
+                    .iter()
+                    .zip(&inferred.args)
+                    .map(|(written, inferred)| (written.ty, inferred.ty))
+                    .chain([(written.ret, inferred.ret)])
+                    .collect()
+            }
+            (Named(written), Named(inferred))
+                if written.def == inferred.def
+                    && written.params.len() == inferred.params.len()
+                    && written.effect_params.len() == inferred.effect_params.len() =>
+            {
+                for (written, inferred) in written.effect_params.iter().zip(&inferred.effect_params)
+                {
+                    self.effects_of(written, inferred);
+                }
+                zip_types(&written.params, &inferred.params)
+            }
+            _ => return false,
+        };
+        // Every pair is entered, to gather all the generics.
+        pairs.into_iter().fold(true, |fills, (written, inferred)| {
+            self.fills(written, inferred) && fills
+        })
+    }
+
+    /// Gathers `inferred` if `written` is an effect left unwritten.
+    fn effects_of(&mut self, written: &EffType, inferred: &EffType) {
+        let unwritten = written
+            .to_single_variable()
+            .is_some_and(|var| var.name() >= self.first_effect_hole.name());
+        if unwritten {
+            self.unwritten_effects.push(inferred.clone());
+        }
+    }
+}
+
+fn zip_types(written: &[Type], inferred: &[Type]) -> Vec<(Type, Type)> {
+    written
+        .iter()
+        .copied()
+        .zip(inferred.iter().copied())
+        .collect()
+}
+
 fn light_hidden_effect_vars(
     ty_scheme: &TypeScheme<FnType>,
     constraint_mode: TypeSchemeConstraintRenderMode,
@@ -611,68 +889,83 @@ fn light_hidden_effect_vars(
     ty_scheme.eff_quantifiers.iter().copied().collect()
 }
 
+/// What the annotations in a body of a function are checked against.
+struct BodyScope<'a, Env> {
+    /// The locals of the function.
+    locals: &'a [LocalDecl],
+    /// The types written in the annotations of the function.
+    written_types: &'a WrittenTypes,
+    /// How types are shown.
+    env: &'a Env,
+}
+
 fn variable_type_annotations<Env>(
     arena: &ENodeArena,
     node_id: ENodeId,
     result: &mut Vec<(usize, String)>,
-    locals: &[LocalDecl],
-    env: &Env,
+    scope: &BodyScope<'_, Env>,
 ) where
+    Env: TypeFormatEnv,
     Type: FormatWith<Env>,
 {
-    node_variable_type_annotations(&arena[node_id], arena, result, locals, env)
+    node_variable_type_annotations(&arena[node_id], arena, result, scope)
 }
 
 fn node_variable_type_annotations<Env>(
     node: &ENode,
     arena: &ENodeArena,
     result: &mut Vec<(usize, String)>,
-    locals: &[LocalDecl],
-    env: &Env,
+    scope: &BodyScope<'_, Env>,
 ) where
+    Env: TypeFormatEnv,
     Type: FormatWith<Env>,
 {
+    let BodyScope {
+        locals,
+        written_types,
+        env,
+    } = scope;
     use NodeKind::*;
     match &node.kind {
         Immediate(_) | Uninit => {}
         PendingAssignment(never) | PendingArgument(never) => match *never {},
         BuildClosure(build_closure) => {
-            variable_type_annotations(arena, build_closure.function, result, locals, env);
+            variable_type_annotations(arena, build_closure.function, result, scope);
             // We do not look into captures as they are generated code.
         }
         BuildSubscriptValue(build) => {
-            variable_type_annotations(arena, build.subscript, result, locals, env);
+            variable_type_annotations(arena, build.subscript, result, scope);
             // We do not look into evidence captures as they are generated code.
         }
         FunctionApply(app) => {
-            variable_type_annotations(arena, app.function, result, locals, env);
+            variable_type_annotations(arena, app.function, result, scope);
             for arg in &app.arguments {
-                variable_type_annotations(arena, arg.value, result, locals, env);
+                variable_type_annotations(arena, arg.value, result, scope);
             }
         }
         SubscriptApply(app) => {
-            variable_type_annotations(arena, app.subscript, result, locals, env);
+            variable_type_annotations(arena, app.subscript, result, scope);
             for arg in &app.arguments {
-                variable_type_annotations(arena, arg.value, result, locals, env);
+                variable_type_annotations(arena, arg.value, result, scope);
             }
         }
         CloneClosureEnv(node) => {
-            variable_type_annotations(arena, node.source, result, locals, env);
+            variable_type_annotations(arena, node.source, result, scope);
         }
         DropClosureEnv(node) => {
-            variable_type_annotations(arena, node.target, result, locals, env);
+            variable_type_annotations(arena, node.target, result, scope);
         }
         CloneSubscriptValue(node) => {
-            variable_type_annotations(arena, node.source, result, locals, env);
+            variable_type_annotations(arena, node.source, result, scope);
         }
         DropSubscriptValue(node) => {
-            variable_type_annotations(arena, node.target, result, locals, env);
+            variable_type_annotations(arena, node.target, result, scope);
         }
         CloneValue(node) => {
-            variable_type_annotations(arena, node.source, result, locals, env);
+            variable_type_annotations(arena, node.source, result, scope);
         }
         DropValue(node) => {
-            variable_type_annotations(arena, node.target, result, locals, env);
+            variable_type_annotations(arena, node.target, result, scope);
         }
         StaticApply(app) => {
             let arity = app.argument_names.len();
@@ -688,7 +981,7 @@ fn node_variable_type_annotations<Env>(
                 {
                     result.push((arena[arg.value].span.start_usize(), format!("{arg_name}: ")));
                 }
-                variable_type_annotations(arena, arg.value, result, locals, env);
+                variable_type_annotations(arena, arg.value, result, scope);
             }
         }
         TraitMethodApply(_) => {
@@ -710,12 +1003,12 @@ fn node_variable_type_annotations<Env>(
         GetDictionary(_) => {}
         LoadDictionary(_) | LoadSubscriptEvidence(_) | LoadVariantPayloadStorageEvidence(_) => {}
         GetDictionaryFunction(node) => {
-            variable_type_annotations(arena, node.dictionary, result, locals, env);
+            variable_type_annotations(arena, node.dictionary, result, scope);
         }
         CallDictionaryFunction(node) => {
-            variable_type_annotations(arena, node.dictionary, result, locals, env);
+            variable_type_annotations(arena, node.dictionary, result, scope);
             for arg in &node.arguments {
-                variable_type_annotations(arena, arg.value, result, locals, env);
+                variable_type_annotations(arena, arg.value, result, scope);
             }
         }
         StoreLocal(node) => {
@@ -726,63 +1019,63 @@ fn node_variable_type_annotations<Env>(
             if !name.starts_with("@") && !name_span.is_synthesized() {
                 // The type of the local, which what is written to it later can widen.
                 let value_ty = local.ty;
-                if let Some((ty_span, ty_constant)) = local.ty_span {
-                    if !ty_constant {
+                if let Some((ty_span, written)) = &local.ty_span {
+                    if written_types.tells_more_of_local(local, written, *env) {
                         result.push((
                             ty_span.end_usize(),
-                            format!(" ⇨ {}", value_ty.format_with(env)),
+                            format!(" ⇨ {}", value_ty.format_with(*env)),
                         ));
                     }
                 } else {
                     result.push((
                         name_span.end_usize(),
-                        format!(": {}", value_ty.format_with(env)),
+                        format!(": {}", value_ty.format_with(*env)),
                     ));
                 }
             }
-            variable_type_annotations(arena, node.value, result, locals, env);
+            variable_type_annotations(arena, node.value, result, scope);
         }
         TakeLocalValue(_) => {}
         LoadLocal(_) => {}
-        Return(node) => variable_type_annotations(arena, *node, result, locals, env),
-        Yield(node) => variable_type_annotations(arena, *node, result, locals, env),
+        Return(node) => variable_type_annotations(arena, *node, result, scope),
+        Yield(node) => variable_type_annotations(arena, *node, result, scope),
         WithYielded(node) => {
-            variable_type_annotations(arena, node.accessor, result, locals, env);
-            variable_type_annotations(arena, node.body, result, locals, env);
+            variable_type_annotations(arena, node.accessor, result, scope);
+            variable_type_annotations(arena, node.body, result, scope);
         }
         WithPlace(node) => {
-            variable_type_annotations(arena, node.place, result, locals, env);
-            variable_type_annotations(arena, node.body, result, locals, env);
+            variable_type_annotations(arena, node.place, result, scope);
+            variable_type_annotations(arena, node.body, result, scope);
         }
         Block(block) => block
             .body
             .iter()
-            .for_each(|&node| variable_type_annotations(arena, node, result, locals, env)),
+            .for_each(|&node| variable_type_annotations(arena, node, result, scope)),
         Assign(assignment) => {
-            variable_type_annotations(arena, assignment.place, result, locals, env);
-            variable_type_annotations(arena, assignment.value, result, locals, env);
+            variable_type_annotations(arena, assignment.place, result, scope);
+            variable_type_annotations(arena, assignment.value, result, scope);
         }
         Tuple(nodes) => nodes
             .iter()
-            .for_each(|&node| variable_type_annotations(arena, node, result, locals, env)),
-        Project(project) => variable_type_annotations(arena, project.value, result, locals, env),
+            .for_each(|&node| variable_type_annotations(arena, node, result, scope)),
+        Project(project) => variable_type_annotations(arena, project.value, result, scope),
         Record(nodes) => nodes
             .iter()
-            .for_each(|&node| variable_type_annotations(arena, node, result, locals, env)),
+            .for_each(|&node| variable_type_annotations(arena, node, result, scope)),
         FieldAccess(_) => {}
-        Variant(variant) => variable_type_annotations(arena, variant.payload, result, locals, env),
+        Variant(variant) => variable_type_annotations(arena, variant.payload, result, scope),
         Array(nodes) => nodes
             .iter()
-            .for_each(|&node| variable_type_annotations(arena, node, result, locals, env)),
+            .for_each(|&node| variable_type_annotations(arena, node, result, scope)),
         Case(case) => {
-            variable_type_annotations(arena, case.value, result, locals, env);
+            variable_type_annotations(arena, case.value, result, scope);
             for &(_, alt_id) in &case.alternatives {
-                variable_type_annotations(arena, alt_id, result, locals, env);
+                variable_type_annotations(arena, alt_id, result, scope);
             }
-            variable_type_annotations(arena, case.default, result, locals, env);
+            variable_type_annotations(arena, case.default, result, scope);
         }
-        Loop(node) => variable_type_annotations(arena, node.body, result, locals, env),
-        Break(node) => variable_type_annotations(arena, node.value, result, locals, env),
+        Loop(node) => variable_type_annotations(arena, node.body, result, scope),
+        Break(node) => variable_type_annotations(arena, node.value, result, scope),
         CheckCallDepth | CheckFuel | Continue(_) => {}
     }
 }

@@ -1161,6 +1161,7 @@ impl TypeInference {
         );
         inner_env.compilation_capabilities = env.compilation_capabilities;
         inner_env.subscript_member = env.subscript_member;
+        inner_env.function_id = env.function_id;
 
         // 5. Infer the body's type.
         let mut code_id = self.check_expr(
@@ -1196,6 +1197,7 @@ impl TypeInference {
             args_span: Location::new(span.start(), body_span.start(), span.source_id()),
             ret_ty: None,
             where_clause: None,
+            enclosing: env.function_id,
             span,
         };
         let function = PendingModuleFunction::from_body(

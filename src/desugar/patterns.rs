@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::expr::desugar;
+use super::types::written_type;
 use super::*;
+use crate::module::WrittenType;
 
+/// The type written on a `let` of `expr`, whose `ascription` gives the span and whether it has a
+/// hole.
 fn completed_let_ty_ascription(
     expr: DExprId,
-    span: Option<Location>,
+    ascription: Option<(Location, bool)>,
+    ctx: &DesugarCtx,
     desugared_arena: &DExprArena,
-) -> Option<(Location, bool)> {
-    span.map(|span| {
+) -> Option<(Location, WrittenType)> {
+    ascription.map(|(span, has_hole)| {
         let ty = match &desugared_arena[expr].kind {
             ExprKind::PatternConstraint(data) => match &desugared_arena[data.expr].kind {
                 ExprKind::TypeAscription(data) => data.ty,
@@ -24,7 +29,15 @@ fn completed_let_ty_ascription(
             ExprKind::Literal(_, ty) => *ty,
             _ => unreachable!("completed let type ascription without a type ascription node"),
         };
-        (span, ty.is_constant())
+        (
+            span,
+            written_type(
+                ty,
+                has_hole,
+                ctx.generic_ty_params,
+                Some(ctx.generic_eff_params),
+            ),
+        )
     })
 }
 
@@ -32,12 +45,12 @@ fn bind_local_stmt(
     name: UstrSpan,
     mut_val: MutVal,
     expr: DExprId,
-    ty_ascription_span: Option<Location>,
+    ascription: Option<(Location, bool)>,
     stmt_span: Location,
     ctx: &mut DesugarCtx,
     desugared_arena: &mut DExprArena,
 ) -> DExprId {
-    let ty_ascription = completed_let_ty_ascription(expr, ty_ascription_span, desugared_arena);
+    let ty_ascription = completed_let_ty_ascription(expr, ascription, ctx, desugared_arena);
     let let_id = desugared_arena.alloc(DExpr::new(
         ExprKind::let_(DLetPattern::binding(name, mut_val), expr, ty_ascription),
         stmt_span,
@@ -78,7 +91,7 @@ fn is_replayable_destructuring_source(expr: DExprId, desugared_arena: &DExprAren
 
 fn maybe_materialize_destructuring_source(
     source_expr: DExprId,
-    source_ty_ascription_span: Option<Location>,
+    source_ascription: Option<(Location, bool)>,
     stmt_span: Location,
     source_uses: usize,
     ctx: &mut DesugarCtx,
@@ -93,7 +106,7 @@ fn maybe_materialize_destructuring_source(
         temp_name,
         MutVal::constant(),
         source_expr,
-        source_ty_ascription_span,
+        source_ascription,
         stmt_span,
         ctx,
         desugared_arena,
@@ -334,7 +347,7 @@ fn record_pattern_type_constraint(
 fn expand_let_pattern(
     pattern: &LetPattern,
     source_expr: DExprId,
-    source_ty_ascription_span: Option<Location>,
+    source_ascription: Option<(Location, bool)>,
     stmt_span: Location,
     ctx: &mut DesugarCtx,
     desugared_arena: &mut DExprArena,
@@ -346,7 +359,7 @@ fn expand_let_pattern(
             *name,
             *mut_val,
             source_expr,
-            source_ty_ascription_span,
+            source_ascription,
             stmt_span,
             ctx,
             desugared_arena,
@@ -365,7 +378,7 @@ fn expand_let_pattern(
                 ctx,
                 modules_used,
             )?;
-            let (source_expr, ty_ascription_span) = if let Some(constraint) = ty_constraint {
+            let (source_expr, ascription) = if let Some(constraint) = ty_constraint {
                 let source_expr_span = desugared_arena[source_expr].span;
                 let constrained_expr = desugared_arena.alloc(DExpr::new(
                     ExprKind::PatternConstraint(b(ast::PatternConstraintData::new(
@@ -375,9 +388,9 @@ fn expand_let_pattern(
                     ))),
                     source_expr_span,
                 ));
-                (constrained_expr, source_ty_ascription_span)
+                (constrained_expr, source_ascription)
             } else {
-                (source_expr, source_ty_ascription_span)
+                (source_expr, source_ascription)
             };
             let source_uses = tuple_pattern_source_uses(elements);
             if source_uses == 0 {
@@ -385,7 +398,7 @@ fn expand_let_pattern(
             }
             let (tuple_source, mut statements) = maybe_materialize_destructuring_source(
                 source_expr,
-                ty_ascription_span,
+                ascription,
                 stmt_span,
                 source_uses,
                 ctx,
@@ -424,7 +437,7 @@ fn expand_let_pattern(
                 ctx,
                 modules_used,
             )?;
-            let (source_expr, ty_ascription_span) = if let Some(constraint) = ty_constraint {
+            let (source_expr, ascription) = if let Some(constraint) = ty_constraint {
                 let source_expr_span = desugared_arena[source_expr].span;
                 let constrained_expr = desugared_arena.alloc(DExpr::new(
                     ExprKind::PatternConstraint(b(ast::PatternConstraintData::new(
@@ -434,9 +447,9 @@ fn expand_let_pattern(
                     ))),
                     source_expr_span,
                 ));
-                (constrained_expr, source_ty_ascription_span)
+                (constrained_expr, source_ascription)
             } else {
-                (source_expr, source_ty_ascription_span)
+                (source_expr, source_ascription)
             };
             let source_uses = record_pattern_source_uses(fields);
             if source_uses == 0 {
@@ -444,7 +457,7 @@ fn expand_let_pattern(
             }
             let (record_source, mut statements) = maybe_materialize_destructuring_source(
                 source_expr,
-                ty_ascription_span,
+                ascription,
                 stmt_span,
                 source_uses,
                 ctx,
@@ -476,7 +489,7 @@ fn expand_let_pattern(
 pub(crate) fn desugar_pattern_bindings(
     pattern: &LetPattern,
     source_expr: DExprId,
-    source_ty_ascription_span: Option<Location>,
+    source_ascription: Option<(Location, bool)>,
     stmt_span: Location,
     ctx: &mut DesugarCtx,
     desugared_arena: &mut DExprArena,
@@ -486,7 +499,7 @@ pub(crate) fn desugar_pattern_bindings(
     expand_let_pattern(
         pattern,
         source_expr,
-        source_ty_ascription_span,
+        source_ascription,
         stmt_span,
         ctx,
         desugared_arena,
@@ -503,11 +516,11 @@ pub(crate) fn desugar_let_exprs(
     modules_used: &mut FxHashSet<ModuleId>,
 ) -> Result<Vec<DExprId>, InternalCompilationError> {
     let expr = desugar(data.expr, ctx, parsed_arena, desugared_arena, modules_used)?;
-    let ty_ascription_span = data.ty_ascription.map(|(span, _)| span);
+    let ascription = data.ty_ascription;
     desugar_pattern_bindings(
         &data.pattern,
         expr,
-        ty_ascription_span,
+        ascription,
         stmt_span,
         ctx,
         desugared_arena,

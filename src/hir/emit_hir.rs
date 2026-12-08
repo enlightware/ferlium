@@ -1362,6 +1362,7 @@ impl ModuleEmission<'_> {
                             name: (*name, imp.span),
                             ty: None,
                             mut_binding: false,
+                            written: None,
                         })
                         .collect(),
                     imp.span,

@@ -11,7 +11,7 @@ use ustr::Ustr;
 use super::emit_subscripts::attach_subscript_member;
 use crate::{
     FxHashMap, FxHashSet, Location, Modules,
-    ast::{self, DExprArena, DModuleFunctionArg, DMutType, WhereClauseKind},
+    ast::{self, DExprArena, DMutType, WhereClauseKind},
     compiler::{
         CompilationCapabilities,
         diagnostics::CompilationWarning,
@@ -2326,12 +2326,19 @@ fn function_spans(function: &ast::DModuleFunction) -> ModuleFunctionSpans {
         args: function
             .args
             .iter()
-            .map(DModuleFunctionArg::locations_and_ty_concreteness)
+            .map(|arg| {
+                let written = arg.ty.zip(arg.written);
+                (
+                    arg.name.1,
+                    written.map(|((_, _, span), written)| (span, written)),
+                )
+            })
             .collect(),
         args_span: function.args_span,
         ret_ty: function
             .ret_ty
-            .map(|ret_ty| (ret_ty.1, ret_ty.0.is_constant())),
+            .zip(function.ret_written)
+            .map(|((_, span), written)| (span, written)),
         where_clause: function.where_span.map(|span| WrittenWhereClause {
             span,
             requirements: function.where_clause.clone(),
@@ -2349,6 +2356,7 @@ fn function_spans(function: &ast::DModuleFunction) -> ModuleFunctionSpans {
                         .any(|var| var.name() as usize >= effect_count)
             }),
         }),
+        enclosing: None,
         span: function.span,
     }
 }
@@ -3398,6 +3406,7 @@ where
             warnings,
         );
         ty_env.function_name = Some(function.name.0);
+        ty_env.function_id = Some(*id);
         if let EmitFunctionKind::SubscriptMember { subscript_name, .. } = kind {
             ty_env.subscript_member = Some(SubscriptMemberTypingContext {
                 name: subscript_name,

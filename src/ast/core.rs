@@ -18,7 +18,7 @@ use crate::{
     ast::FunctionScc,
     containers::B,
     format::{FormatWith, write_identifier_list},
-    module::ModuleEnv,
+    module::{ModuleEnv, WrittenType},
     types::{
         mutability::FormatInFnArg, never::Never, r#type::Type as IrType,
         type_scheme::PubTypeConstraint,
@@ -98,7 +98,12 @@ pub trait Phase: Sized {
     type PatternConstraint: Debug + Clone + Display + FormatWithIndent<Self> + VisitExpr<Self>;
     type Type: Debug + Clone + for<'a> FormatWith<ModuleEnv<'a>>;
     type MutType: Debug + Clone + FormatInFnArg;
-    type LetTyAscriptionComplete: Debug + Clone;
+    /// Of a `let` type ascription: once parsed, whether it has a hole; once desugared, the type as
+    /// written.
+    type LetTyAscriptionWritten: Debug + Clone;
+    /// Of the type of an argument or the result of a signature: once desugared, the type as
+    /// written, if one is.
+    type WrittenTy: Debug + Clone + Default;
     type WhereClause: Debug + Clone + for<'a> FormatWith<ModuleEnv<'a>>;
     type TraitInModule: Debug + Clone + VisitExpr<Self>;
     type FunctionSccs: Debug + Clone;
@@ -124,7 +129,8 @@ impl Phase for Parsed {
     type PatternConstraint = Never;
     type Type = PType;
     type MutType = PMutType;
-    type LetTyAscriptionComplete = ();
+    type LetTyAscriptionWritten = bool;
+    type WrittenTy = ();
     type WhereClause = TypeConstraint<Self>;
     type TraitInModule = TraitDefinition;
     type FunctionSccs = ();
@@ -142,7 +148,8 @@ impl Phase for Desugared {
     type PatternConstraint = B<PatternConstraintData>;
     type Type = IrType;
     type MutType = DMutType;
-    type LetTyAscriptionComplete = bool;
+    type LetTyAscriptionWritten = WrittenType;
+    type WrittenTy = Option<WrittenType>;
     type WhereClause = PubTypeConstraint;
     type TraitInModule = Never;
     type FunctionSccs = Vec<FunctionScc>;

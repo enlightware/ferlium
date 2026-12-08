@@ -280,6 +280,7 @@ pub(super) fn synthetic_subscript_member_function(
         args,
         args_span: subscript.args_span,
         ret_ty: subscript.ret_ty,
+        ret_written: subscript.ret_written,
         where_clause: subscript.where_clause.clone(),
         where_kind: subscript.where_kind,
         where_span: subscript.where_span,

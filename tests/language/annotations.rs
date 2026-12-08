@@ -749,6 +749,157 @@ fn annotations_of_the_members_of_a_subscript_are_given_once() {
     }
 }
 
+/// A written type gets a hint, whatever its spelling, only if inference fills it with more than it
+/// says: if it is written with a `_` or a `&?`, if a generic is not filled with a variable of its
+/// own in the whole function, or if an effect that it leaves unwritten is not none.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_do_not_repeat_a_written_type() {
+    for (src, expected) in [
+        (
+            "fn f<T>(x: (T,T)) -> (T,T) { x }",
+            "fn f<T>(x: (T,T)) -> (T,T) where T: Value { x }",
+        ),
+        (
+            "fn f<T>(x: [ T ]) -> [ T ] { let y: [ T ] = x; y }",
+            "fn f<T>(x: [ T ]) -> [ T ] where [T]: Value { let y: [ T ] = x; y }",
+        ),
+        (
+            "fn f<T, U>(x: { b: T, a: U }) -> U { x.a }",
+            "fn f<T, U>(x: { b: T, a: U }) -> U where T: Value, U: Value { x.a }",
+        ),
+        (
+            "type P<T> = (T, T); fn f<T>(x: (T, T)) -> (T, T) { let y: P<T> = x; y }",
+            "type P<T> = (T, T); fn f<T>(x: (T, T)) -> (T, T) where T: Value { let y: P<T> = x; y }",
+        ),
+        (
+            "fn f<T>(x: T) -> T { let mut y: T = x; y = x; y }",
+            "fn f<T>(x: T) -> T where T: Value { let mut y: T = x; y = x; y }",
+        ),
+        (
+            "fn f<! E>(g: () -> int ! (E, fallible)) -> int { g() }",
+            "fn f<! E>(g: () -> int ! (E, fallible)) -> int ! (fallible, E) { g() }",
+        ),
+        // An effect left unwritten that is none.
+        (
+            "fn f() -> int { let g: (int) -> int = |x| x + 1; g(1) }",
+            "fn f() -> int { let g: (int) -> int = |x: int| -> int x + 1; g(1) }",
+        ),
+        // Holes.
+        (
+            "fn f<T>(x: T) -> [T] { let v: [_] = [x]; v }",
+            "fn f<T>(x: T) -> [T] where T: Value, [T]: Value { let v: [_] ⇨ [T] = [x]; v }",
+        ),
+        (
+            "fn f<T>(x: &? [T]) { () }",
+            "fn f<T>(x: &? [T] ⇨ [T]) -> () { () }",
+        ),
+        // Also where an alias discards them.
+        (
+            "type Phantom<T> = int; fn f(x: Phantom<_>) -> Phantom<_> { let y: Phantom<_> = x; y }",
+            "fn f(x: Phantom<_> ⇨ int) -> Phantom<_> ⇨ int { let y: Phantom<_> ⇨ int = x; y }",
+        ),
+        (
+            "type Phantom<T> = int; fn f(g: Phantom<(&? int) -> int>) -> int { g }",
+            "fn f(g: Phantom<(&? int) -> int> ⇨ int) -> int { g }",
+        ),
+        // A generic of an impl that the alias of its header discards comes before the others.
+        (
+            "type Phantom<T> = int; struct P<A, B>(A, B) trait C<Self> { fn m(a: Self) -> Self; } impl<T, U> C for P<Phantom<T>, [U]> { fn m(a: P<Phantom<T>, [U]>) -> P<Phantom<T>, [U]> { let y: [U] = a.1; P(a.0, y) } }",
+            "(a: P<Phantom<T>, [U]>) -> P<Phantom<T>, [U]> where [A]: Value { let y: [U] = a.1;",
+        ),
+        // A generic of an impl without generic parameters, which the body may specialize.
+        (
+            "trait C<Self> { fn m(a: Self) -> Self; } impl C for [T] { fn m(a: [T]) -> [T] { let y: [T] = a; let z: [int] = y; z } }",
+            "fn m(a: [T] ⇨ [int]) -> [T] ⇨ [int] { let y: [T] ⇨ [int] = a; let z: [int] = y; z }",
+        ),
+        (
+            "struct P<A, B>(A, B) trait C<Self> { fn m(a: Self) -> Self; } impl C for P<T, U> { fn m(a: P<T, U>) -> P<T, U> { P(a.0, a.1) } }",
+            "(a: P<T, U>) -> P<T, U> where A: Value, B: Value { P(a.0, a.1) }",
+        ),
+        // Two such generics that the body merges, wherever they are written in the function.
+        (
+            "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: [T] = b; y } }",
+            "(a: [T] ⇨ [A], b: [U] ⇨ [A]) -> [T] ⇨ [A] where [A]: Value { let y: [T] ⇨ [A] = b; y }",
+        ),
+        (
+            "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: (_, [T]) = (0, b); a } }",
+            "(a: [T] ⇨ [A], b: [U] ⇨ [A]) -> [T] ⇨ [A] where [A]: Value { let y: (_, [T]) ⇨ (int, [A]) = (0, b); a }",
+        ),
+        (
+            "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: (_, [T]) = (0, a); a } }",
+            "(a: [T], b: [U]) -> [T] where [A]: Value { let y: (_, [T]) ⇨ (int, [A]) = (0, a); a }",
+        ),
+        // Also in a lambda, in which the generics of its function are in scope.
+        (
+            "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b) -> [T] { let g = || { let h = || { let y: [U] = a; () }; h() }; g(); a } }",
+            "(a: [T] ⇨ [A], b: [A]) -> [T] ⇨ [A] where [A]: Value { let g: () -> () = || -> () where [A]: Value { let h: () -> () = || -> () where [A]: Value { let y: [U] ⇨ [A] = a; () }; h() }; g(); a }",
+        ),
+        // A local whose initializer diverges holds no value, so it fills nothing.
+        (
+            "fn f<T>(x: T) -> T { let y: T = panic(\"no\"); x }",
+            "fn f<T>(x: T) -> T ! fallible { let y: T = panic(msg: \"no\"); x }",
+        ),
+        (
+            "fn f(g: (int) -> int) -> int { g(1) }",
+            "fn f<! e₀>(g: (int) -> int ⇨ (int) -> int ! e₀) -> int ! e₀ { g(1) }",
+        ),
+        (
+            "fn f() -> int { let g: (int) -> int = |x| { panic(\"no\"); x }; g(1) }",
+            "let g: (int) -> int ⇨ (int) -> int ! fallible = ",
+        ),
+    ] {
+        let mut compiler = compile_source(src);
+        let annotated = annotated_ide_source(&mut compiler, src);
+        assert!(
+            annotated.contains(expected),
+            "expected `{expected}`, got:\n{annotated}"
+        );
+    }
+}
+
+/// A written type gets no hint in light annotations for an effect that they hide.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn light_annotations_do_not_repeat_a_written_type_for_the_effects_they_hide() {
+    for (src, full, light) in [
+        (
+            "fn f<T>(x: T, g: (T) -> T) -> T { g(x) }",
+            "fn f<T ! e₀>(x: T, g: (T) -> T ⇨ (T) -> T ! e₀) -> T ! e₀ { g(x) }",
+            "fn f<T>(x: T, g: (T) -> T) -> T { g(x) }",
+        ),
+        (
+            "fn f() -> int { let g: (int) -> int = |x| { panic(\"no\"); x }; g(1) }",
+            "let g: (int) -> int ⇨ (int) -> int ! fallible = ",
+            "let g: (int) -> int = ",
+        ),
+        // At the top level.
+        (
+            "let g: () -> int = || { panic(\"no\"); 1 }; 0",
+            "let g: () -> int ⇨ () -> int ! fallible = ",
+            "let g: () -> int = ",
+        ),
+        // A written effect that they hide.
+        (
+            "fn f<T>(x: T, g: (T) -> T ! fallible) -> T { g(x) }",
+            "fn f<T>(x: T, g: (T) -> T ! fallible) -> T ! fallible { g(x) }",
+            "fn f<T>(x: T, g: (T) -> T ! fallible) -> T { g(x) }",
+        ),
+    ] {
+        let mut compiler = compile_source(src);
+        let annotated = annotated_ide_source(&mut compiler, src);
+        assert!(
+            annotated.contains(full),
+            "expected `{full}`, got:\n{annotated}"
+        );
+        let annotated = light_annotated_ide_source(&mut compiler, src);
+        assert!(
+            annotated.contains(light),
+            "expected `{light}`, got:\n{annotated}"
+        );
+    }
+}
+
 /// A written `where` clause is not repeated: what is inferred before it comes before it, and the
 /// inferred constraints follow it only if they tell more than it states or implies, or if it has a
 /// hole.

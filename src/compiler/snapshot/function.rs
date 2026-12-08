@@ -14,22 +14,65 @@ use crate::{
     },
     module::{
         DebugLocationRange, ELocalDecl, EvidenceBindingId, ExtraParameterId, FunctionDebugInfo,
-        LocalAssignmentMode, LocalDebugInfo, LocalDebugOrigin, LocalFrameSlot, LocalStorage,
-        ModuleFunction, ModuleFunctionSpans, ResolvedLocalClone, ResolvedLocalDrop, SubscriptId,
-        TraitDictionaryId, WrittenWhereClause, id::Id,
+        LocalAssignmentMode, LocalDebugInfo, LocalDebugOrigin, LocalFrameSlot, LocalFunctionId,
+        LocalStorage, ModuleFunction, ModuleFunctionSpans, ResolvedLocalClone, ResolvedLocalDrop,
+        SubscriptId, TraitDictionaryId, WrittenType, WrittenWhereClause, id::Id,
     },
-    types::{mutability::MutType, r#trait::TraitParentSlotIndex, r#type::Type},
+    types::{
+        effects::EffectVar,
+        mutability::MutType,
+        r#trait::TraitParentSlotIndex,
+        r#type::{Type, TypeVar},
+    },
 };
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SnapshotFunctionSpans {
     name: Location,
-    args: Vec<(Location, Option<(Location, bool)>)>,
+    args: Vec<(Location, Option<(Location, SnapshotWrittenType)>)>,
     args_span: Location,
-    ret_ty: Option<(Location, bool)>,
+    ret_ty: Option<(Location, SnapshotWrittenType)>,
     where_clause: Option<(Location, Vec<SnapshotConstraint>, bool)>,
+    enclosing: Option<LocalFunctionId>,
     span: Location,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotWrittenType {
+    ty: SnapshotTypeId,
+    has_hole: bool,
+    first_type_hole: TypeVar,
+    first_effect_hole: EffectVar,
+}
+
+impl SnapshotWrittenType {
+    fn capture(
+        (span, value): &(Location, WrittenType),
+        graph: &mut SnapshotTypeGraphBuilder<'_>,
+    ) -> Result<(Location, Self), SnapshotError> {
+        let written = Self {
+            ty: graph.capture(value.ty)?,
+            has_hole: value.has_hole,
+            first_type_hole: value.first_type_hole,
+            first_effect_hole: value.first_effect_hole,
+        };
+        Ok((*span, written))
+    }
+
+    fn materialize(
+        (span, written): &(Location, Self),
+        types: &[Type],
+    ) -> Result<(Location, WrittenType), SnapshotError> {
+        let value = WrittenType {
+            ty: live_ty(types, written.ty)?,
+            has_hole: written.has_hole,
+            first_type_hole: written.first_type_hole,
+            first_effect_hole: written.first_effect_hole,
+        };
+        Ok((*span, value))
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -45,7 +88,7 @@ struct SnapshotLocalDecl {
     name: (String, Location),
     mut_ty: MutType,
     ty: SnapshotTypeId,
-    ty_span: Option<(Location, bool)>,
+    ty_span: Option<(Location, SnapshotWrittenType)>,
     scope: Location,
     storage: SnapshotLocalStorage,
     slot: LocalFrameSlot,
@@ -191,12 +234,29 @@ impl SnapshotFunctionSpans {
                 Ok::<_, SnapshotError>((clause.span, requirements, clause.has_hole))
             })
             .transpose()?;
+        let args = value
+            .args
+            .iter()
+            .map(|(name, written)| {
+                let written = written
+                    .as_ref()
+                    .map(|written| SnapshotWrittenType::capture(written, graph))
+                    .transpose()?;
+                Ok((*name, written))
+            })
+            .collect::<Result<_, SnapshotError>>()?;
+        let ret_ty = value
+            .ret_ty
+            .as_ref()
+            .map(|written| SnapshotWrittenType::capture(written, graph))
+            .transpose()?;
         Ok(Self {
             name: value.name,
-            args: value.args.clone(),
+            args,
             args_span: value.args_span,
-            ret_ty: value.ret_ty,
+            ret_ty,
             where_clause,
+            enclosing: value.enclosing,
             span: value.span,
         })
     }
@@ -216,12 +276,29 @@ impl SnapshotFunctionSpans {
                 })
             })
             .transpose()?;
+        let args = self
+            .args
+            .iter()
+            .map(|(name, written)| {
+                let written = written
+                    .as_ref()
+                    .map(|written| SnapshotWrittenType::materialize(written, types))
+                    .transpose()?;
+                Ok((*name, written))
+            })
+            .collect::<Result<_, SnapshotError>>()?;
+        let ret_ty = self
+            .ret_ty
+            .as_ref()
+            .map(|written| SnapshotWrittenType::materialize(written, types))
+            .transpose()?;
         Ok(ModuleFunctionSpans {
             name: self.name,
-            args: self.args.clone(),
+            args,
             args_span: self.args_span,
-            ret_ty: self.ret_ty,
+            ret_ty,
             where_clause,
+            enclosing: self.enclosing,
             span: self.span,
         })
     }
@@ -241,7 +318,11 @@ impl SnapshotLocalDecl {
             name: (value.name.0.to_string(), value.name.1),
             mut_ty: value.mut_ty,
             ty: graph.capture(value.ty)?,
-            ty_span: value.ty_span,
+            ty_span: value
+                .ty_span
+                .as_ref()
+                .map(|written| SnapshotWrittenType::capture(written, graph))
+                .transpose()?,
             scope: value.scope,
             storage,
             slot: value.slot,
@@ -255,7 +336,11 @@ impl SnapshotLocalDecl {
             name: (self.name.0.as_str().into(), self.name.1),
             mut_ty: self.mut_ty,
             ty: live_ty(types, self.ty)?,
-            ty_span: self.ty_span,
+            ty_span: self
+                .ty_span
+                .as_ref()
+                .map(|written| SnapshotWrittenType::materialize(written, types))
+                .transpose()?,
             scope: self.scope,
             storage: match self.storage {
                 SnapshotLocalStorage::NonOwning => LocalStorage::NonOwning,

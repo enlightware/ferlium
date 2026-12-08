@@ -21,7 +21,7 @@ use crate::{
     },
     hir::value::LiteralValue,
     module::{ModuleEnv, Visibility},
-    types::{effects::EffType, mutability::FormatInFnArg, r#type::Type, type_like::TypeLike},
+    types::{effects::EffType, mutability::FormatInFnArg, r#type::Type},
 };
 
 #[derive(Debug, Clone)]
@@ -29,24 +29,13 @@ pub struct ModuleFunctionArg<P: Phase> {
     pub name: UstrSpan,
     pub ty: Option<MutTypeTypeSpan<P>>,
     pub mut_binding: bool,
+    /// The type as written, once desugared, if one is.
+    pub written: P::WrittenTy,
 }
 
 pub type PModuleFunctionArg = ModuleFunctionArg<Parsed>;
 
 pub type DModuleFunctionArg = ModuleFunctionArg<Desugared>;
-
-impl DModuleFunctionArg {
-    pub fn locations_and_ty_concreteness(&self) -> (Location, Option<(Location, bool)>) {
-        (
-            self.name.1,
-            self.ty.map(|(mut_ty, ty, span)| {
-                let mut_concrete = mut_ty.is_none_or(|m| !m.is_variable());
-                let ty_concrete = ty.is_constant();
-                (span, mut_concrete && ty_concrete)
-            }),
-        )
-    }
-}
 
 /// Whether the written requirements of a function, an impl or a subscript are all those that its
 /// callers supply.
@@ -69,6 +58,9 @@ pub struct ModuleFunction<P: Phase> {
     /// From the arguments to the return type, if one is written.
     pub args_span: Location,
     pub ret_ty: Option<TypeSpan<P>>,
+    /// The result type as written, once desugared, if one is.
+    #[new(default)]
+    pub ret_written: P::WrittenTy,
     pub where_clause: Vec<P::WhereClause>,
     pub where_kind: WhereClauseKind,
     /// Where the `where` clause is written, if it is.
@@ -132,6 +124,8 @@ pub struct SubscriptDefinition<P: Phase> {
     /// From the arguments to the return type, if one is written.
     pub args_span: Location,
     pub ret_ty: Option<TypeSpan<P>>,
+    /// The result type as written, once desugared, if one is.
+    pub ret_written: P::WrittenTy,
     pub where_clause: Vec<P::WhereClause>,
     pub where_kind: WhereClauseKind,
     /// Where the `where` clause is written, if it is.

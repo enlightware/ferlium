@@ -122,7 +122,7 @@ impl UnnamedArg {
 pub struct LetData<P: Phase> {
     pub pattern: LetPattern<P>,
     pub expr: ExprId<P>,
-    pub ty_ascription: Option<(Location, P::LetTyAscriptionComplete)>,
+    pub ty_ascription: Option<(Location, P::LetTyAscriptionWritten)>,
 }
 
 /// Data for the [`ExprKind::Abstract`] variant: anonymous function
@@ -335,7 +335,7 @@ impl<P: Phase> ExprKind<P> {
     pub fn let_(
         pattern: LetPattern<P>,
         expr: ExprId<P>,
-        ty_ascription: Option<(Location, P::LetTyAscriptionComplete)>,
+        ty_ascription: Option<(Location, P::LetTyAscriptionWritten)>,
     ) -> Self {
         ExprKind::Let(b(LetData {
             pattern,

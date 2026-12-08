@@ -7,6 +7,7 @@ use crate::compiler::error::{
     AttributeTarget, CompilationErrorImpl, InvalidAttributeKind, InvalidRecursiveTypeKind,
     UnsafeFeature,
 };
+use crate::module::WrittenType;
 use crate::std::{array::array_type_def, value::NO_DERIVE_VALUE_ATTRIBUTE};
 use crate::types::never::reject_reserved_name;
 use crate::types::r#type::{
@@ -1355,23 +1356,23 @@ impl PModuleFunctionArg {
         let ty = self
             .ty
             .map(|(mut_ty, ty, span)| {
-                Ok((
-                    mut_ty.map(desugar_mut_ty),
-                    ty.desugar_annotation(
-                        span,
-                        env,
-                        generic_ty_params,
-                        generic_eff_params,
-                        modules_used,
-                    )?,
+                let has_hole = mut_ty == Some(ast::PMutType::Infer) || ty.has_hole();
+                let ty = ty.desugar_annotation(
                     span,
-                ))
+                    env,
+                    generic_ty_params,
+                    generic_eff_params,
+                    modules_used,
+                )?;
+                let written = written_type(ty, has_hole, generic_ty_params, generic_eff_params);
+                Ok(((mut_ty.map(desugar_mut_ty), ty, span), written))
             })
             .transpose()?;
         Ok(ModuleFunctionArg {
             name: self.name,
-            ty,
+            ty: ty.map(|(ty, _)| ty),
             mut_binding: self.mut_binding,
+            written: ty.map(|(_, written)| written),
         })
     }
 }
@@ -1548,6 +1549,23 @@ impl Holes {
             *next = EffectVar::new(var.name() + 1);
         }
         Ok(EffType::single_variable(var))
+    }
+}
+
+/// The type `ty` as written, which has a hole if `has_hole`, where the generics
+/// `generic_ty_params` and `generic_eff_params` are in scope: [`Holes`] gives its `_` and the
+/// effects that its function types leave unwritten the variables above them.
+pub(crate) fn written_type(
+    ty: Type,
+    has_hole: bool,
+    generic_ty_params: &GenericTyParams,
+    generic_eff_params: Option<&GenericEffParams>,
+) -> WrittenType {
+    WrittenType {
+        ty,
+        has_hole,
+        first_type_hole: TypeVar::new(next_free_generic_ty_var(generic_ty_params)),
+        first_effect_hole: implicit_effect_var(generic_eff_params),
     }
 }
 
