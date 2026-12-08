@@ -100,9 +100,11 @@ or principal types. Order independence of publication still needs its own valida
 
 The type and [effect](#publication) solvers implement this contract with different reduction rules.
 Type publication selects representable joins and meets, and may strengthen remaining relationships
-to equal type structure. Every original bound must remain satisfied after these choices. Explicit type
-parameters must remain distinct and polymorphic. Ferlium has no top type or general union/intersection
-constructors, so joins such as `int` with `bool` can fail.
+to equal types, except for modes, callable effects and subscript members, which the join or meet
+still decides; an unknown typed this way gets effects of its own. Every original bound must remain
+satisfied after these choices. Explicit type parameters must remain distinct and polymorphic.
+Ferlium has no top type or general union/intersection constructors, so joins such as `int` with
+`bool` can fail.
 
 Structural constraints made resolvable by a pass are retried before trait improvement. In particular,
 a projection must reveal its connection to a written generic before an impl can narrow its result.
@@ -265,7 +267,12 @@ pairs into further obligations.
 Selection coordinates with trait and projection solving. It defers choices that still depend on
 pending outputs, including dependencies through nested types and projected members. A symbolic
 join or meet is usable only when its constructor decisions hold for every remaining instantiation;
-otherwise the bounds stay unresolved until conservative publication.
+otherwise the bounds stay unresolved until conservative publication. When a decision depends on the
+unknowns, what the bound needs decides. A relation the bound cannot exist without, such as one type
+for the storage that two uses write, is required: it is solved with the rest of inference, and the
+other decisions assume it. The others have a fallback, such as dropping a writable member, taking
+an argument by value, or a nested meet being `never`; they wait, and publication takes the
+fallback, which keeps the operands independent.
 
 Eligible numeric and unit defaults run before publication. Defaults made eligible by publication
 are retried in both expressions and function bodies, and the resulting obligations are rechecked.

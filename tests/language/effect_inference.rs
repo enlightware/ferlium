@@ -1436,7 +1436,7 @@ fn type_and_effect_generics_are_independent_for_callers() {
     assert_signature_in_both_orders(
         [f, h],
         "f",
-        "fn f<T ! E>(x: T, g: (T) -> int ! E, n: int) -> int ! E ",
+        "fn f<T ! E>(x: T, g: (T) -> int ! E, n: int) -> int ! E",
     );
 }
 

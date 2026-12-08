@@ -17,7 +17,7 @@ use super::{
     effect_solver::{EffectConstraintOrigin, EffectSolver, EffectSolverSnapshot},
     evidence_uses::{EvidenceUses, GivenId},
     expr::{GroupReference, TypeInference},
-    ground_bounds::is_maximal,
+    ground_bounds::{Required, is_maximal},
     selection::SelectionStats,
     speculation::{Snapshotting, Speculation},
     tables::{ConstraintsSnapshot, Revision, RevisionedConstraints, RevisionedTable},
@@ -46,7 +46,10 @@ use crate::{
         effects::{EffType, EffectVar, EffectsInstSubst, no_effects},
         mutability::{MutType, MutVal, MutVar, MutVarKey},
         recursive_equation::{RecursiveEquationError, try_intern_recursive_equation},
-        trait_solver::{ConstraintAssumptions, DeclaredFieldUse, TraitSolver, output_effect_fits},
+        trait_solver::{
+            ConstraintAssumptions, DeclaredFieldUse, TraitSolver,
+            alpha_canonicalize_types_with_counts, output_effect_fits,
+        },
         r#type::{
             ArgumentId, FnType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
             SubscriptType, TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
@@ -66,6 +69,11 @@ pub enum SubOrSameType {
     SubType,
     /// Equal type structure and mutability, with directional callable effects.
     SameTypeWithSubEffects,
+    /// Equal types at every position. Whatever else a meet or join decides may differ: the
+    /// modes of arguments, the effects of callables, and which members a subscript has and
+    /// whether they give their result as a place or by yielding. So a variable takes the other
+    /// side's type with effects of its own.
+    SameShape,
     /// Equality throughout the type, including callable effects and mutability.
     SameType,
 }
@@ -1438,6 +1446,92 @@ impl UnifiedTypeInference {
         )
     }
 
+    /// Whether `current` relates to `expected` by `relation` for every instantiation of their
+    /// unknowns that satisfies the relations `assumed`. Each unknown becomes a variable of a fresh
+    /// inference, which relates the assumed pairs, then the two: `Some(true)` if that holds without
+    /// deciding anything more about them, `Some(false)` if it fails although they may be anything
+    /// else, and `None` if the answer depends on them.
+    pub(super) fn relates_for_every_instantiation(
+        assumed: &[Required],
+        current: Type,
+        expected: Type,
+        relation: SubOrSameType,
+    ) -> Option<bool> {
+        let types: Vec<_> = assumed
+            .iter()
+            .flat_map(|assumed| [assumed.left, assumed.right])
+            .chain([current, expected])
+            .collect();
+        let (tys, [ty_vars, mut_vars, effect_vars]) = alpha_canonicalize_types_with_counts(&types);
+        let mut inference = Self::new_with_ty_vars(ty_vars);
+        inference.add_mut_vars(mut_vars);
+        let effect_vars: Vec<_> = (0..effect_vars)
+            .map(|_| inference.fresh_effect_var())
+            .collect();
+        let span = Location::new_synthesized();
+        for (assumed, pair) in assumed.iter().zip(tys.chunks(2)) {
+            let holds = inference.unify_sub_or_same_type(
+                pair[0],
+                span,
+                pair[1],
+                span,
+                assumed.relation,
+                &mut FxHashSet::default(),
+            );
+            match holds {
+                Err(error) if error.is_resource_limit() => return None,
+                Err(_) => return Some(false),
+                Ok(()) => {}
+            }
+        }
+        let knowledge = |inference: &mut Self| {
+            (
+                inference.ty_unification_table.revision(),
+                inference.mut_unification_table.revision(),
+                inference.bounds.relations().count(),
+                inference.mut_inequalities.len(),
+                inference.write_backs.len(),
+                inference.by_mode.len(),
+                effect_vars
+                    .iter()
+                    .map(|&var| inference.effects.knowledge(var))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before = knowledge(&mut inference);
+        let [current, expected] = [tys[tys.len() - 2], tys[tys.len() - 1]];
+        match inference.unify_sub_or_same_type(
+            current,
+            span,
+            expected,
+            span,
+            relation,
+            &mut FxHashSet::default(),
+        ) {
+            Err(error) if error.is_resource_limit() => None,
+            Err(_) => Some(false),
+            Ok(()) => (before == knowledge(&mut inference)).then_some(true),
+        }
+    }
+
+    /// Relates `current` and `expected` by [`SubOrSameType::SameShape`].
+    pub(super) fn unify_same_shape(
+        &mut self,
+        current: Type,
+        current_span: Location,
+        expected: Type,
+        expected_span: Location,
+    ) -> Result<(), InternalCompilationError> {
+        self.unify_sub_or_same_type(
+            current,
+            current_span,
+            expected,
+            expected_span,
+            SubOrSameType::SameShape,
+            &mut FxHashSet::default(),
+        )
+    }
+
     fn unify_sub_or_same_type(
         &mut self,
         current: Type,
@@ -1695,7 +1789,7 @@ impl UnifiedTypeInference {
                     // Only a callee that can write needs the reverse check. A read-only
                     // implementation stays contravariant even when the expected contract
                     // permits writes; making that case invariant would break transitivity.
-                    if sub_or_same != SameType {
+                    if matches!(sub_or_same, SubType | SameTypeWithSubEffects) {
                         self.relate_write_back(
                             cur_arg.mut_ty,
                             cur_arg.ty,
@@ -1707,21 +1801,21 @@ impl UnifiedTypeInference {
                         )?;
                     }
                 }
-                if sub_or_same == SameType {
-                    self.unify_same_effect(
+                match sub_or_same {
+                    SameType => self.unify_same_effect(
                         &cur.effects,
                         current_span,
                         &exp.effects,
                         expected_span,
-                    )?;
-                } else {
+                    )?,
                     // Covariant effects.
-                    self.add_effect_inclusion(
+                    SubType | SameTypeWithSubEffects => self.add_effect_inclusion(
                         &cur.effects,
                         current_span,
                         &exp.effects,
                         expected_span,
-                    )?;
+                    )?,
+                    SameShape => {}
                 }
                 // Covariance of return type.
                 self.unify_sub_or_same_type(
@@ -1735,7 +1829,7 @@ impl UnifiedTypeInference {
             }
             (Subscript(cur), Subscript(exp)) => {
                 if cur.args.len() != exp.args.len()
-                    || !cur.can_satisfy_members(&exp)
+                    || (sub_or_same != SameShape && !cur.can_satisfy_members(&exp))
                     || (sub_or_same == SameType && !exp.can_satisfy_members(&cur))
                 {
                     return Err(internal_compilation_error!(TypeMismatch {
@@ -1771,7 +1865,7 @@ impl UnifiedTypeInference {
                     )?;
                     // As for functions, write-back depends on the actual callee's access,
                     // not on the expected contract permitting mutable access.
-                    if sub_or_same != SameType {
+                    if matches!(sub_or_same, SubType | SameTypeWithSubEffects) {
                         let modes = exp.member_kinds().map(|kind| cur_arg.mut_ty(kind));
                         for mode in modes.dedup() {
                             self.relate_write_back(
@@ -1805,7 +1899,7 @@ impl UnifiedTypeInference {
                 // agree. Forgetting mutable access still permits covariance.
                 // Unlike argument write-back, this depends on the EXPECTED
                 // capability: it controls the writes the consumer may perform.
-                let result_relation = if exp.mut_member.is_some() {
+                let result_relation = if exp.mut_member.is_some() && sub_or_same != SameShape {
                     SameType
                 } else {
                     sub_or_same
@@ -1902,6 +1996,10 @@ impl UnifiedTypeInference {
             })?
         } else if sub_or_same == SubOrSameType::SameType {
             ty
+        } else if sub_or_same == SubOrSameType::SameShape {
+            // The shape leaves effects free: the variable gets effects of its own, whichever side
+            // it is on.
+            self.fresh_callable_effects(ty)
         } else {
             // A variable bound to a callable gets its own effect variable, related to the
             // callable's by inclusion in the direction of the subtyping, so that the other values
@@ -3428,6 +3526,10 @@ impl UnifiedTypeInference {
         ctx: MutabilityMustBeContext,
         sub_or_same: SubOrSameType,
     ) -> Result<(), InternalCompilationError> {
+        // The same shape relates no modes.
+        if sub_or_same == SubOrSameType::SameShape {
+            return Ok(());
+        }
         let current_mut = self.normalize_mut_type(current);
         let target_mut = self.normalize_mut_type(target);
         // A mode that is by value because nothing decided it can be decided by an annotation.
@@ -3514,13 +3616,14 @@ impl UnifiedTypeInference {
                     SubType => current < target,
                     // Must be exactly the same.
                     SameTypeWithSubEffects | SameType => current != target,
+                    SameShape => false,
                 } {
                     Err(internal_compilation_error!(MutabilityMustBe {
                         source_span: current_span,
                         reason_span: target_span,
                         what: match sub_or_same {
                             SubType => Mutable,
-                            SameTypeWithSubEffects | SameType => Equal,
+                            SameTypeWithSubEffects | SameShape | SameType => Equal,
                         },
                         ctx,
                         by_default,
@@ -3563,6 +3666,7 @@ impl UnifiedTypeInference {
                         })
                 }
             }
+            SameShape => Ok(()),
             SameTypeWithSubEffects | SameType => self
                 .mut_unification_table
                 .unify_var_value(current, Some(target))
@@ -3609,6 +3713,7 @@ impl UnifiedTypeInference {
                         })
                 }
             }
+            SameShape => Ok(()),
             SameTypeWithSubEffects | SameType => self
                 .mut_unification_table
                 .unify_var_value(target, Some(current))
@@ -3928,10 +4033,13 @@ impl UnifiedTypeInference {
         let Some(current) = current else {
             return Ok(());
         };
-        if sub_or_same == SubOrSameType::SameType {
-            self.unify_same_effect(&current.effects, current_span, &target.effects, target_span)
-        } else {
-            self.add_effect_inclusion(&current.effects, current_span, &target.effects, target_span)
+        match sub_or_same {
+            SubOrSameType::SameType => {
+                self.unify_same_effect(&current.effects, current_span, &target.effects, target_span)
+            }
+            SubOrSameType::SubType | SubOrSameType::SameTypeWithSubEffects => self
+                .add_effect_inclusion(&current.effects, current_span, &target.effects, target_span),
+            SubOrSameType::SameShape => Ok(()),
         }
     }
 

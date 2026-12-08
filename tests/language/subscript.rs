@@ -3325,6 +3325,594 @@ fn first_class_subscript_parameter_requires_selected_member() {
     "# });
 }
 
+/// The uses of a subscript parameter without a type add up to one type, whatever their order:
+/// a read and a write ask for its two members, which may take the receiver differently, also
+/// when the result type is known only once types are published.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn the_uses_of_a_subscript_parameter_without_a_type_add_up_whatever_their_order() {
+    let first = "subscript first(a: &access [int]) -> int {
+            ref mut {
+                return a[0]
+            }
+        }";
+    let bodies = [
+        ("x->[t] = 1;\nx->[t]", 1),
+        ("let y = x->[t];\nx->[t] = 1;\ny", 3),
+    ];
+    for (body, expected) in bodies {
+        let [inferred, annotated] =
+            ["t", "t: subscript(&access [int]) -> int ref mut"].map(|parameter| {
+                formatdoc! { "
+                    {first}
+                    fn f({parameter}, x: &mut [int]) -> int {{
+                        {body}
+                    }}
+                " }
+            });
+        assert_eq!(
+            signature(&mut experimental_session(), &inferred, "f"),
+            signature(&mut experimental_session(), &annotated, "f"),
+        );
+        let value = experimental_session().run(&format!("{inferred}let mut a = [3];\nf(first, a)"));
+        assert_val_eq!(value, int(expected));
+    }
+
+    let local = "subscript local(v: int) -> int {
+            ref {
+                let x = v;
+                yield x
+            }
+            mut {
+                let mut l = v;
+                yield l
+            }
+        }
+        fn both(t: subscript(int) -> int ref mut) {
+            ()
+        }";
+    let [both_first, both_last] = ["both(t);\nx->[t] = 2", "x->[t] = 2;\nboth(t)"].map(|body| {
+        formatdoc! { "
+            {local}
+            fn set(t) -> int {{
+                let x = 3;
+                {body};
+                x
+            }}
+        " }
+    });
+    assert_eq!(
+        signature(&mut experimental_session(), &both_first, "set"),
+        signature(&mut experimental_session(), &both_last, "set"),
+    );
+    for src in [both_first, both_last] {
+        let value = experimental_session().run(&format!("{src}set(local)"));
+        assert_val_eq!(value, int(3));
+    }
+}
+
+/// A value that is one of two subscripts with different members has the members that both have,
+/// also when the types of their arguments and results are known only once types are published.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_choice_between_subscripts_has_the_members_of_both() {
+    let src = indoc! { "
+        subscript a1<T>(a: &access [T]) -> T {
+            ref mut {
+                return a[0]
+            }
+        }
+        subscript a2<T>(a: &mut [T]) -> T {
+            mut {
+                return a[0]
+            }
+        }
+        fn pick(c: bool) {
+            if c {
+                a1
+            } else {
+                a2
+            }
+        }
+    " };
+    assert_eq!(
+        signature(&mut experimental_session(), src, "pick"),
+        "fn pick<A>(c: bool) -> (subscript(&mut [A]) -> A mut place ! fallible) where A: Value"
+    );
+    let value = experimental_session().run(&format!(
+        "{src}let s = pick(false);\nlet mut x = [3];\nx->[s] = 4;\nx"
+    ));
+    assert_val_eq!(value, int_a![4]);
+}
+
+/// The orders of three items.
+const ORDERS_OF_THREE: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// The signature of `name` for each order of `items`, put in `template` in place of `{0}`, `{1}`
+/// and `{2}`.
+fn signatures_in_each_order(template: &str, items: [&str; 3], name: &str) -> Vec<String> {
+    ORDERS_OF_THREE
+        .iter()
+        .map(|order| {
+            let src = order
+                .iter()
+                .enumerate()
+                .fold(template.to_string(), |src, (slot, &item)| {
+                    src.replace(&format!("{{{slot}}}"), items[item])
+                });
+            signature(&mut experimental_session(), &src, name)
+        })
+        .collect()
+}
+
+/// The uses of a subscript parameter without a type give it the same type in any order. A read
+/// that passes the receiver by value and one that passes it mutably need a `ref` member that
+/// takes it by value, which a write does not decide. A write that fixes the result type to a
+/// subscript with both members satisfies a read that needs a `ref` member only, for every type
+/// of their argument.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn the_uses_of_a_subscript_parameter_without_a_type_give_one_type_in_any_order() {
+    let modes = indoc! { "
+        fn read<T>(t: subscript(T) -> int ref ! ()) {
+            ()
+        }
+        fn read_mut<T>(t: subscript(&mut T) -> int ref ! ()) {
+            ()
+        }
+        fn write<T>(t: subscript(&mut T) -> int mut ! ()) {
+            ()
+        }
+        fn f(t) {
+            {0}
+            {1}
+            {2}
+        }
+    " };
+    let results = indoc! { "
+        type Read<T> = subscript(T) -> int ref ! ();
+        type Both<T> = subscript(T) -> int ref ! () mut ! ();
+        fn a<T>(t: subscript(T) -> Read<T> ref ! ()) {
+            ()
+        }
+        fn b<T>(t: subscript(T) -> Both<T> mut ! ()) {
+            ()
+        }
+        fn c<T>(t: subscript(T) -> Both<T> ref ! ()) {
+            ()
+        }
+        fn f(t) {
+            {0}
+            {1}
+            {2}
+        }
+    " };
+    for (template, items, expected) in [
+        (
+            modes,
+            ["read(t);", "read_mut(t);", "write(t);"],
+            "fn f<A>(t: subscript(&access A) -> int ref mut) -> ()",
+        ),
+        (
+            results,
+            ["a(t);", "b(t);", "c(t);"],
+            "fn f<A>(t: subscript(A) -> (subscript(A) -> int ref mut) ref mut) -> ()",
+        ),
+    ] {
+        for published in signatures_in_each_order(template, items, "f") {
+            assert_eq!(published, expected);
+        }
+    }
+}
+
+/// A join or meet of subscripts decides what holds or fails whatever their unknowns are, so its
+/// uses give an inferred subscript the type that annotating it gives, in either order: a result
+/// with both members is not one with a `ref` member only, a member that takes an argument mutably
+/// cannot take it with a type that lacks the member that the other use needs, and a recursive
+/// result is compared once.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_join_or_meet_of_subscripts_decides_what_holds_for_every_unknown() {
+    let aliases = indoc! { "
+        type Read<T> = subscript(T) -> int ref ! ();
+        type Both<T> = subscript(T) -> int ref ! () mut ! ();
+        type RA<T> = End(T) | More(subscript(int) -> RA<T> ref mut ! ());
+        type RB<T> = End(T) | More(subscript(int) -> RB<T> ref ! ());
+        fn by_mut<T>(t: subscript(&mut Both<T>) -> int ref ! ()) {
+            ()
+        }
+        fn by_value<T>(t: subscript(Read<T>) -> int mut ! ()) {
+            ()
+        }
+        fn writes<T>(t: subscript(int) -> RA<T> mut ! ()) {
+            ()
+        }
+        fn reads<T>(t: subscript(int) -> RB<T> ref ! ()) {
+            ()
+        }
+    " };
+    let pick = |result: &str, first: &str, second: &str| {
+        formatdoc! { "
+            fn f<A>(
+                c: bool,
+                a: subscript(int) -> Both<A> ref ! (),
+                b: subscript(int) -> Read<A> ref ! (),
+            ){result} {{
+                if c {{
+                    {first}
+                }} else {{
+                    {second}
+                }}
+            }}
+        " }
+    };
+    let uses = |parameter: &str, first: &str, second: &str| {
+        formatdoc! { "
+            fn f{parameter} {{
+                {first};
+                {second}
+            }}
+        " }
+    };
+    let cases = [
+        (
+            [pick("", "a", "b"), pick("", "b", "a")],
+            pick(" -> (subscript(int) -> Read<A> ref ! ())", "a", "b"),
+        ),
+        (
+            [
+                uses("(t)", "by_mut(t)", "by_value(t)"),
+                uses("(t)", "by_value(t)", "by_mut(t)"),
+            ],
+            uses(
+                "<A>(t: subscript(Read<A>) -> int ref mut ! ())",
+                "by_mut(t)",
+                "by_value(t)",
+            ),
+        ),
+        (
+            [
+                uses("(t)", "writes(t)", "reads(t)"),
+                uses("(t)", "reads(t)", "writes(t)"),
+            ],
+            uses(
+                "<A>(t: subscript(int) -> RA<A> ref mut ! ())",
+                "writes(t)",
+                "reads(t)",
+            ),
+        ),
+    ];
+    for (inferred, annotated) in cases {
+        let expected = signature(
+            &mut experimental_session(),
+            &format!("{aliases}{annotated}"),
+            "f",
+        );
+        for src in inferred {
+            let published = signature(&mut experimental_session(), &format!("{aliases}{src}"), "f");
+            assert_eq!(published, expected, "{src}");
+        }
+    }
+}
+
+/// A choice between two writable subscripts whose results differ by an effect that stays generic
+/// keeps the `ref` member, which holds for every effect, in either order, whether the effect is
+/// written or not.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_choice_between_writable_subscripts_keeps_what_holds_for_every_effect() {
+    for (generics, effect, published) in [("<! E>", " ! E", "E"), ("", "", "e₀")] {
+        for [first, second] in [["a", "b"], ["b", "a"]] {
+            let src = formatdoc! { "
+                fn pick{generics}(
+                    c: bool,
+                    a: subscript(int) -> (() -> int{effect}) ref ! () mut ! (),
+                    b: subscript(int) -> (() -> int ! ()) ref ! () mut ! (),
+                ) {{
+                    if c {{
+                        {first}
+                    }} else {{
+                        {second}
+                    }}
+                }}
+            " };
+            let signature = signature(&mut experimental_session(), &src, "pick");
+            assert!(
+                signature.ends_with(&format!(
+                    ") -> subscript(int) -> (() -> int ! {published}) ref"
+                )),
+                "{signature}"
+            );
+        }
+    }
+}
+
+/// A choice between a writable subscript with a generic result and one that never returns keeps
+/// the result generic: reading either is valid for every type, writing both needs the same type.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_choice_with_a_subscript_that_never_returns_keeps_the_result_generic() {
+    for (generics, result, published) in [("<T>", "T", "T"), ("", "_", "A")] {
+        for [first, second] in [["s", "bot"], ["bot", "s"]] {
+            let src = formatdoc! { "
+                subscript bot(n: int) {{
+                    ref mut {{
+                        loop {{}}
+                    }}
+                }}
+
+                fn pick{generics}(c: bool, s: subscript(int) -> {result} ref ! () mut ! ()) {{
+                    if c {{
+                        {first}
+                    }} else {{
+                        {second}
+                    }}
+                }}
+            " };
+            let signature = signature(&mut experimental_session(), &src, "pick");
+            assert!(
+                signature.ends_with(&format!(") -> subscript(int) -> {published} ref")),
+                "{signature}"
+            );
+        }
+    }
+}
+
+/// Two uses that both write a parameter through a subscript require one result type, whatever
+/// their order: the parameter gets the type that it would be given written out.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_uses_of_a_subscript_parameter_require_one_result_type_in_any_order() {
+    let uses = indoc! { "
+        fn u1<T, ! E>(t: subscript([T]) -> (() -> int ! E) mut ! ()) {
+            ()
+        }
+        fn u2<T>(t: subscript([int]) -> T mut ! ()) {
+            ()
+        }
+    " };
+    let expected = "fn f<! e₀>(t: subscript([int]) -> (() -> int ! e₀) mut) -> ()";
+    let annotated = formatdoc! { "
+        {uses}fn f<! E>(t: subscript([int]) -> (() -> int ! E) mut ! ()) {{
+            u1(t);
+            u2(t)
+        }}
+    " };
+    let written = signature(&mut experimental_session(), &annotated, "f");
+    assert_eq!(written, expected.replace("e₀", "E"));
+    for [first, second] in [["u1", "u2"], ["u2", "u1"]] {
+        let src = formatdoc! { "
+            {uses}fn f(t) {{
+                {first}(t);
+                {second}(t)
+            }}
+        " };
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "f"),
+            expected,
+            "{src}"
+        );
+    }
+}
+
+/// A choice between a subscript whose callback has a declared effect and one whose result is not
+/// written keeps the effect of the latter its own, whatever their order, so that callers may pass
+/// callbacks with independent effects; a writable result that the function declares requires the
+/// same effect and keeps the writable member.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_choice_with_an_unwritten_callback_keeps_its_effect_independent_in_any_order() {
+    let parameters = "c: bool, \
+        a: subscript(int) -> (() -> int ! E) ref ! () mut ! (), \
+        b: subscript(int) -> _ ref ! () mut ! ()";
+    let caller = indoc! { "
+        fn id<X>(x: X) -> X {
+            x
+        }
+        fn caller<! E, F>(
+            c: bool,
+            x: subscript(int) -> (() -> int ! E) ref ! () mut ! (),
+            y: subscript(int) -> (() -> int ! F) ref ! () mut ! (),
+        ) {
+            let _r = pick(c, x, y);
+            ()
+        }
+    " };
+    for [first, second] in [["a", "b"], ["b", "a"], ["a", "id(b)"], ["id(b)", "a"]] {
+        let src = formatdoc! { "
+            fn pick<! E>({parameters}) {{
+                if c {{
+                    {first}
+                }} else {{
+                    {second}
+                }}
+            }}
+            {caller}
+        " };
+        let mut session = experimental_session();
+        assert_eq!(
+            signature(&mut session, &src, "pick"),
+            "fn pick<! E, e₁>(c: bool, a: subscript(int) -> (() -> int ! E) ref mut, \
+             b: subscript(int) -> (() -> int ! e₁) ref mut) -> subscript(int) -> (() -> int ! (E, e₁)) ref",
+            "{src}"
+        );
+        let src = formatdoc! { "
+            fn pick<! E>({parameters}) -> (subscript(int) -> (() -> int ! E) ref ! () mut ! ()) {{
+                if c {{
+                    {first}
+                }} else {{
+                    {second}
+                }}
+            }}
+            fn id<X>(x: X) -> X {{
+                x
+            }}
+        " };
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "pick"),
+            "fn pick<! E>(c: bool, a: subscript(int) -> (() -> int ! E) ref mut, \
+             b: subscript(int) -> (() -> int ! E) ref mut) -> subscript(int) -> (() -> int ! E) ref mut",
+            "{src}"
+        );
+    }
+}
+
+/// What two choices require of each other stops mattering once a third choice removes the part
+/// that needed it: here, a callback argument whose writable storage would need `T = int` becomes
+/// `never`, so the function stays generic whatever the order of the arms.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_of_a_part_that_another_choice_removes_does_not_survive() {
+    for arms in ORDERS_OF_THREE {
+        let arms = arms.map(|arm| ["0 => a", "1 => b", "2 => d"][arm]);
+        let src = formatdoc! { "
+            type W<T> = subscript(int) -> T mut ! ();
+            fn pick<T>(i: int, a: (W<T>) -> int ! (), b: (W<int>) -> int ! (), d: (bool) -> int ! ()) {{
+                match i {{
+                    {},
+                    {},
+                    {},
+                    _ => loop {{}},
+                }}
+            }}
+        ", arms[0], arms[1], arms[2] };
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "pick"),
+            "fn pick<T>(i: int, a: (subscript(int) -> T mut) -> int, \
+             b: (subscript(int) -> int mut) -> int, d: (bool) -> int) -> (never) -> int",
+            "{src}"
+        );
+    }
+}
+
+/// Choosing between callbacks whose writable storage types may differ gives a callback that takes
+/// `never`, whether the choice is flat, nested, or made in a local first: an enclosing choice can
+/// still discard the storage type, so its equality is not required.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_nested_choice_does_not_require_what_the_enclosing_choice_can_discard() {
+    let bodies = [
+        "if i == 0 {\n\t\td\n\t} else if i == 1 {\n\t\ta\n\t} else {\n\t\tb\n\t}",
+        "let r = if i == 1 {\n\t\ta\n\t} else {\n\t\tb\n\t};\n\tif i == 0 {\n\t\td\n\t} else {\n\t\tr\n\t}",
+        "if i == 1 {\n\t\ta\n\t} else {\n\t\tb\n\t}",
+    ];
+    for body in bodies {
+        let src = formatdoc! { "
+            type W<T> = subscript(int) -> T mut ! ();
+            fn pick<T>(i: int, a: (W<T>) -> int ! (), b: (W<int>) -> int ! (), d: (bool) -> int ! ()) {{
+            \t{body}
+            }}
+        " };
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "pick"),
+            "fn pick<T>(i: int, a: (subscript(int) -> T mut) -> int, \
+             b: (subscript(int) -> int mut) -> int, d: (bool) -> int) -> (never) -> int",
+            "{src}"
+        );
+    }
+}
+
+/// Using a parameter twice where its writable result requires one callback type also keeps the
+/// argument that takes this type mutably, for a subscript as for a function.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_required_equality_keeps_a_mutable_argument_of_the_same_type() {
+    let cases = [
+        (
+            "type Q<T> = subscript(&mut T) -> T mut ! ();",
+            "fn f<! e₀>(t: subscript(&mut () -> int ! e₀) -> (() -> int ! e₀) mut) -> ()",
+        ),
+        (
+            "type Q<T> = ((&mut T) -> () ! (), subscript(int) -> T mut ! ());",
+            "fn f<! e₀>(t: ((&mut () -> int ! e₀) -> (), subscript(int) -> (() -> int ! e₀) mut)) -> ()",
+        ),
+    ];
+    for (ty, expected) in cases {
+        let src = formatdoc! { "
+            {ty}
+            fn u<! E>(t: Q<(() -> int ! E)>) {{ () }}
+            fn f(t) {{ u(t); u(t) }}
+            fn caller<! E>(t: Q<(() -> int ! E)>) {{ f(t) }}
+        " };
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "f"),
+            expected,
+            "{src}"
+        );
+    }
+}
+
+/// A choice whose one part requires equal callback types keeps, in another part, the writable
+/// member that this equality allows, whatever the order.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_required_equality_lets_the_same_choice_keep_a_writable_member() {
+    for [first, second] in [["a", "b"], ["b", "a"]] {
+        let src = formatdoc! { "
+            type P<T> = ((&mut T) -> int ! (), subscript(int) -> T ref ! () mut ! ());
+            fn pick<! E>(c: bool, a: P<(() -> int ! E)>, b: P<(() -> int)>) {{
+                if c {{
+                    {first}
+                }} else {{
+                    {second}
+                }}
+            }}
+        " };
+        let pair = "((&mut () -> int ! E) -> int, subscript(int) -> (() -> int ! E) ref mut)";
+        assert_eq!(
+            signature(&mut experimental_session(), &src, "pick"),
+            format!("fn pick<! E>(c: bool, a: {pair}, b: {pair}) -> {pair}"),
+            "{src}"
+        );
+    }
+}
+
+/// A value that is one of three subscripts has, whatever their order, the member that all have,
+/// which takes the receiver mutably if one of them does.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_choice_between_three_subscripts_has_one_type_in_any_order() {
+    let template = indoc! { "
+        subscript rd<T>(a: [T]) -> T {
+            ref {
+                return a[0]
+            }
+        }
+        subscript rm<T>(a: &mut [T]) -> T {
+            ref {
+                return a[0]
+            }
+        }
+        subscript bo<T>(a: &access [T]) -> T {
+            ref mut {
+                return a[0]
+            }
+        }
+        fn pick(c: int) {
+            if c == 0 {
+                {0}
+            } else if c == 1 {
+                {1}
+            } else {
+                {2}
+            }
+        }
+    " };
+    for published in signatures_in_each_order(template, ["rd", "rm", "bo"], "pick") {
+        assert_eq!(
+            published,
+            "fn pick<A>(c: int) -> (subscript(&mut [A]) -> A ref place ! fallible) where A: Value"
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn named_subscript_local_shadow_must_be_subscript_value() {

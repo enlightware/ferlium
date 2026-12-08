@@ -69,6 +69,18 @@ struct BoundSource {
     origin: EffectConstraintOrigin,
 }
 
+/// What the solver knows about an effect variable, see `EffectSolver::knowledge`.
+#[derive(PartialEq, Eq)]
+pub(super) struct EffectKnowledge {
+    root: EffectVar,
+    lower: EffType,
+    ceiling: Option<EffType>,
+    successors: FxHashSet<(EffectVar, EffType)>,
+    predecessors: FxHashSet<(EffectVar, EffType)>,
+    alias: Option<EffType>,
+    deferred: usize,
+}
+
 #[derive(Debug, Clone)]
 struct Ceiling {
     row: EffType,
@@ -813,6 +825,23 @@ impl EffectSolver {
 
     fn class(&mut self, root: EffectVar) -> EffectClass {
         self.table.probe_value(root)
+    }
+
+    /// What the solver knows about `var`, compared before and after a relation to tell whether
+    /// the relation decided anything about it.
+    pub(super) fn knowledge(&mut self, var: EffectVar) -> EffectKnowledge {
+        self.ensure_var(var);
+        let root = self.table.find(var);
+        let class = self.class(root);
+        EffectKnowledge {
+            root,
+            lower: class.lower,
+            ceiling: class.ceiling.map(|ceiling| ceiling.row),
+            successors: class.successors.into_iter().collect(),
+            predecessors: class.predecessors.into_iter().collect(),
+            alias: class.alias,
+            deferred: self.deferred_inclusions.len(),
+        }
     }
 
     fn update_class(&mut self, root: EffectVar, delta: EffectClass) {

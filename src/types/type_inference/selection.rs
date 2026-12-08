@@ -6,7 +6,9 @@
 use std::{collections::hash_map::Entry, mem};
 
 use super::{
-    ground_bounds::{BoundError, BoundOperation, collapsed_meet, selected_bound},
+    ground_bounds::{
+        BoundContext, BoundError, BoundOperation, Required, collapsed_meet, selected_bound,
+    },
     type_bounds::TypeBound,
     unify::{SubOrSameType, UnifiedTypeInference},
 };
@@ -32,6 +34,26 @@ pub(super) enum SelectionPhase {
     Preparation,
     /// Eligible defaults have settled; conservatively close residual bounds.
     Publication,
+}
+
+/// The join or meet of a group of bounds, see [`UnifiedTypeInference::reduce_bounds`].
+#[derive(Clone, PartialEq, Eq)]
+enum Reduced {
+    /// The bound, once the relations it requires hold, see [`UnifiedTypeInference::adopt_bound`].
+    Bound(Type, Vec<Required>),
+    /// A constructor decision is unknown.
+    Unresolved,
+    /// Only answers that publication gives are unknown, see [`BoundError::AwaitsPublication`].
+    AwaitsPublication,
+}
+
+/// A fold of bounds into one, see `fold_bounds`.
+enum Fold {
+    /// The bound; what the products along the way required beyond the relations assumed; and
+    /// whether answers that publication gives wait, the bound being formed with them.
+    Formed(Type, Vec<Required>, bool),
+    /// There is no bound yet.
+    Waits(Reduced),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -456,15 +478,19 @@ impl UnifiedTypeInference {
             {
                 continue;
             }
-            if let Some(candidate) = self.reduce_bounds(lowers, BoundOperation::Join)? {
-                choices.push((root, candidate, lowers[0]));
+            if let Reduced::Bound(candidate, required) = self.reduce_bounds(
+                lowers,
+                BoundOperation::Join,
+                phase == SelectionPhase::Publication,
+            )? {
+                choices.push((root, candidate, required, lowers.clone()));
             }
         }
         // Concrete contributors already propagate through every variable edge.
         // Select a closed group together, but never guess the value of an
         // unconstrained predecessor. Removing one blocked predecessor removes
         // its dependent choices transitively, in linear graph time.
-        let mut eligible: FxHashSet<_> = choices.iter().map(|(root, _, _)| *root).collect();
+        let mut eligible: FxHashSet<_> = choices.iter().map(|(root, ..)| *root).collect();
         let mut blocked: Vec<_> = dependents
             .keys()
             .filter(|root| !eligible.contains(root))
@@ -477,24 +503,19 @@ impl UnifiedTypeInference {
                 }
             }
         }
-        choices.retain(|(root, _, _)| eligible.contains(root));
+        choices.retain(|(root, ..)| eligible.contains(root));
         let progress = !choices.is_empty();
         self.selection_stats.selections += choices.len();
         // Choices are computed from the same saturated graph, then validated
         // together. Processing order cannot change their contributors.
-        for (root, mut candidate, source) in choices {
+        for (root, mut candidate, required, lowers) in choices {
             if inputs.contains(&root) {
                 candidate = self.generalize_bottom_leaves(candidate);
                 candidate = self
                     .effects
                     .generalize_effectful_callable_type(candidate, true);
             }
-            self.unify_same_type(
-                Type::variable(root),
-                source.upper_span,
-                candidate,
-                source.lower_span,
-            )?;
+            self.adopt_bound(root, candidate, &required, &lowers, BoundOperation::Join)?;
         }
         self.propagate_type_bounds()?;
         Ok(progress)
@@ -541,7 +562,9 @@ impl UnifiedTypeInference {
         store_types(&kinds)[0]
     }
 
-    fn fresh_callable_effects(&mut self, ty: Type) -> Type {
+    /// `ty` with a fresh effect variable for each callable and subscript member, except under
+    /// named types, whose arguments keep their identity.
+    pub(super) fn fresh_callable_effects(&mut self, ty: Type) -> Type {
         let mut indices = FxHashMap::from_iter([(ty, Type::new_local(0))]);
         let mut states = vec![ty];
         let mut kinds = Vec::new();
@@ -583,6 +606,7 @@ impl UnifiedTypeInference {
     fn publish_component_shapes(
         &mut self,
         relations: &[TypeBound],
+        publishing: bool,
     ) -> Result<bool, InternalCompilationError> {
         let mut neighbors: FxHashMap<TypeVar, Vec<TypeVar>> = FxHashMap::default();
         for bound in relations {
@@ -644,9 +668,12 @@ impl UnifiedTypeInference {
             {
                 continue;
             }
-            let Some(mut shape) = self.reduce_bounds(&lower, BoundOperation::Join)? else {
+            let Reduced::Bound(mut shape, required) =
+                self.reduce_bounds(&lower, BoundOperation::Join, publishing)?
+            else {
                 continue;
             };
+            self.solve_required(&required, &lower)?;
             if component.iter().any(|v| inputs.contains(v)) {
                 shape = self.generalize_bottom_leaves(shape);
             }
@@ -664,22 +691,64 @@ impl UnifiedTypeInference {
         Ok(progress)
     }
 
+    /// Make `root` the bound `candidate` of `bounds`, after the relations that it requires.
+    fn adopt_bound(
+        &mut self,
+        root: TypeVar,
+        candidate: Type,
+        required: &[Required],
+        bounds: &[TypeBound],
+        operation: BoundOperation,
+    ) -> Result<(), InternalCompilationError> {
+        let (root_span, candidate_span) = match operation {
+            BoundOperation::Join => (bounds[0].upper_span, bounds[0].lower_span),
+            BoundOperation::Meet => (bounds[0].lower_span, bounds[0].upper_span),
+        };
+        self.solve_required(required, bounds)?;
+        self.unify_same_type(Type::variable(root), root_span, candidate, candidate_span)
+    }
+
+    /// Make the relations that a bound of `bounds` requires hold: the program needs them for the
+    /// bound to exist, so they are solved together with the rest of inference, not asked about.
+    fn solve_required(
+        &mut self,
+        required: &[Required],
+        bounds: &[TypeBound],
+    ) -> Result<(), InternalCompilationError> {
+        let (left_span, right_span) = (bounds[0].lower_span, bounds[0].upper_span);
+        for relation in required {
+            match relation.relation {
+                SubOrSameType::SubType => {
+                    self.unify_sub_type(relation.left, left_span, relation.right, right_span)?
+                }
+                SubOrSameType::SameType => {
+                    self.unify_same_type(relation.left, left_span, relation.right, right_span)?
+                }
+                other => unreachable!("a bound requires {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The join or meet of `bounds`; `publishing` tells that types are being published, see
+    /// [`selected_bound`].
     fn reduce_bounds(
         &mut self,
         bounds: &[TypeBound],
         operation: BoundOperation,
-    ) -> Result<Option<Type>, InternalCompilationError> {
+        publishing: bool,
+    ) -> Result<Reduced, InternalCompilationError> {
         if bounds.len() < 2
             || bounds.iter().all(|bound| match operation {
                 BoundOperation::Join => bound.lower.is_constant(),
                 BoundOperation::Meet => bound.upper.is_constant(),
             })
         {
-            return self.reduce_bounds_inner(bounds, operation);
+            return self.reduce_bounds_inner(bounds, operation, publishing);
         }
         let snapshot = self.effects.snapshot();
-        let result = self.reduce_bounds_inner(bounds, operation);
-        if matches!(result, Ok(Some(_))) {
+        let result = self.reduce_bounds_inner(bounds, operation, publishing);
+        if matches!(result, Ok(Reduced::Bound(..))) {
             self.effects.commit(snapshot);
         } else {
             self.effects.rollback_to(snapshot);
@@ -687,17 +756,70 @@ impl UnifiedTypeInference {
         result
     }
 
+    /// The bound of `bounds` and the relations that it requires. A required relation can let an
+    /// optional decision of the same bound go the other way, such as keeping a writable member
+    /// whose results it makes equal, so the bound is formed again assuming the relations that it
+    /// requires, until it requires nothing more. They are those that the final bound needs from
+    /// each contributor, as publication would form it, not those of the products along the way: a
+    /// later contributor can make the bound need less.
     fn reduce_bounds_inner(
         &mut self,
         bounds: &[TypeBound],
         operation: BoundOperation,
-    ) -> Result<Option<Type>, InternalCompilationError> {
+        publishing: bool,
+    ) -> Result<Reduced, InternalCompilationError> {
+        let endpoint = |b: &TypeBound| match operation {
+            BoundOperation::Join => b.lower,
+            BoundOperation::Meet => b.upper,
+        };
+        let mut required = Vec::new();
+        loop {
+            let (candidate, along, awaits_publication) =
+                match self.fold_bounds(bounds, operation, publishing, &required)? {
+                    Fold::Formed(candidate, along, awaits_publication) => {
+                        (candidate, along, awaits_publication)
+                    }
+                    Fold::Waits(reduced) => return Ok(reduced),
+                };
+            let mut more = Vec::new();
+            if !along.is_empty() {
+                for bound in bounds {
+                    let _ = self.product(
+                        candidate,
+                        endpoint(bound),
+                        operation,
+                        true,
+                        &required,
+                        &mut more,
+                    );
+                }
+                more.retain(|relation| !required.contains(relation));
+            }
+            if more.is_empty() {
+                return Ok(if awaits_publication {
+                    Reduced::AwaitsPublication
+                } else {
+                    Reduced::Bound(candidate, required)
+                });
+            }
+            required.extend(more);
+        }
+    }
+
+    /// Fold `bounds` into one bound, assuming that the relations `assumed` hold.
+    fn fold_bounds(
+        &mut self,
+        bounds: &[TypeBound],
+        operation: BoundOperation,
+        publishing: bool,
+        assumed: &[Required],
+    ) -> Result<Fold, InternalCompilationError> {
         let endpoint = |b: &TypeBound| match operation {
             BoundOperation::Join => b.lower,
             BoundOperation::Meet => b.upper,
         };
         let Some(first) = bounds.first() else {
-            return Ok(None);
+            return Ok(Fold::Waits(Reduced::Unresolved));
         };
         let mut candidate = endpoint(first);
         // The first pair whose meet collapsed, reported if no later bound justifies it.
@@ -708,6 +830,10 @@ impl UnifiedTypeInference {
         // Popped from the back, so reversed to keep span order for diagnostics.
         let mut pending: Vec<&TypeBound> = bounds[1..].iter().rev().collect();
         let mut deferred = Vec::new();
+        // What the products along the way require beyond `assumed`.
+        let mut along = Vec::new();
+        // Whether a deferred contributor waits for more than what publication answers.
+        let mut unresolved = false;
         let mut progress = false;
         while let Some(bound) = pending.pop().or_else(|| {
             if !mem::take(&mut progress) {
@@ -715,24 +841,11 @@ impl UnifiedTypeInference {
             }
             pending = mem::take(&mut deferred);
             pending.reverse();
+            unresolved = false;
             pending.pop()
         }) {
             let other = endpoint(bound);
-            self.selection_stats.products += 1;
-            let result = if candidate.is_constant() && other.is_constant() {
-                selected_bound(candidate, other, operation, None)
-            } else {
-                let mut effect_meet = |left: &EffType, right: &EffType| {
-                    let result = EffType::single_variable(self.fresh_effect_var());
-                    let span = Location::new_synthesized();
-                    self.add_effect_inclusion(&result, span, left, span)
-                        .expect("fresh effect lower bound");
-                    self.add_effect_inclusion(&result, span, right, span)
-                        .expect("fresh effect lower bound");
-                    result
-                };
-                selected_bound(candidate, other, operation, Some(&mut effect_meet))
-            };
+            let result = self.product(candidate, other, operation, publishing, assumed, &mut along);
             match result {
                 Ok(Some(ty)) => {
                     if collapse.is_none() && contains_collapsed_meet(ty) {
@@ -741,7 +854,11 @@ impl UnifiedTypeInference {
                     candidate = ty;
                     progress = true;
                 }
-                Err(BoundError::Unresolved) => deferred.push(bound),
+                Err(BoundError::Unresolved) => {
+                    unresolved = true;
+                    deferred.push(bound);
+                }
+                Err(BoundError::AwaitsPublication) => deferred.push(bound),
                 Err(BoundError::TooLarge(error)) => {
                     return Err(InternalCompilationError::type_limit_exceeded(error)
                         .locate_limit(bound.lower_span));
@@ -769,8 +886,26 @@ impl UnifiedTypeInference {
                 }
             }
         }
+        if unresolved {
+            return Ok(Fold::Waits(Reduced::Unresolved));
+        }
         if !deferred.is_empty() {
-            return Ok(None);
+            // Only answers that publication gives wait. Form the bound as publication would, to
+            // learn what it requires: assuming that may settle them.
+            for bound in deferred {
+                match self.product(
+                    candidate,
+                    endpoint(bound),
+                    operation,
+                    true,
+                    assumed,
+                    &mut along,
+                ) {
+                    Ok(Some(ty)) => candidate = ty,
+                    _ => return Ok(Fold::Waits(Reduced::AwaitsPublication)),
+                }
+            }
+            return Ok(Fold::Formed(candidate, along, true));
         }
         if let Some((other, other_span, previous)) = collapse
             && contains_collapsed_meet(candidate)
@@ -783,7 +918,43 @@ impl UnifiedTypeInference {
                 sub_or_same: SubOrSameType::SubType,
             }));
         }
-        Ok(Some(candidate))
+        Ok(Fold::Formed(candidate, along, false))
+    }
+
+    /// The join or meet of `left` and `right`, see [`selected_bound`].
+    fn product(
+        &mut self,
+        left: Type,
+        right: Type,
+        operation: BoundOperation,
+        publishing: bool,
+        assumed: &[Required],
+        required: &mut Vec<Required>,
+    ) -> Result<Option<Type>, BoundError> {
+        self.selection_stats.products += 1;
+        if left.is_constant() && right.is_constant() {
+            let context = BoundContext {
+                effect_meet: None,
+                publishing,
+                assumed,
+            };
+            return selected_bound(left, right, operation, context, required);
+        }
+        let mut effect_meet = |left: &EffType, right: &EffType| {
+            let result = EffType::single_variable(self.fresh_effect_var());
+            let span = Location::new_synthesized();
+            self.add_effect_inclusion(&result, span, left, span)
+                .expect("fresh effect lower bound");
+            self.add_effect_inclusion(&result, span, right, span)
+                .expect("fresh effect lower bound");
+            result
+        };
+        let context = BoundContext {
+            effect_meet: Some(&mut effect_meet),
+            publishing,
+            assumed,
+        };
+        selected_bound(left, right, operation, context, required)
     }
 
     pub(super) fn log_bounds_stats(&self) {
@@ -867,7 +1038,7 @@ impl UnifiedTypeInference {
                         .any(|var| blocked.contains(var))
                 })
                 .collect();
-            if self.publish_component_shapes(&relations)? {
+            if self.publish_component_shapes(&relations, final_publication)? {
                 continue;
             }
             let mut merged = false;
@@ -884,9 +1055,9 @@ impl UnifiedTypeInference {
             if merged {
                 continue;
             }
-            // When a symbolic product is still undecidable at publication,
-            // retain expressible relationships by strengthening its contributor
-            // group together. This is deliberately not used by propagation.
+            // When a symbolic product is unresolved, retain expressible
+            // relationships by strengthening its contributor group together.
+            // This is deliberately not used by propagation.
             // Index once: scanning every relation for every root was quadratic
             // and repeatedly interned the same Type::variable inside filters.
             let mut lowers = FxHashMap::<TypeVar, Vec<TypeBound>>::default();
@@ -903,36 +1074,36 @@ impl UnifiedTypeInference {
             }
             let mut lower_roots: Vec<_> = lowers.keys().copied().collect();
             lower_roots.sort_by_key(|v| v.name());
-            // A product that waits for a mode is not forced to one shape: the mode is decided
-            // first, see `finalize_type_bounds`, and the product is computed then.
+            // Only a product that is unresolved is forced to one shape. Not one that waits for a
+            // mode: the mode is decided first, see `finalize_type_bounds`, and the product is
+            // computed then. Nor one that waits only for what publication answers: one shape
+            // would decide what publication leaves generic.
             let modes_are_open = self.has_open_modes();
             let mut strengthened = false;
             for root in lower_roots {
                 let lower = &lowers[&root];
-                if lower
+                let recursive = lower
                     .iter()
-                    .any(|bound| bound.lower.contains_any_type_var(root))
-                {
-                    if let Some(candidate) = self.reduce_bounds(lower, BoundOperation::Join)? {
-                        self.unify_same_type(
-                            Type::variable(root),
-                            lower[0].upper_span,
-                            candidate,
-                            lower[0].lower_span,
-                        )?;
+                    .any(|bound| bound.lower.contains_any_type_var(root));
+                if !recursive && (lower.len() < 2 || modes_are_open) {
+                    continue;
+                }
+                let reduced = self.reduce_bounds(lower, BoundOperation::Join, final_publication)?;
+                if recursive {
+                    if let Reduced::Bound(candidate, required) = reduced {
+                        self.adopt_bound(root, candidate, &required, lower, BoundOperation::Join)?;
                         strengthened = true;
                     }
                     continue;
                 }
-                if lower.len() < 2 || modes_are_open {
+                if reduced != Reduced::Unresolved {
                     continue;
                 }
                 for bound in &lower[1..] {
-                    let shape = self.fresh_callable_effects(lower[0].lower);
-                    self.unify_same_type_with_sub_effects(
+                    self.unify_same_shape(
                         bound.lower,
                         bound.lower_span,
-                        shape,
+                        lower[0].lower,
                         lower[0].lower_span,
                     )?;
                 }
@@ -951,24 +1122,19 @@ impl UnifiedTypeInference {
             let mut progress = false;
             for root in roots {
                 let upper = &uppers[&root];
-                if let Some(candidate) = self.reduce_bounds(upper, BoundOperation::Meet)? {
-                    self.unify_same_type(
-                        Type::variable(root),
-                        upper[0].lower_span,
-                        candidate,
-                        upper[0].upper_span,
-                    )?;
+                let reduced = self.reduce_bounds(upper, BoundOperation::Meet, final_publication)?;
+                if let Reduced::Bound(candidate, required) = reduced {
+                    self.adopt_bound(root, candidate, &required, upper, BoundOperation::Meet)?;
                     progress = true;
-                } else if upper.len() > 1 && !modes_are_open {
-                    // Unknown leaves can prevent a shape-stable product. At
-                    // publication, strengthen this entire group to equal type
-                    // structure, then retry; no subtype bound escapes a scheme.
+                } else if reduced == Reduced::Unresolved && upper.len() > 1 && !modes_are_open {
+                    // Unknown leaves can prevent a shape-stable product. Strengthen this entire
+                    // group to the same shape, then retry; no subtype bound escapes a scheme.
+                    // What the product decides itself is not part of the shape.
                     for bound in &upper[1..] {
-                        let shape = self.fresh_callable_effects(upper[0].upper);
-                        self.unify_same_type_with_sub_effects(
+                        self.unify_same_shape(
                             bound.upper,
                             bound.upper_span,
-                            shape,
+                            upper[0].upper,
                             upper[0].upper_span,
                         )?;
                     }
@@ -981,14 +1147,15 @@ impl UnifiedTypeInference {
                             })
                         })
                         .collect::<Result<Vec<_>, InternalCompilationError>>()?;
-                    if let Some(candidate) =
-                        self.reduce_bounds(&normalized, BoundOperation::Meet)?
+                    if let Reduced::Bound(candidate, required) =
+                        self.reduce_bounds(&normalized, BoundOperation::Meet, final_publication)?
                     {
-                        self.unify_same_type(
-                            Type::variable(root),
-                            upper[0].lower_span,
+                        self.adopt_bound(
+                            root,
                             candidate,
-                            upper[0].upper_span,
+                            &required,
+                            &normalized,
+                            BoundOperation::Meet,
                         )?;
                         progress = true;
                     }
@@ -1141,7 +1308,11 @@ mod tests {
             edge(bottom, variable(singleton)),
             edge(bottom, Type::nullary_function_by_val(int_type())),
         ]);
-        assert!(inference.publish_component_shapes(&relations).unwrap());
+        assert!(
+            inference
+                .publish_component_shapes(&relations, false)
+                .unwrap()
+        );
         let mut effects = FxHashSet::default();
         for index in 0..COMPONENTS {
             for var in [2 * index, 2 * index + 1] {
@@ -1185,7 +1356,9 @@ mod tests {
             edge(int, variable(3), 40),
             edge(boolean, variable(0), 5),
         ];
-        let error = inference.publish_component_shapes(&relations).unwrap_err();
+        let error = inference
+            .publish_component_shapes(&relations, false)
+            .unwrap_err();
         let CompilationErrorImpl::TypeMismatch {
             current_ty,
             current_span,
@@ -1610,9 +1783,9 @@ mod tests {
         let before = inference.effects.var_count();
         assert!(
             inference
-                .reduce_bounds(&bounds, BoundOperation::Meet)
+                .reduce_bounds(&bounds, BoundOperation::Meet, false)
                 .unwrap()
-                .is_none()
+                == Reduced::Unresolved
         );
         assert_eq!(inference.effects.var_count(), before);
     }

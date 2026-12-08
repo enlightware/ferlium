@@ -1874,7 +1874,7 @@ pub fn signature(session: &mut TestSession, src: &str, name: &str) -> String {
         .find(|line| line.starts_with(&with_generics) || line.starts_with(&without_generics))
         .unwrap_or_else(|| panic!("no function {name} in module:\n{rendered}"));
     match line.rfind(" (#") {
-        Some(index) => line[..index].to_string(),
+        Some(index) => line[..index].trim_end().to_string(),
         None => line.to_string(),
     }
 }

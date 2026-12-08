@@ -79,6 +79,20 @@ impl TypeMapper for AlphaCanonicalTypeMapper {
     }
 }
 
+/// Rename the variables of `types` together by first occurrence, so that they are the first type,
+/// mutability and effect variables, and return how many of each there are.
+pub(crate) fn alpha_canonicalize_types_with_counts(types: &[Type]) -> (Vec<Type>, [u32; 3]) {
+    let mut mapper = AlphaCanonicalTypeMapper::default();
+    let canonical = types.iter().map(|ty| ty.map(&mut mapper)).collect();
+    let counts = [
+        mapper.ty_vars.len(),
+        mapper.mut_vars.len(),
+        mapper.effect_vars.len(),
+    ]
+    .map(|count| count as u32);
+    (canonical, counts)
+}
+
 /// Rename variables by deterministic first occurrence, preserving the structure and concrete parts
 /// of the types. This is an identity only for compiler-generated artifacts whose variables remain
 /// quantified; it must not replace semantic type identity in ordinary trait lookup.

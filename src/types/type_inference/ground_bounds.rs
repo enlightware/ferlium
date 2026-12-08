@@ -15,7 +15,6 @@ use std::mem;
 use crate::{
     FxHashMap, FxHashSet, cached_primitive_ty,
     module::SubscriptMemberKind,
-    parser::location::Location,
     types::{
         effects::EffType,
         mutability::MutType,
@@ -27,7 +26,9 @@ use crate::{
     },
 };
 
-use super::unify::UnifiedTypeInference;
+use super::unify::{SubOrSameType, UnifiedTypeInference};
+#[cfg(test)]
+use crate::parser::location::Location;
 
 /// A sufficient, substitution-stable condition for `ty <: a` to force `a = ty`.
 /// Named parameters (including effects) are invariant in `unify_type_structure`.
@@ -95,11 +96,35 @@ impl BoundOperation {
     }
 }
 
+/// A relation between two types that a join or meet needs, and that depends on their unknowns: the
+/// bound holds once the relation does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Required {
+    pub(super) left: Type,
+    pub(super) right: Type,
+    pub(super) relation: SubOrSameType,
+}
+
+/// What a join or meet does when a question it asks depends on the unknowns of its operands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The answer `false` has a fallback which holds for every instantiation, such as dropping a
+    /// writable member: a choice that publication makes, see [`Product::publishing`].
+    Optional,
+    /// The state that asks has no fallback: the relation is required if the bound cannot exist
+    /// without that state, see [`Required`]; otherwise it is optional, and the state fails if
+    /// publication answers "no".
+    Required,
+}
+
 /// Why a bound has no result yet, or none at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BoundError {
     /// A constructor decision is unknown: the bound may have a result once it is known.
     Unresolved,
+    /// Only answers that publication gives are unknown: the bound has a result then, see
+    /// [`Product::publishing`].
+    AwaitsPublication,
     /// The bound would be too large a type: a product of two recursive types has a member per
     /// pair of their members, so it can exceed the height limit although they do not.
     TooLarge(TypeLimitExceeded),
@@ -127,7 +152,14 @@ pub(super) fn ground_bound(
     if !left.is_constant() || !right.is_constant() {
         return Err(BoundError::Unresolved);
     }
-    bound_product(left, right, operation, None, false)
+    bound_product(
+        left,
+        right,
+        operation,
+        BoundContext::default(),
+        false,
+        &mut Vec::new(),
+    )
 }
 
 /// Stands for a meet of incompatible types while selection folds a variable's
@@ -145,14 +177,28 @@ pub(super) fn collapsed_meet() -> Type {
 /// meet, a meet of incompatible types is `collapsed_meet()` rather than
 /// `Never`: `Never` is their only common subtype, and choosing it would use
 /// bottom as an inference wildcard. A join's collapsed meet remains `Never`:
-/// that `Never` is a callable argument.
+/// that `Never` is a callable argument. The relations that the bound requires beyond those that
+/// `context` assumes are added to `required`.
 pub(super) fn selected_bound(
     left: Type,
     right: Type,
     operation: BoundOperation,
-    effect_meet: EffectMeet<'_>,
+    context: BoundContext<'_, '_>,
+    required: &mut Vec<Required>,
 ) -> Result<Option<Type>, BoundError> {
-    bound_product(left, right, operation, effect_meet, true)
+    bound_product(left, right, operation, context, true, required)
+}
+
+/// How a join or meet is formed, apart from its operands.
+#[derive(Default)]
+pub(super) struct BoundContext<'a, 'b> {
+    /// Gives the meet of two effects that contain variables; without it, such a meet leaves the
+    /// bound unresolved.
+    pub(super) effect_meet: EffectMeet<'a>,
+    /// Whether types are being published, see [`Product::publishing`].
+    pub(super) publishing: bool,
+    /// The relations that the bound may assume to hold, see [`Required`].
+    pub(super) assumed: &'b [Required],
 }
 
 /// A symbolic product is usable only when every constructor decision is known.
@@ -163,11 +209,19 @@ fn bound_product(
     left: Type,
     right: Type,
     operation: BoundOperation,
-    effect_meet: EffectMeet<'_>,
+    context: BoundContext<'_, '_>,
     mark_collapsed_meet: bool,
+    required: &mut Vec<Required>,
 ) -> Result<Option<Type>, BoundError> {
+    let BoundContext {
+        effect_meet,
+        publishing,
+        assumed,
+    } = context;
     let mut product = Product {
         effect_meet,
+        publishing,
+        assumed,
         ..Product::default()
     };
     let root = product.request(left, right, operation);
@@ -177,11 +231,51 @@ fn bound_product(
     let mut index = 0;
     while index < product.states.len() {
         let (left, right, operation) = product.states[index];
+        product.state = index;
         product.kinds[index] = product.expand(left, right, operation);
         index += 1;
     }
     if product.unresolved {
         return Err(BoundError::Unresolved);
+    }
+    // A relation that a state requires is required by the bound only if the bound cannot exist
+    // without that state. Under a meet, a failed state is a collapse, reported unless another
+    // bound justifies it. Under a join, a failed state removes the bound, unless an enclosing
+    // meet takes `Never` instead: so a meet state, or a join state below one, has a fallback.
+    let binding = match operation {
+        BoundOperation::Meet => vec![true; product.states.len()],
+        BoundOperation::Join => {
+            let mut binding = vec![false; product.states.len()];
+            let mut stack = vec![root.index() as usize];
+            binding[root.index() as usize] = true;
+            while let Some(index) = stack.pop() {
+                if let Some(kind) = &product.kinds[index] {
+                    kind.for_each_inner_type(|child| {
+                        if child.world().is_none() {
+                            let child = child.index() as usize;
+                            if product.states[child].2 == BoundOperation::Join
+                                && !mem::replace(&mut binding[child], true)
+                            {
+                                stack.push(child);
+                            }
+                        }
+                    });
+                }
+            }
+            binding
+        }
+    };
+    for &(state, _) in &product.required {
+        if !binding[state] {
+            if publishing {
+                product.kinds[state] = None;
+            } else {
+                product.awaits_publication = true;
+            }
+        }
+    }
+    if product.awaits_publication {
+        return Err(BoundError::AwaitsPublication);
     }
 
     // Only failure of a join propagates: a failed meet has the valid result
@@ -224,6 +318,26 @@ fn bound_product(
     } else {
         TypeKind::Never
     };
+    // Only the states that the bound keeps require their relations.
+    let mut kept = vec![false; product.states.len()];
+    let mut stack = vec![root_index];
+    kept[root_index] = true;
+    while let Some(index) = stack.pop() {
+        if let Some(kind) = product.kinds[index].as_ref().filter(|_| !failed[index]) {
+            kind.for_each_inner_type(|child| {
+                if child.world().is_none() && !mem::replace(&mut kept[child.index() as usize], true)
+                {
+                    stack.push(child.index() as usize);
+                }
+            });
+        }
+    }
+    let kept_required = product
+        .required
+        .iter()
+        .filter(|(state, _)| kept[*state] && !failed[*state])
+        .map(|(_, relation)| *relation);
+    let kept_required: Vec<_> = kept_required.collect();
     let kinds: Vec<_> = product
         .kinds
         .into_iter()
@@ -246,6 +360,7 @@ fn bound_product(
     );
     let ty = store_types(&reachable)[0];
     ty.check_limits().map_err(BoundError::TooLarge)?;
+    required.extend(kept_required);
     Ok(Some(ty))
 }
 
@@ -285,15 +400,27 @@ fn reachable_product(root: Type, mut kinds: Vec<TypeKind>) -> Vec<TypeKind> {
 }
 
 #[derive(Default)]
-struct Product<'a> {
+struct Product<'a, 'b> {
     effect_meet: EffectMeet<'a>,
+    /// Whether types are being published: the unknowns that are left are then generic, and no
+    /// later decision tells how they relate. So a question whose answer depends on them takes the
+    /// answer `false` where that has a fallback which holds for every instantiation.
+    publishing: bool,
     unresolved: bool,
+    /// Whether, before publication, an answer was given as publication would give it.
+    awaits_publication: bool,
+    /// The relations assumed to hold, see [`selected_bound`].
+    assumed: &'b [Required],
+    /// The relations required so far, each with the state that requires it.
+    required: Vec<(usize, Required)>,
+    /// The state being expanded.
+    state: usize,
     indices: FxHashMap<(Type, Type, BoundOperation), Type>,
     states: Vec<(Type, Type, BoundOperation)>,
     kinds: Vec<Option<TypeKind>>,
 }
 
-impl Product<'_> {
+impl Product<'_, '_> {
     fn request(&mut self, left: Type, right: Type, operation: BoundOperation) -> Type {
         if left == right {
             return left;
@@ -316,6 +443,52 @@ impl Product<'_> {
         ty
     }
 
+    /// Whether `left` and `right` are the same type for every instantiation of their unknowns,
+    /// see [`Self::relates`].
+    fn same(&mut self, left: Type, right: Type, need: Need) -> Option<bool> {
+        self.relates(left, right, SubOrSameType::SameType, need)
+    }
+
+    /// Whether `left` is a subtype of `right` for every instantiation of their unknowns, see
+    /// [`Self::relates`].
+    fn subtype(&mut self, left: Type, right: Type, need: Need) -> Option<bool> {
+        self.relates(left, right, SubOrSameType::SubType, need)
+    }
+
+    /// Whether `left` relates to `right` by `relation` for every instantiation of their unknowns.
+    /// If that depends on them, what `need` tells: an optional relation is `false`, and before
+    /// publication the product is then only formed to tell whether publication can form it; a
+    /// required relation is `true`, and the bound requires it.
+    fn relates(
+        &mut self,
+        left: Type,
+        right: Type,
+        relation: SubOrSameType,
+        need: Need,
+    ) -> Option<bool> {
+        match UnifiedTypeInference::relates_for_every_instantiation(
+            self.assumed,
+            left,
+            right,
+            relation,
+        ) {
+            None if need == Need::Optional => {
+                self.awaits_publication |= !self.publishing;
+                Some(false)
+            }
+            None => {
+                let required = Required {
+                    left,
+                    right,
+                    relation,
+                };
+                self.required.push((self.state, required));
+                Some(true)
+            }
+            answer => answer,
+        }
+    }
+
     fn args(
         &mut self,
         left: &mut [FnArgType],
@@ -334,17 +507,17 @@ impl Product<'_> {
             let right_mut = right.mut_ty == MutType::mutable();
             match operation {
                 BoundOperation::Join if left_mut || right_mut => {
-                    if left.ty != right.ty && (!left.ty.is_constant() || !right.ty.is_constant()) {
-                        self.unresolved = true;
-                        return None;
-                    }
                     // A writable implementation fixes both the read and write
                     // type. Every read-only contributor must accept that type.
                     let fixed = if left_mut { left.ty } else { right.ty };
                     let compatible = if left_mut && right_mut {
-                        left.ty == right.ty
+                        self.same(left.ty, right.ty, Need::Required)?
                     } else {
-                        ground_subtype(fixed, if left_mut { right.ty } else { left.ty })
+                        self.subtype(
+                            fixed,
+                            if left_mut { right.ty } else { left.ty },
+                            Need::Required,
+                        )?
                     };
                     if !compatible {
                         return None;
@@ -352,7 +525,12 @@ impl Product<'_> {
                     left.ty = fixed;
                     left.mut_ty = MutType::mutable();
                 }
-                BoundOperation::Meet if left_mut && right_mut && left.ty == right.ty => {}
+                // Arguments that both sides take mutably keep that mode if they have one type.
+                BoundOperation::Meet
+                    if left_mut
+                        && right_mut
+                        && (left.ty == right.ty
+                            || self.same(left.ty, right.ty, Need::Optional)?) => {}
                 _ => {
                     left.ty = self.request(left.ty, right.ty, operation.dual());
                     left.mut_ty = MutType::constant();
@@ -413,7 +591,7 @@ impl Product<'_> {
                             && (!in_left(kind) || mutable(left, kind))
                             && (!in_right(kind) || mutable(right, kind))
                     };
-                    if left.ty == right.ty {
+                    if left.ty == right.ty || self.same(left.ty, right.ty, Need::Optional)? {
                         (left.ty, [Ref, Mut].map(cap))
                     } else {
                         let left_only = |kind| in_left(kind) && !in_right(kind);
@@ -424,14 +602,10 @@ impl Product<'_> {
                         let right_mut = [Ref, Mut]
                             .into_iter()
                             .any(|kind| right_only(kind) && cap(kind));
-                        if (left_mut || right_mut)
-                            && (!left.ty.is_constant() || !right.ty.is_constant())
-                        {
-                            self.unresolved = true;
-                            return None;
-                        }
-                        let keep_left = left_mut && ground_subtype(right.ty, left.ty);
-                        let keep_right = right_mut && ground_subtype(left.ty, right.ty);
+                        let keep_left =
+                            left_mut && self.subtype(right.ty, left.ty, Need::Optional)?;
+                        let keep_right =
+                            right_mut && self.subtype(left.ty, right.ty, Need::Optional)?;
                         let ty = if keep_left {
                             left.ty
                         } else if keep_right {
@@ -474,17 +648,13 @@ impl Product<'_> {
             }
             let left_mut = left_mode == MutType::mutable();
             let right_mut = right_mode == MutType::mutable();
-            if !(left_mut || right_mut) || left.ty == right.ty {
+            if !(left_mut || right_mut) {
                 continue;
             }
-            if !left.ty.is_constant() || !right.ty.is_constant() {
-                self.unresolved = true;
-                return None;
-            }
             let shared = match (left_mut, right_mut) {
-                (true, true) => false,
-                (true, false) => ground_subtype(left.ty, right.ty),
-                _ => ground_subtype(right.ty, left.ty),
+                (true, true) => self.same(left.ty, right.ty, Need::Optional)?,
+                (true, false) => self.subtype(left.ty, right.ty, Need::Optional)?,
+                _ => self.subtype(right.ty, left.ty, Need::Optional)?,
             };
             if !shared {
                 return Some(false);
@@ -574,10 +744,13 @@ impl Product<'_> {
                 let right_members = right.member_kinds().collect::<Vec<_>>();
                 let left_writable = left.mut_member.is_some();
                 let right_writable = right.mut_member.is_some();
-                let same_result = left.ret == right.ret;
                 left.ref_member =
                     self.member_bound(&left.ref_member, &right.ref_member, operation)?;
-                left.mut_member = if operation == BoundOperation::Join && !same_result {
+                left.mut_member = if operation == BoundOperation::Join
+                    && left_writable
+                    && right_writable
+                    && !self.same(left.ret, right.ret, Need::Optional)?
+                {
                     // Differently typed storage cannot share a writable view.
                     None
                 } else {
@@ -608,14 +781,14 @@ impl Product<'_> {
                         // A lower bound must retain every required mutable
                         // member, whose result storage type is fixed exactly.
                         let fixed = if left_writable { left.ret } else { right.ret };
-                        if !same_result && (!left.ret.is_constant() || !right.ret.is_constant()) {
-                            self.unresolved = true;
-                            return None;
-                        }
                         let compatible = if left_writable && right_writable {
-                            same_result
+                            self.same(left.ret, right.ret, Need::Required)?
                         } else {
-                            ground_subtype(fixed, if left_writable { right.ret } else { left.ret })
+                            self.subtype(
+                                fixed,
+                                if left_writable { right.ret } else { left.ret },
+                                Need::Required,
+                            )?
                         };
                         if !compatible {
                             return None;
@@ -646,6 +819,7 @@ impl Product<'_> {
     }
 }
 
+#[cfg(test)]
 fn ground_subtype(left: Type, right: Type) -> bool {
     let span = Location::new_synthesized();
     UnifiedTypeInference::default()

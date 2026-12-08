@@ -33,7 +33,8 @@ mod tests;
 
 pub(crate) use canonical::{
     alpha_canonicalize_dictionary_requirements, alpha_canonicalize_types,
-    alpha_canonicalize_types_with_instantiation, application_key,
+    alpha_canonicalize_types_with_counts, alpha_canonicalize_types_with_instantiation,
+    application_key,
 };
 pub(crate) use context_reduction::{
     DeclaredFieldUse, EvidencePlan, EvidencePlanSource, REDUCTION_WORK_LIMIT, ReductionLeaves,

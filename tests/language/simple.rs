@@ -9,7 +9,8 @@ use indoc::indoc;
 use crate::harness::RunMode;
 use crate::harness::{
     TestSession, bool, expected_array, float, get_array_property_value, get_property_value, int,
-    set_array_property_value, set_property_value, string, unit, variant_0, variant_t1, variant_tn,
+    set_array_property_value, set_property_value, signature, string, unit, variant_0, variant_t1,
+    variant_tn,
 };
 use ferlium::{
     compiler::error::{
@@ -3171,6 +3172,58 @@ fn never_callable_ascriptions_expose_the_expected_value_type() {
     ] {
         let source = format!("fn diverge() {{ loop {{}} }} fn one() -> int {{ 1 }} {body}");
         assert_val_eq!(TestSession::new().run(&source), int(1));
+    }
+}
+
+/// A callable expected both to take its argument by value and to take it mutably takes it by
+/// value, in any order, also when its result type is known only once types are published.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn callable_upper_bounds_with_different_argument_modes_meet_in_any_order() {
+    for uses in ["by_value(g);\nby_mut(g)", "by_mut(g);\nby_value(g)"] {
+        let src = format!(
+            "fn by_value<R>(g: (int) -> R) {{
+                ()
+            }}
+            fn by_mut<R>(g: (&mut int) -> R) {{
+                ()
+            }}
+            fn f(g) {{
+                {uses}
+            }}"
+        );
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "f"),
+            "fn f<A ! e₀>(g: (int) -> A ! e₀) -> ()"
+        );
+    }
+}
+
+/// A join of callables keeps a type parameter generic when the other side fixes the argument to a
+/// callable that never returns, as `never` is a subtype of every type, in either order.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn callable_joins_keep_a_parameter_generic_against_never() {
+    for [first, second] in [["set", "h"], ["h", "set"]] {
+        let src = format!(
+            "fn die() {{
+                loop {{}}
+            }}
+            fn set(g: &mut _) {{
+                g = die
+            }}
+            fn pick<T>(c: bool, h: (() -> T ! ()) -> () ! ()) {{
+                if c {{
+                    {first}
+                }} else {{
+                    {second}
+                }}
+            }}"
+        );
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "pick"),
+            "fn pick<T>(c: bool, h: (() -> T) -> ()) -> (&mut () -> never) -> ()"
+        );
     }
 }
 
