@@ -253,10 +253,12 @@ Value ascriptions check subtyping and expose the annotated value type; place asc
 exact equality so writes preserve storage identity. Mutable call arguments require the reverse
 compatibility check whenever the actual callee can write.
 
-Type variables are normalized through the unification table before comparing structure. Recursive
-types are compared with an active set of ordered type pairs and their relation; a comparison under
-subtyping cannot discharge one that requires equality. The active set tracks the current recursion
-path rather than caching successes across later variable bindings.
+Types are normalized before comparing structure: type variables through the unification table, and
+effect variables to what the effect solver holds them equal to. Effects made equal are then written
+alike, and a substituted type is a normalized one, so the two forms can be compared.
+Recursive types are compared with an active set of ordered type pairs and their relation; a
+comparison under subtyping cannot discharge one that requires equality. The active set tracks the
+current recursion path rather than caching successes across later variable bindings.
 
 ## Bounds and selection
 

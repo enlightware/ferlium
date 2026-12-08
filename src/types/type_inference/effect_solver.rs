@@ -1288,12 +1288,39 @@ impl EffectSolver {
         if self.publishing {
             return self.publication_view().roots[&root].clone();
         }
-        let representative = class.smallest.unwrap_or(root);
+        let representative = Self::representative(root, &class);
         let visible = class.lower.clone();
         match class.ceiling {
             Some(ceiling) if ceiling.row == visible => visible,
             _ => visible.union(&EffType::single_variable(representative)),
         }
+    }
+
+    /// `eff` as the solver knows it exactly at any time: resolved, with each class named by its
+    /// representative, whatever the order in which its variables were made equal. Rows that the
+    /// solver holds equal by a class, an alias or bounds that meet become the same row, and a
+    /// substituted row stays as it is. A row does not become its substituted one, which also
+    /// holds the lower bound of a variable that may still grow.
+    pub(super) fn normalize(&mut self, eff: &EffType) -> EffType {
+        let resolved = self.resolve(eff);
+        let mut normalized = resolved.primitive_effects();
+        for root in resolved.inner_vars() {
+            let class = self.class(root);
+            normalized.insert(Effect::Variable(Self::representative(root, &class)));
+        }
+        normalized
+    }
+
+    /// The variable that names the class of `root` in types: the smallest variable of the class.
+    /// A declared variable, whose class is itself alone, names itself.
+    fn representative(root: EffectVar, class: &EffectClass) -> EffectVar {
+        class.smallest.unwrap_or(root)
+    }
+
+    /// Whether [`Self::normalize`] changes `var`.
+    pub(super) fn effect_var_affects_normalization(&mut self, var: EffectVar) -> bool {
+        let row = EffType::single_variable(var);
+        self.normalize(&row) != row
     }
 
     pub(super) fn effect_var_affects_substitution(&mut self, var: EffectVar) -> bool {

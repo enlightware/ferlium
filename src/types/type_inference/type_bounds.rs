@@ -36,7 +36,7 @@ pub(super) struct TypeBound {
 #[derive(Clone, Debug, Default)]
 pub(super) struct TypeBounds {
     graph: Rc<BoundGraph>,
-    normalized_at: Option<(Revision, Revision)>,
+    normalized_at: Option<(Revision, Revision, Revision)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,7 +72,7 @@ impl TypeBounds {
     /// Skip unchanged inputs; `None` means skipped, `Some` reports graph changes.
     pub fn normalize_if_changed(
         &mut self,
-        revision: (Revision, Revision),
+        revision: (Revision, Revision, Revision),
         normalize: impl FnMut(Type) -> Type,
     ) -> Option<bool> {
         if self.normalized_at == Some(revision) {
@@ -280,7 +280,7 @@ mod tests {
         let relation = edge(variable(0), variable(1));
         bounds.insert(relation);
         let first = Revision::default();
-        bounds.normalize_if_changed((first, first), |ty| ty);
+        bounds.normalize_if_changed((first, first, first), |ty| ty);
         let mut snapshot = bounds.clone();
         assert!(Rc::ptr_eq(&bounds.graph, &snapshot.graph));
 
@@ -294,20 +294,20 @@ mod tests {
         let mut next = first;
         next.advance();
         assert_eq!(
-            bounds.normalize_if_changed((next, first), |ty| ty),
+            bounds.normalize_if_changed((next, first, first), |ty| ty),
             Some(false)
         );
         assert!(Rc::ptr_eq(&bounds.graph, &snapshot.graph));
         assert_eq!(
-            bounds.normalize_if_changed((next, first), |_| panic!("current stamp")),
+            bounds.normalize_if_changed((next, first, first), |_| panic!("current stamp")),
             None
         );
         assert_eq!(
-            snapshot.normalize_if_changed((first, first), |_| panic!("snapshot stamp")),
+            snapshot.normalize_if_changed((first, first, first), |_| panic!("snapshot stamp")),
             None
         );
         assert_eq!(
-            snapshot.normalize_if_changed((next, first), |ty| ty),
+            snapshot.normalize_if_changed((next, first, first), |ty| ty),
             Some(false)
         );
         assert!(Rc::ptr_eq(&bounds.graph, &snapshot.graph));
@@ -370,22 +370,27 @@ mod tests {
         let mut next = first;
         next.advance();
         assert_eq!(
-            bounds.normalize_if_changed((first, first), |ty| ty),
+            bounds.normalize_if_changed((first, first, first), |ty| ty),
             Some(false)
         );
         assert_eq!(
-            bounds.normalize_if_changed((first, first), |_| panic!("unchanged")),
+            bounds.normalize_if_changed((first, first, first), |_| panic!("unchanged")),
             None
         );
         bounds.insert(edge(variable(1), int_type()));
         let mut visits = 0;
-        bounds.normalize_if_changed((first, first), |ty| {
+        bounds.normalize_if_changed((first, first, first), |ty| {
             visits += 1;
             ty
         });
         assert!(visits > 0);
-        // Mutability alone must invalidate, as must ordinary type equalities.
-        for revision in [(first, next), (next, next)] {
+        // Mutability alone must invalidate, as must ordinary type equalities and what is known
+        // of effects.
+        for revision in [
+            (first, next, first),
+            (next, next, first),
+            (next, next, next),
+        ] {
             visits = 0;
             bounds.normalize_if_changed(revision, |ty| {
                 visits += 1;

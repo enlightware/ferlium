@@ -3227,6 +3227,107 @@ fn callable_joins_keep_a_parameter_generic_against_never() {
     }
 }
 
+/// Effects that inference makes equal are named alike wherever a type is compared, whichever was
+/// made equal to which: what stands beside callables of one effect is solved as without them,
+/// and so is a requirement that a written one answers.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn equal_effects_are_named_alike_in_either_order() {
+    let make = "fn make<! E>(f: () -> int ! E) -> [() -> int ! E] { [f] }\n";
+    let first = "fn first<A ! e₀>(x: A, f: () -> int ! e₀, c: bool) -> A where A: Value";
+    for body in [
+        "let v = [a, b];",
+        "let v = [b, a];",
+        "let mut v = a; v = b;",
+        "let mut v = b; v = a;",
+        "let v = if c { a } else { b };",
+        "let v = if c { b } else { a };",
+    ] {
+        let src = format!(
+            "{make}fn first(x, f: () -> int, c: bool) {{ let a = make(f); let b = make(f); {body} let p = (x, 1, v); p.0 }}"
+        );
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "first"),
+            first,
+            "{body}"
+        );
+    }
+    let traits = "trait Chk<Self> { fn chk(x: Self) -> int; }
+        trait Src<Self |-> Out> where Out: Chk { fn get(x: Self) -> Out; }\n";
+    for elements in ["g, k, a", "k, g, a", "a, k, g"] {
+        let src = format!(
+            "{traits}fn f<T>(x: T, g: [() -> int], k: [() -> int]) -> int where T: Src<Out = _> {{ let a = get(x); let v = [{elements}]; chk(a) }}"
+        );
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "f"),
+            "fn f<T ! e₀>(x: T, g: [() -> int ! e₀], k: [() -> int ! e₀]) -> int where T: Src <Out = [() -> int ! e₀]>",
+            "{elements}"
+        );
+    }
+}
+
+/// Callables within an array have one type, as an array has one element type. So a callable
+/// over such an array that is used twice, or chosen between two, has the type of an annotated
+/// one; two declared effects stay distinct.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn callables_within_an_array_have_one_effect_in_every_use() {
+    for (param, inferred) in [
+        ("([() -> int ! E]) -> ()", "([() -> int ! e₀]) -> () ! e₁"),
+        (
+            "(&mut [() -> int ! E]) -> ()",
+            "(&mut [() -> int ! e₀]) -> () ! e₁",
+        ),
+        ("() -> [() -> int ! E]", "() -> [() -> int ! e₀] ! e₁"),
+    ] {
+        let src = format!(
+            "fn u<! E>(t: {param}) {{
+                ()
+            }}
+            fn f(t) {{
+                u(t);
+                u(t)
+            }}"
+        );
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "f"),
+            format!("fn f<! e₀, e₁>(t: {inferred}) -> ()"),
+            "{src}"
+        );
+    }
+    let pick = |generics: &str, a: &str, b: &str| {
+        format!(
+            "fn pick{generics}(c: bool, a: {a}, b: {b}) {{
+                if c {{
+                    a
+                }} else {{
+                    b
+                }}
+            }}"
+        )
+    };
+    for (param, inferred) in [
+        ("() -> [() -> int]", "() -> [() -> int ! e₀]"),
+        ("([() -> int]) -> ()", "([() -> int ! e₀]) -> ()"),
+    ] {
+        let src = pick("", param, param);
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "pick"),
+            format!(
+                "fn pick<! e₀, e₁, e₂>(c: bool, a: {inferred} ! e₁, b: {inferred} ! e₂) \
+                 -> {inferred} ! (e₁, e₂)"
+            ),
+            "{src}"
+        );
+    }
+    let src = pick("<! E, F>", "() -> [() -> int ! E]", "() -> [() -> int ! F]");
+    let error = TestSession::new().fail_compilation(&src);
+    assert!(
+        format!("{error:?}").contains("InvalidEffectInclusion"),
+        "{error:?}"
+    );
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn callable_joins_can_infer_uninhabited_arguments() {

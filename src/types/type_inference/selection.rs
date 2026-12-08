@@ -123,6 +123,7 @@ impl UnifiedTypeInference {
             let revision = (
                 self.ty_unification_table.revision(),
                 self.mut_unification_table.revision(),
+                self.effects.substitution_revision(),
             );
             // Normalization stops the inference at its first error, which is kept here.
             let mut error = None;
@@ -730,14 +731,30 @@ impl UnifiedTypeInference {
         Ok(())
     }
 
-    /// The join or meet of `bounds`; `publishing` tells that types are being published, see
-    /// [`selected_bound`].
+    /// The join or meet of `bounds`, taken as inference knows their types now: a choice made
+    /// since they were collected may have told more about them. `publishing` tells that types are
+    /// being published, see [`selected_bound`].
     fn reduce_bounds(
         &mut self,
         bounds: &[TypeBound],
         operation: BoundOperation,
         publishing: bool,
     ) -> Result<Reduced, InternalCompilationError> {
+        let bounds = &bounds
+            .iter()
+            .map(|bound| {
+                Ok(match operation {
+                    BoundOperation::Join => TypeBound {
+                        lower: self.normalize_type(bound.lower)?,
+                        ..*bound
+                    },
+                    BoundOperation::Meet => TypeBound {
+                        upper: self.normalize_type(bound.upper)?,
+                        ..*bound
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, InternalCompilationError>>()?;
         if bounds.len() < 2
             || bounds.iter().all(|bound| match operation {
                 BoundOperation::Join => bound.lower.is_constant(),
@@ -1138,25 +1155,10 @@ impl UnifiedTypeInference {
                             upper[0].upper_span,
                         )?;
                     }
-                    let normalized = upper
-                        .iter()
-                        .map(|bound| {
-                            Ok(TypeBound {
-                                upper: self.normalize_type(bound.upper)?,
-                                ..*bound
-                            })
-                        })
-                        .collect::<Result<Vec<_>, InternalCompilationError>>()?;
                     if let Reduced::Bound(candidate, required) =
-                        self.reduce_bounds(&normalized, BoundOperation::Meet, final_publication)?
+                        self.reduce_bounds(upper, BoundOperation::Meet, final_publication)?
                     {
-                        self.adopt_bound(
-                            root,
-                            candidate,
-                            &required,
-                            &normalized,
-                            BoundOperation::Meet,
-                        )?;
+                        self.adopt_bound(root, candidate, &required, upper, BoundOperation::Meet)?;
                         progress = true;
                     }
                 }

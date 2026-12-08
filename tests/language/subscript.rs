@@ -3833,6 +3833,19 @@ fn a_required_equality_keeps_a_mutable_argument_of_the_same_type() {
             "type Q<T> = ((&mut T) -> () ! (), subscript(int) -> T mut ! ());",
             "fn f<! e₀>(t: ((&mut () -> int ! e₀) -> (), subscript(int) -> (() -> int ! e₀) mut)) -> ()",
         ),
+        // Within a named type, callbacks are equal whether or not the result requires it.
+        (
+            "type Q<T> = subscript(&mut [T]) -> [T] mut ! ();",
+            "fn f<! e₀>(t: subscript(&mut [() -> int ! e₀]) -> [() -> int ! e₀] mut) -> ()",
+        ),
+        (
+            "struct Box<T> { v: T }\ntype Q<T> = subscript(&mut Box<T>) -> Box<T> mut ! ();",
+            "fn f<! e₀>(t: subscript(&mut Box<() -> int ! e₀>) -> Box<() -> int ! e₀> mut) -> ()",
+        ),
+        (
+            "type Q<T> = subscript(&mut [T]) -> int mut ! ();",
+            "fn f<! e₀>(t: subscript(&mut [() -> int ! e₀]) -> int mut) -> ()",
+        ),
     ];
     for (ty, expected) in cases {
         let src = formatdoc! { "
@@ -3847,6 +3860,35 @@ fn a_required_equality_keeps_a_mutable_argument_of_the_same_type() {
             "{src}"
         );
     }
+}
+
+/// A subscript over an array of callbacks that is used twice without an annotation reads and
+/// writes the array as an annotated one does.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_subscript_over_an_array_of_callbacks_used_twice_writes_the_array() {
+    let source = indoc! { "
+        subscript whole<T>(a: &mut [T]) -> [T] {
+            ref {
+                a
+            }
+            mut {
+                a
+            }
+        }
+        type Q<T> = subscript(&mut [T]) -> [T] ref ! () mut ! ();
+        fn u<! E>(t: Q<(() -> int ! E)>, a: &mut [() -> int ! E], f: () -> int ! E) -> int {
+            a->[t] = [f];
+            (a->[t][0])()
+        }
+        fn f(t, a, g) {
+            u(t, a, g) + u(t, a, g)
+        }
+        let mut a = [|| 1, || 2];
+        let r = f(whole, a, || 7);
+        r + (a[0])()
+    " };
+    assert_val_eq!(run_experimental_subscript_source(source), int(21));
 }
 
 /// A choice whose one part requires equal callback types keeps, in another part, the writable

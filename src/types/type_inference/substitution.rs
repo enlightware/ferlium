@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{tables::Revision, unify::UnifiedTypeInference};
+use super::{effect_solver::EffectSolver, tables::Revision, unify::UnifiedTypeInference};
 use crate::{
     FxHashMap,
     compiler::error::InternalCompilationError,
@@ -231,12 +231,15 @@ impl UnifiedTypeInference {
         }
     }
 
-    /// Sharper `affects_type` predicate shared by `SubstituteTypes` and
-    /// `NormalizeTypes`: returns `true` iff substituting `ty` against the
-    /// current unification tables would change anything. A free variable can
-    /// only induce a change if it has either been bound to a value or
-    /// unified with a different root variable.
-    fn substitution_affects_type(&mut self, ty: Type) -> bool {
+    /// Sharper `affects_type` predicate shared by `SubstituteTypes` and `NormalizeTypes`: whether
+    /// substituting `ty` would change anything. A free type or mode variable can only induce a
+    /// change if it has either been bound to a value or unified with a different root variable;
+    /// `effect_affects` tells whether an effect variable does, as each substitution replaces it.
+    fn variables_affect_type(
+        &mut self,
+        ty: Type,
+        effect_affects: fn(&mut EffectSolver, EffectVar) -> bool,
+    ) -> bool {
         let summary = ty.summary();
         if summary.free_ty_vars.is_empty()
             && summary.free_mut_vars.is_empty()
@@ -259,7 +262,7 @@ impl UnifiedTypeInference {
             }
         }
         for var in summary.free_eff_vars.iter() {
-            if self.effects.effect_var_affects_substitution(var) {
+            if effect_affects(&mut self.effects, var) {
                 return true;
             }
         }
@@ -571,7 +574,8 @@ impl TypeSubstituer for SubstituteTypes<'_> {
     }
 
     fn affects_type(&mut self, ty: Type) -> bool {
-        self.ty_inf.substitution_affects_type(ty)
+        self.ty_inf
+            .variables_affect_type(ty, EffectSolver::effect_var_affects_substitution)
     }
 
     /// Substitute the effect type by flattening the effect variables.
@@ -587,7 +591,10 @@ impl TypeSubstituer for SubstituteTypes<'_> {
     }
 }
 
-/// Normalization phase
+/// Normalization, which writes a type as inference knows it at any time: type and mode variables
+/// as the unification tables hold them, and effects as the solver knows them exactly, see
+/// [`EffectSolver::normalize`]. So effects that are made equal are written alike, and a
+/// substituted type is a normalized one.
 struct NormalizeTypes<'a>(&'a mut UnifiedTypeInference);
 impl TypeSubstituer for NormalizeTypes<'_> {
     fn substitute_type(&mut self, ty: Type) -> Type {
@@ -599,11 +606,12 @@ impl TypeSubstituer for NormalizeTypes<'_> {
     }
 
     fn substitute_effect_type(&mut self, eff_ty: &EffType) -> EffType {
-        eff_ty.clone()
+        self.0.effects.normalize(eff_ty)
     }
 
     fn affects_type(&mut self, ty: Type) -> bool {
-        self.0.substitution_affects_type(ty)
+        self.0
+            .variables_affect_type(ty, EffectSolver::effect_var_affects_normalization)
     }
 }
 
@@ -724,6 +732,124 @@ mod tests {
         inference.effects.finalize().unwrap();
         inference.normalize_remaining_constraints().unwrap();
         assert_eq!(inference.remaining_constraints(), &[constraint(ceiling)]);
+    }
+
+    /// Normalizing writes each effect as the solver knows it, so types that it knows to be equal
+    /// become one type; a variable that is only bounded stays as it is written.
+    #[test]
+    fn normalization_writes_equal_effects_as_one() {
+        use crate::{
+            std::math::int_type,
+            types::{
+                effects::{PrimitiveEffect, effect},
+                r#type::Type,
+            },
+        };
+        let mut inference = UnifiedTypeInference::default();
+        let span = Location::new_synthesized();
+        let [a, b, c, d] = [(); 4].map(|_| EffType::single_variable(inference.fresh_effect_var()));
+        let declared = EffType::single_variable(inference.fresh_rigid_effect_var());
+        let callable =
+            |effects: &EffType| Type::function_by_val_with_effects([], int_type(), effects.clone());
+        inference
+            .add_effect_inclusion(&effect(PrimitiveEffect::Read), span, &a, span)
+            .unwrap();
+        assert_eq!(
+            inference.normalize_type(callable(&a)).unwrap(),
+            callable(&a)
+        );
+
+        inference.unify_same_effect(&a, span, &b, span).unwrap();
+        assert_eq!(
+            inference.normalize_type(callable(&a)).unwrap(),
+            inference.normalize_type(callable(&b)).unwrap()
+        );
+        inference
+            .unify_same_effect(&c, span, &declared, span)
+            .unwrap();
+        assert_eq!(
+            inference.normalize_type(callable(&c)).unwrap(),
+            callable(&declared)
+        );
+
+        // What a failed speculation learned is forgotten.
+        let snapshot = inference.snapshot();
+        inference
+            .unify_same_effect(&d, span, &declared, span)
+            .unwrap();
+        assert_eq!(
+            inference.normalize_type(callable(&d)).unwrap(),
+            callable(&declared)
+        );
+        inference.rollback_to(snapshot);
+        assert_eq!(
+            inference.normalize_type(callable(&d)).unwrap(),
+            callable(&d)
+        );
+    }
+
+    /// A normalized type names a class of effects as a substituted one does, whichever variable
+    /// was made equal to which, so a substituted type is a normalized one: both forms compare.
+    #[test]
+    fn a_substituted_type_is_a_normalized_one() {
+        use crate::{
+            std::math::int_type,
+            types::{
+                effects::{PrimitiveEffect, effect},
+                r#type::Type,
+            },
+        };
+        let mut inference = UnifiedTypeInference::default();
+        let span = Location::new_synthesized();
+        let [a, b, c, d, bounded, pinned, below, above] =
+            [(); 8].map(|_| EffType::single_variable(inference.fresh_effect_var()));
+        let declared = EffType::single_variable(inference.fresh_rigid_effect_var());
+        let read = effect(PrimitiveEffect::Read);
+        let callable =
+            |effects: &EffType| Type::function_by_val_with_effects([], int_type(), effects.clone());
+        // The class is named alike in both orders.
+        inference.unify_same_effect(&a, span, &b, span).unwrap();
+        inference.unify_same_effect(&d, span, &c, span).unwrap();
+        for (one, other) in [(&a, &b), (&c, &d)] {
+            assert_eq!(
+                inference.normalize_type(callable(one)).unwrap(),
+                callable(one)
+            );
+            assert_eq!(
+                inference.normalize_type(callable(other)).unwrap(),
+                callable(one)
+            );
+        }
+        // A lower bound, bounds that meet, a declared variable and an inclusion between two.
+        inference
+            .add_effect_inclusion(&read, span, &bounded, span)
+            .unwrap();
+        inference
+            .add_effect_inclusion(&read, span, &pinned, span)
+            .unwrap();
+        inference
+            .add_effect_inclusion(&pinned, span, &read, span)
+            .unwrap();
+        inference
+            .add_effect_inclusion(&declared, span, &b, span)
+            .unwrap();
+        inference
+            .add_effect_inclusion(&below, span, &above, span)
+            .unwrap();
+        assert_eq!(
+            inference.normalize_type(callable(&pinned)).unwrap(),
+            callable(&read)
+        );
+        let rows = [&a, &b, &c, &d, &bounded, &pinned, &below, &above, &declared];
+        let assert_substituted_types_are_normalized = |inference: &mut UnifiedTypeInference| {
+            for row in rows {
+                let substituted = inference.substitute_in_type(callable(row)).unwrap();
+                assert_eq!(inference.normalize_type(substituted).unwrap(), substituted);
+            }
+        };
+        assert_substituted_types_are_normalized(&mut inference);
+        inference.finalize_effects().unwrap();
+        assert_substituted_types_are_normalized(&mut inference);
     }
 
     #[test]
