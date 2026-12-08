@@ -4851,3 +4851,43 @@ fn pure(k: () -> int ! ()) -> int { k() }\n";
         TestSession::new().fail_compilation(&format!("{src}pure(|| b(P, || idiv(1, 1), 0))"));
     }
 }
+
+/// Each effect that a function type of an annotation leaves unwritten is inferred on its own,
+/// and is one effect wherever a type alias repeats the function type.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn each_unwritten_effect_of_an_annotation_is_one_effect() {
+    for (src, expected) in [
+        (
+            "fn f(a: (() -> int, () -> int)) { a }",
+            "fn f<! e₀, e₁>(a: (() -> int ! e₀, () -> int ! e₁)) -> (() -> int ! e₀, () -> int ! e₁)",
+        ),
+        (
+            "type Pair<T> = (T, T);\nfn f(a: Pair<() -> int>) { a }",
+            "fn f<! e₀>(a: Pair<() -> int ! e₀>) -> Pair<() -> int ! e₀>",
+        ),
+        (
+            "fn pure(g: () -> int ! ()) { g() }\nfn f(p: (() -> int, () -> int)) { pure(p.0) + (p.1)() }",
+            "fn f<! e₀>(p: (() -> int, () -> int ! e₀)) -> int ! e₀",
+        ),
+    ] {
+        assert_eq!(signature(&mut TestSession::new(), src, "f"), expected);
+    }
+    let mut session = TestSession::new();
+    let result = session.run(indoc! { "
+        fn pure(g: () -> int ! ()) {
+            g()
+        }
+        let a: (() -> int, () -> int) = (|| 1, || idiv(4, 2));
+        pure(a.0) + (a.1)()
+    " });
+    assert_val_eq!(result, int(3));
+    session.fail_compilation(indoc! { "
+        type Pair<T> = (T, T);
+        fn pure(g: () -> int ! ()) {
+            g()
+        }
+        let a: Pair<() -> int> = (|| 1, || idiv(4, 2));
+        pure(a.0)
+    " });
+}

@@ -3458,6 +3458,25 @@ fn the_uses_of_a_subscript_parameter_without_a_type_add_up_whatever_their_order(
     }
 }
 
+/// In an annotation, the effect that `ref mut` leaves unwritten is one effect of both members, and
+/// each subscript type has its own.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn the_unwritten_effect_of_ref_mut_is_one_effect() {
+    for (src, expected) in [
+        (
+            "fn f(s: subscript(int) -> int ref mut) { s }",
+            "fn f<! e₀>(s: subscript(int) -> int ref mut ! e₀) -> (subscript(int) -> int ref mut ! e₀)",
+        ),
+        (
+            "fn f(s: (subscript(int) -> int ref mut, subscript(int) -> int ref mut)) { s }",
+            "fn f<! e₀, e₁>(s: (subscript(int) -> int ref mut ! e₀, subscript(int) -> int ref mut ! e₁)) -> (subscript(int) -> int ref mut ! e₀, subscript(int) -> int ref mut ! e₁)",
+        ),
+    ] {
+        assert_eq!(signature(&mut experimental_session(), src, "f"), expected);
+    }
+}
+
 /// A value that is one of two subscripts with different members has the members that both have,
 /// also when the types of their arguments and results are known only once types are published.
 #[test]

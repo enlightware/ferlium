@@ -1711,9 +1711,8 @@ impl PModuleFunction {
             .ret_ty
             .map(|(ty, span)| {
                 Ok((
-                    ty.desugar_with_ty_and_eff_params(
+                    ty.desugar_annotation(
                         span,
-                        false,
                         env,
                         &generic_ty_params,
                         Some(&generic_eff_params),
@@ -1806,9 +1805,8 @@ impl ast::PSubscriptDefinition {
             .ret_ty
             .map(|(ret_ty, span)| {
                 Ok((
-                    ret_ty.desugar_with_ty_and_eff_params(
+                    ret_ty.desugar_annotation(
                         span,
-                        false,
                         env,
                         &generic_ty_params,
                         Some(&generic_eff_params),
@@ -1883,9 +1881,8 @@ impl ast::PSubscriptDefinition {
                     .projection_receiver
                     .map(|(ty, span)| {
                         Ok((
-                            ty.desugar_with_ty_and_eff_params(
+                            ty.desugar_annotation(
                                 span,
-                                false,
                                 env,
                                 &generic_ty_params,
                                 Some(&generic_eff_params),

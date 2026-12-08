@@ -437,9 +437,10 @@ fn generic_types() {
         session.resolve_holed_type("(int, _)").unwrap(),
         tuple_type([int_type(), Type::variable_id(0)])
     );
+    // Each hole is a variable of its own.
     assert_eq!(
         session.resolve_holed_type("(_, _)").unwrap(),
-        tuple_type([Type::variable_id(0), Type::variable_id(0)])
+        tuple_type([Type::variable_id(0), Type::variable_id(1)])
     );
     assert_eq!(
         session
@@ -447,10 +448,54 @@ fn generic_types() {
             .unwrap(),
         Type::function_type(FnType::new_mut_resolved(
             [(array_type(Type::variable_id(0)), true), (int_type(), true)],
-            Type::variable_id(0),
+            Type::variable_id(1),
             EffType::single_variable_id(0)
         ))
     );
+}
+
+/// Each `_` of a written type is inferred on its own, and is one type wherever an alias repeats
+/// it: in a `let`, an ascription, and the parameters and the result of a function.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn each_hole_of_a_written_type_is_one_type() {
+    let mut session = TestSession::new();
+    let result = session.run(indoc! { r#"
+        type Pair<T> = (T, T);
+        type Keyed<K, V> = (K, V, K);
+        fn first(p: ([_], [_])) -> ([_], [_]) {
+            p
+        }
+        fn same(p: Pair<[_]>) -> Pair<_> {
+            (p.0[0], p.1[0])
+        }
+        let a: ([_], [_]) = ([1], ["a"]);
+        let b: Pair<_> = (2, 3);
+        let c: Keyed<_, _> = (4, "b", 5);
+        let d = first(([6], ["c"]));
+        (a.0[0], a.1[0], b.0 + b.1, c.0 + c.2, c.1, (([7], ["d"]): ([_], [_])).0[0], d.0[0], same(([8], [9])).1)
+    "# });
+    assert_val_eq!(
+        result,
+        tuple!(
+            int(1),
+            string("a"),
+            int(5),
+            int(9),
+            string("b"),
+            int(7),
+            int(6),
+            int(9)
+        ),
+    );
+    for src in [
+        "type Pair<T> = (T, T); let a: Pair<_> = (1, \"a\"); a",
+        "type Pair<T> = (T, T); fn f(a: Pair<_>) { a } f((1, \"a\"))",
+        "type Pair<T> = (T, T); ((1, \"a\"): Pair<_>)",
+        "type Keyed<K, V> = (K, V, K); let a: Keyed<_, _> = (1, \"a\", \"b\"); a",
+    ] {
+        session.fail_compilation(src);
+    }
 }
 
 #[test]

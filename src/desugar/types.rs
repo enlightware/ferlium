@@ -283,7 +283,8 @@ impl<'a, 'm> RecursiveTypeBuilder<'a, 'm> {
             &subscript_type.ret,
             desugar_subscript_arg,
         )?;
-        desugar_subscript_members(subscript_type, args, ret, None)
+        let mut holes = Holes::new(&self.generic_ty_params);
+        desugar_subscript_members(subscript_type, args, ret, None, &mut holes)
     }
 
     /// Desugar the argument and return types of a function or subscript type, each argument
@@ -447,6 +448,8 @@ fn desugar_type_constraint(
     };
     record_module_use(module_id, modules_used);
     let trait_def = env.trait_def(trait_id);
+    // The types of a requirement are instantiated together.
+    let mut holes = Holes::new(generic_ty_params);
 
     let has_named_inputs = constraint
         .input_types
@@ -477,12 +480,13 @@ fn desugar_type_constraint(
             .input_types
             .iter()
             .map(|input| {
-                input.ty.0.desugar_with_ty_and_eff_params(
+                input.ty.0.desugar_in(
                     input.ty.1,
                     false,
                     env,
                     generic_ty_params,
                     generic_eff_params,
+                    &mut holes,
                     modules_used,
                 )
             })
@@ -502,12 +506,13 @@ fn desugar_type_constraint(
                 };
                 Ok((
                     name,
-                    input.ty.0.desugar_with_ty_and_eff_params(
+                    input.ty.0.desugar_in(
                         input.ty.1,
                         false,
                         env,
                         generic_ty_params,
                         generic_eff_params,
+                        &mut holes,
                         modules_used,
                     )?,
                 ))
@@ -533,12 +538,13 @@ fn desugar_type_constraint(
                 }
                 Ok((
                     output.name,
-                    output.ty.0.desugar_with_ty_and_eff_params(
+                    output.ty.0.desugar_in(
                         output.ty.1,
                         false,
                         env,
                         generic_ty_params,
                         generic_eff_params,
+                        &mut holes,
                         modules_used,
                     )?,
                 ))
@@ -786,14 +792,16 @@ impl ast::PFnType {
         generic_ty_params: &GenericTyParams,
         modules_used: &mut FxHashSet<ModuleId>,
     ) -> Result<FnType, InternalCompilationError> {
-        self.desugar_with_ty_and_eff_params(env, generic_ty_params, None, modules_used)
+        let mut holes = Holes::new(generic_ty_params);
+        self.desugar_in(env, generic_ty_params, None, &mut holes, modules_used)
     }
 
-    fn desugar_with_ty_and_eff_params(
+    fn desugar_in(
         &self,
         env: &ModuleEnv<'_>,
         generic_ty_params: &GenericTyParams,
         generic_eff_params: Option<&GenericEffParams>,
+        holes: &mut Holes,
         modules_used: &mut FxHashSet<ModuleId>,
     ) -> Result<FnType, InternalCompilationError> {
         let (args, ret) = desugar_signature_with_ty_and_eff_params(
@@ -802,20 +810,22 @@ impl ast::PFnType {
             env,
             generic_ty_params,
             generic_eff_params,
+            holes,
             modules_used,
             desugar_fn_arg,
         )?;
-        let effects = desugar_fn_effects(&self.effects, generic_eff_params)?;
+        let effects = holes.effects(&self.effects, generic_eff_params)?;
         Ok(FnType::new(args, ret, effects))
     }
 }
 
 impl ast::PSubscriptType {
-    fn desugar_with_ty_and_eff_params(
+    fn desugar_in(
         &self,
         env: &ModuleEnv<'_>,
         generic_ty_params: &GenericTyParams,
         generic_eff_params: Option<&GenericEffParams>,
+        holes: &mut Holes,
         modules_used: &mut FxHashSet<ModuleId>,
     ) -> Result<SubscriptType, InternalCompilationError> {
         let (args, ret) = desugar_signature_with_ty_and_eff_params(
@@ -824,44 +834,49 @@ impl ast::PSubscriptType {
             env,
             generic_ty_params,
             generic_eff_params,
+            holes,
             modules_used,
             desugar_subscript_arg,
         )?;
-        desugar_subscript_members(self, args, ret, generic_eff_params)
+        desugar_subscript_members(self, args, ret, generic_eff_params, holes)
     }
 }
 
 /// Desugar the argument and return types of a function or subscript type, each argument with
 /// `arg`.
+#[allow(clippy::too_many_arguments)]
 fn desugar_signature_with_ty_and_eff_params<A>(
     args: &[ast::PFnArgType],
     ret: &ast::TypeSpan<Parsed>,
     env: &ModuleEnv<'_>,
     generic_ty_params: &GenericTyParams,
     generic_eff_params: Option<&GenericEffParams>,
+    holes: &mut Holes,
     modules_used: &mut FxHashSet<ModuleId>,
     arg: impl Fn(Type, Option<ast::PMutType>) -> A,
 ) -> Result<(Vec<A>, Type), InternalCompilationError> {
     let args = args
         .iter()
         .map(|written| {
-            let ty = written.ty.0.desugar_with_ty_and_eff_params(
+            let ty = written.ty.0.desugar_in(
                 written.ty.1,
                 false,
                 env,
                 generic_ty_params,
                 generic_eff_params,
+                holes,
                 modules_used,
             )?;
             Ok(arg(ty, written.mut_ty))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let ret = ret.0.desugar_with_ty_and_eff_params(
+    let ret = ret.0.desugar_in(
         ret.1,
         false,
         env,
         generic_ty_params,
         generic_eff_params,
+        holes,
         modules_used,
     )?;
     Ok((args, ret))
@@ -902,24 +917,29 @@ fn desugar_subscript_members(
     args: Vec<SubscriptArgType>,
     ret: Type,
     generic_eff_params: Option<&GenericEffParams>,
+    holes: &mut Holes,
 ) -> Result<SubscriptType, InternalCompilationError> {
-    let member = |effects: &Option<PFnEffects>| {
-        effects
-            .as_ref()
-            .map(|effects| {
-                Ok(SubscriptMemberType::new(
-                    desugar_fn_effects(effects, generic_eff_params)?,
-                    SubscriptResultConvention::YieldedOnce,
-                ))
-            })
-            .transpose()
+    let mut effects = |effects| holes.effects(effects, generic_eff_params);
+    let member =
+        |effects| SubscriptMemberType::new(effects, SubscriptResultConvention::YieldedOnce);
+    let (ref_member, mut_member) = match &subscript_type.members {
+        // Written once, the effects are one for both members.
+        ast::PSubscriptTypeMembers::Shared(mode, shared) => {
+            let shared = effects(shared)?;
+            (
+                mode.ref_member.then(|| member(shared.clone())),
+                mode.mut_member.then(|| member(shared)),
+            )
+        }
+        ast::PSubscriptTypeMembers::Separate {
+            ref_member,
+            mut_member,
+        } => (
+            Some(member(effects(ref_member)?)),
+            Some(member(effects(mut_member)?)),
+        ),
     };
-    Ok(SubscriptType::new(
-        args,
-        ret,
-        member(&subscript_type.ref_member)?,
-        member(&subscript_type.mut_member)?,
-    ))
+    Ok(SubscriptType::new(args, ret, ref_member, mut_member))
 }
 
 impl ast::PType {
@@ -961,15 +981,62 @@ impl ast::PType {
         generic_eff_params: Option<&GenericEffParams>,
         modules_used: &mut FxHashSet<ModuleId>,
     ) -> Result<Type, InternalCompilationError> {
+        let mut holes = Holes::new(generic_ty_params);
+        self.desugar_in(
+            span,
+            in_ty_def,
+            env,
+            generic_ty_params,
+            generic_eff_params,
+            &mut holes,
+            modules_used,
+        )
+    }
+
+    /// Desugars the type of an annotation: of a value, or of a parameter or the result of a
+    /// function or a subscript. Its holes are inferred, each on its own.
+    pub(crate) fn desugar_annotation(
+        &self,
+        span: Location,
+        env: &ModuleEnv<'_>,
+        generic_ty_params: &GenericTyParams,
+        generic_eff_params: Option<&GenericEffParams>,
+        modules_used: &mut FxHashSet<ModuleId>,
+    ) -> Result<Type, InternalCompilationError> {
+        let mut holes = Holes::of_annotation(generic_ty_params);
+        self.desugar_in(
+            span,
+            false,
+            env,
+            generic_ty_params,
+            generic_eff_params,
+            &mut holes,
+            modules_used,
+        )
+    }
+
+    /// Desugars a type whose holes `holes` numbers, with those of the types that are
+    /// instantiated together with it.
+    #[allow(clippy::too_many_arguments)]
+    fn desugar_in(
+        &self,
+        span: Location,
+        in_ty_def: bool,
+        env: &ModuleEnv<'_>,
+        generic_ty_params: &GenericTyParams,
+        generic_eff_params: Option<&GenericEffParams>,
+        holes: &mut Holes,
+        modules_used: &mut FxHashSet<ModuleId>,
+    ) -> Result<Type, InternalCompilationError> {
         use ast::PType::*;
         let ty = match self {
             Never => Type::never(),
             Unit => Type::unit(),
             Resolved(ty) => *ty,
-            // `_` desugars to a source variable above all in-scope generics so it
-            // never aliases a named generic parameter; it is replaced by a fresh
-            // variable during type inference.
-            Infer => Type::variable_id(next_free_generic_ty_var(generic_ty_params)),
+            // `_` desugars to a source variable of its own above all in-scope generics, so it
+            // never aliases a named generic parameter; type inference replaces it by a fresh
+            // variable.
+            Infer => holes.ty(),
             Path(path) => {
                 if let [(name, _)] = &path.segments[..]
                     && let Some(ty_var) = generic_ty_params.get(name)
@@ -1003,6 +1070,7 @@ impl ast::PType {
                         env,
                         generic_ty_params,
                         generic_eff_params,
+                        holes,
                         modules_used,
                     )?;
                     let desugared_effect_args =
@@ -1058,12 +1126,13 @@ impl ast::PType {
                                 seen.insert(name, *name_span);
                                 Ok((
                                     *name,
-                                    ty.desugar_with_ty_and_eff_params(
+                                    ty.desugar_in(
                                         *ty_span,
                                         false,
                                         env,
                                         generic_ty_params,
                                         generic_eff_params,
+                                        holes,
                                         modules_used,
                                     )?,
                                 ))
@@ -1076,12 +1145,13 @@ impl ast::PType {
                 elements
                     .iter()
                     .map(|(ty, span)| {
-                        ty.desugar_with_ty_and_eff_params(
+                        ty.desugar_in(
                             *span,
                             false,
                             env,
                             generic_ty_params,
                             generic_eff_params,
+                            holes,
                             modules_used,
                         )
                     })
@@ -1108,12 +1178,13 @@ impl ast::PType {
                                 seen.insert(name, *name_span);
                                 Ok((
                                     *name,
-                                    ty.desugar_with_ty_and_eff_params(
+                                    ty.desugar_in(
                                         *ty_span,
                                         false,
                                         env,
                                         generic_ty_params,
                                         generic_eff_params,
+                                        holes,
                                         modules_used,
                                     )?,
                                 ))
@@ -1123,32 +1194,33 @@ impl ast::PType {
                 )
             }
             Array(array) => desugar_array_syntax_type(
-                array.0.desugar_with_ty_and_eff_params(
+                array.0.desugar_in(
                     array.1,
                     false,
                     env,
                     generic_ty_params,
                     generic_eff_params,
+                    holes,
                     modules_used,
                 )?,
                 env.current.module_id(),
                 modules_used,
                 None,
             ),
-            Function(fn_type) => Type::function_type(fn_type.desugar_with_ty_and_eff_params(
+            Function(fn_type) => Type::function_type(fn_type.desugar_in(
                 env,
                 generic_ty_params,
                 generic_eff_params,
+                holes,
                 modules_used,
             )?),
-            Subscript(subscript_type) => {
-                Type::subscript_type(subscript_type.desugar_with_ty_and_eff_params(
-                    env,
-                    generic_ty_params,
-                    generic_eff_params,
-                    modules_used,
-                )?)
-            }
+            Subscript(subscript_type) => Type::subscript_type(subscript_type.desugar_in(
+                env,
+                generic_ty_params,
+                generic_eff_params,
+                holes,
+                modules_used,
+            )?),
         };
         // Each node is built from checked children, so the first node to exceed a limit is
         // the one reported, at its span; an alias is the type it stands for.
@@ -1285,9 +1357,8 @@ impl PModuleFunctionArg {
             .map(|(mut_ty, ty, span)| {
                 Ok((
                     mut_ty.map(desugar_mut_ty),
-                    ty.desugar_with_ty_and_eff_params(
+                    ty.desugar_annotation(
                         span,
-                        false,
                         env,
                         generic_ty_params,
                         generic_eff_params,
@@ -1424,11 +1495,64 @@ fn invalid_generic_params_error(
     })
 }
 
-/// Add newly declared generic type parameters to scope, assigning fresh type variables and rejecting duplicates.
-/// The first source type-variable id not used by any in-scope generic parameter.
-///
-/// `_` placeholders desugar to this so they never alias a named generic parameter
-/// (whose ids run `0..N`); the annotation mapper later freshens it independently.
+/// Gives each hole of written types a variable of its own, above the generics in scope: a hole
+/// is one unknown wherever an alias repeats it, and two holes are two unknowns. The holes of
+/// types that are instantiated together are numbered by one of these. A hole is a `_`, or the
+/// effect that a function type of an annotation leaves unwritten. Elsewhere the unwritten
+/// effects are one variable: in a type definition, and in the requirements of a declaration.
+pub(crate) struct Holes {
+    next_ty: TypeVar,
+    /// The variable of the next unwritten effect, once one is met.
+    next_effect: Option<EffectVar>,
+    /// Whether each unwritten effect is a hole.
+    effect_holes: bool,
+}
+
+impl Holes {
+    pub(crate) fn new(generic_ty_params: &GenericTyParams) -> Self {
+        Self {
+            next_ty: TypeVar::new(next_free_generic_ty_var(generic_ty_params)),
+            next_effect: None,
+            effect_holes: false,
+        }
+    }
+
+    /// For the types of an annotation, whose unwritten effects are holes.
+    fn of_annotation(generic_ty_params: &GenericTyParams) -> Self {
+        Self {
+            effect_holes: true,
+            ..Self::new(generic_ty_params)
+        }
+    }
+
+    fn ty(&mut self) -> Type {
+        let var = self.next_ty;
+        self.next_ty = TypeVar::new(var.name() + 1);
+        Type::variable(var)
+    }
+
+    /// What `effects` are, an unwritten effect being a variable above the effect generics.
+    fn effects(
+        &mut self,
+        effects: &PFnEffects,
+        generic_eff_params: Option<&GenericEffParams>,
+    ) -> Result<EffType, InternalCompilationError> {
+        if !matches!(effects, PFnEffects::ImplicitGeneric) {
+            return desugar_fn_effects(effects, generic_eff_params);
+        }
+        let next = self
+            .next_effect
+            .get_or_insert_with(|| implicit_effect_var(generic_eff_params));
+        let var = *next;
+        if self.effect_holes {
+            *next = EffectVar::new(var.name() + 1);
+        }
+        Ok(EffType::single_variable(var))
+    }
+}
+
+/// The first source type-variable id not used by any in-scope generic parameter, from which
+/// [`Holes`] numbers the holes.
 pub(crate) fn next_free_generic_ty_var(generic_ty_params: &GenericTyParams) -> u32 {
     generic_ty_params
         .values()
@@ -1773,16 +1897,18 @@ fn desugar_type_arguments(
     env: &ModuleEnv<'_>,
     generic_ty_params: &GenericTyParams,
     generic_eff_params: Option<&GenericEffParams>,
+    holes: &mut Holes,
     modules_used: &mut FxHashSet<ModuleId>,
 ) -> Result<Vec<Type>, InternalCompilationError> {
     args.iter()
         .map(|(ty, ty_span)| {
-            ty.desugar_with_ty_and_eff_params(
+            ty.desugar_in(
                 *ty_span,
                 false,
                 env,
                 generic_ty_params,
                 generic_eff_params,
+                holes,
                 modules_used,
             )
         })

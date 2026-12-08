@@ -1,5 +1,5 @@
 use crate::{SourceId, Location, LocatedError};
-use crate::ast::{UstrSpan, Path, UseTree, PTypeSpan as TypeSpan, PMutTypeTypeSpan as MutTypeTypeSpan, PExpr as Expr, PExprKind as ExprKind, Pattern, PatternKind as PatK, PatternVar, PLetPattern as LetPattern, LetPatternKind as LetPatK, LetRecordPatternField, MapLiteralEntry, PModuleFunctionArg as ModuleFunctionArg, PModule as Module, PModuleFunction as ModuleFunction, PSubscriptDefinition as SubscriptDefinition, SubscriptMember, SubscriptMemberMode, PTraitDefinition as TraitDefinition, TraitAssociatedConstDecl, TraitAssociatedConstImpl, TraitDefinitionItem, TraitImplItem, TraitMethod, TraitMethodArg, PTraitImpl as TraitImpl, PTraitImplFor as TraitImplForHeader, PTypeConstraint as TypeConstraint, PTypeConstraintInput as TypeConstraintInput, PTypeConstraintOutput as TypeConstraintOutput, TypeConstraintEffectOutput, WhereClauseKind, GenericParams, PTypeDef as TypeDef, TypeAlias, PType as Type, PFnType as FnType, PSubscriptType as SubscriptType, PFnEffects, PEffect, PFnArgType as FnArgType, PMutType as MutType, Attribute, MetaItem, UnnamedArg, PExprArena, PExprId};
+use crate::ast::{UstrSpan, Path, UseTree, PTypeSpan as TypeSpan, PMutTypeTypeSpan as MutTypeTypeSpan, PExpr as Expr, PExprKind as ExprKind, Pattern, PatternKind as PatK, PatternVar, PLetPattern as LetPattern, LetPatternKind as LetPatK, LetRecordPatternField, MapLiteralEntry, PModuleFunctionArg as ModuleFunctionArg, PModule as Module, PModuleFunction as ModuleFunction, PSubscriptDefinition as SubscriptDefinition, SubscriptMember, SubscriptMemberMode, PTraitDefinition as TraitDefinition, TraitAssociatedConstDecl, TraitAssociatedConstImpl, TraitDefinitionItem, TraitImplItem, TraitMethod, TraitMethodArg, PTraitImpl as TraitImpl, PTraitImplFor as TraitImplForHeader, PTypeConstraint as TypeConstraint, PTypeConstraintInput as TypeConstraintInput, PTypeConstraintOutput as TypeConstraintOutput, TypeConstraintEffectOutput, WhereClauseKind, GenericParams, PTypeDef as TypeDef, TypeAlias, PType as Type, PFnType as FnType, PSubscriptType as SubscriptType, PSubscriptTypeMembers, PFnEffects, PEffect, PFnArgType as FnArgType, PMutType as MutType, Attribute, MetaItem, UnnamedArg, PExprArena, PExprId};
 use crate::hir::value::LiteralValue;
 use crate::types::r#type::{
     Type as IrType,
@@ -476,7 +476,7 @@ FunctionType<P, R, F>: Type = {
 // The type of a first-class subscript: its signature, then its members.
 SubscriptType<P, F>: Type = {
     "subscript" "(" <args:Sep<SubscriptArgType<P>, ",">> ")" "->" <ret:Sp<SubscriptRetType<P>>> <members:SubscriptTypeMembers<P, F>> =>?
-        nested_type(Type::subscript_type(SubscriptType::new(args, ret, members.0, members.1))),
+        nested_type(Type::subscript_type(SubscriptType::new(args, ret, members))),
 }
 
 // A function or subscript type takes parentheses there: the members after it would read as its
@@ -489,12 +489,15 @@ SubscriptRetType<P>: Type = {
 
 // The members of a subscript type, `ref` then `mut`, each with its effects. `ref mut` gives both
 // members the same effects.
-SubscriptTypeMembers<P, F>: (Option<PFnEffects>, Option<PFnEffects>) = {
-    "ref" <effects:SubscriptTypeMemberEffects<P, F>> => (Some(effects), None),
-    "mut" <effects:SubscriptTypeMemberEffects<P, F>> => (None, Some(effects)),
-    "ref" "mut" <effects:SubscriptTypeMemberEffects<P, F>> => (Some(effects.clone()), Some(effects)),
+SubscriptTypeMembers<P, F>: PSubscriptTypeMembers = {
+    "ref" <effects:SubscriptTypeMemberEffects<P, F>> =>
+        PSubscriptTypeMembers::Shared(SubscriptMemberMode::ref_(), effects),
+    "mut" <effects:SubscriptTypeMemberEffects<P, F>> =>
+        PSubscriptTypeMembers::Shared(SubscriptMemberMode::mut_(), effects),
+    "ref" "mut" <effects:SubscriptTypeMemberEffects<P, F>> =>
+        PSubscriptTypeMembers::Shared(SubscriptMemberMode::ref_mut(), effects),
     "ref" <ref_effects:FnEffectsAnnotation> "mut" <mut_effects:SubscriptTypeMemberEffects<P, F>> if F != "" =>
-        (Some(ref_effects.0), Some(mut_effects)),
+        PSubscriptTypeMembers::Separate { ref_member: ref_effects.0, mut_member: mut_effects },
 }
 
 #[inline]

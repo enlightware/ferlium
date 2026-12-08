@@ -309,9 +309,8 @@ pub(crate) fn desugar(
                 .into_iter()
                 .map(|(ty, span)| {
                     Ok((
-                        ty.desugar_with_ty_and_eff_params(
+                        ty.desugar_annotation(
                             span,
-                            false,
                             ctx.module_env,
                             ctx.generic_ty_params,
                             Some(ctx.generic_eff_params),
@@ -568,9 +567,8 @@ pub(crate) fn desugar(
         }
         TypeAscription(data) => {
             let TypeAscriptionData { expr, ty, span } = *data;
-            let ty = ty.desugar_with_ty_and_eff_params(
+            let ty = ty.desugar_annotation(
                 span,
-                false,
                 ctx.module_env,
                 ctx.generic_ty_params,
                 Some(ctx.generic_eff_params),
@@ -624,9 +622,8 @@ fn inferred_collection_type(
         args: (0..arg_count).map(|_| (ast::PType::Infer, span)).collect(),
         effect_args: vec![],
     };
-    ty.desugar_with_ty_and_eff_params(
+    ty.desugar_annotation(
         span,
-        false,
         ctx.module_env,
         ctx.generic_ty_params,
         Some(ctx.generic_eff_params),

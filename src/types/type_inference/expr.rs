@@ -8164,10 +8164,16 @@ impl TypeInference {
     }
 }
 
+/// Instantiates written types: a generic by `explicit_subst`, and each hole by an unknown of its
+/// own, which is one unknown wherever the written types mapped by this mapper repeat the hole.
 #[derive(new)]
 pub struct AnnotationTypeMapper<'a, 'b> {
     ty_inf: &'a mut TypeInference,
     explicit_subst: Option<&'b InstSubst>,
+    #[new(default)]
+    holes: FxHashMap<TypeVar, Type>,
+    #[new(default)]
+    effect_holes: FxHashMap<EffectVar, EffectVar>,
 }
 impl TypeMapper for AnnotationTypeMapper<'_, '_> {
     fn map_type(&mut self, ty: Type) -> Type {
@@ -8179,7 +8185,11 @@ impl TypeMapper for AnnotationTypeMapper<'_, '_> {
             {
                 *ty
             } else {
-                self.ty_inf.fresh_type_var_ty()
+                let ty_inf = &mut *self.ty_inf;
+                *self
+                    .holes
+                    .entry(var)
+                    .or_insert_with(|| ty_inf.fresh_type_var_ty())
             }
         } else {
             ty
@@ -8204,7 +8214,12 @@ impl TypeMapper for AnnotationTypeMapper<'_, '_> {
                 {
                     result.extend(eff);
                 } else {
-                    result.insert(Effect::Variable(self.ty_inf.fresh_effect_var()));
+                    let ty_inf = &mut *self.ty_inf;
+                    let fresh = *self
+                        .effect_holes
+                        .entry(var)
+                        .or_insert_with(|| ty_inf.fresh_effect_var());
+                    result.insert(Effect::Variable(fresh));
                 }
             } else {
                 result.insert(effect);

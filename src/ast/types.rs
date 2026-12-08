@@ -7,7 +7,7 @@ use derive_new::new;
 use enum_as_inner::EnumAsInner;
 use ustr::Ustr;
 
-use super::{Parsed, Path, Phase, UstrSpan, format_effect_binding_value};
+use super::{Parsed, Path, Phase, SubscriptMemberMode, UstrSpan, format_effect_binding_value};
 use crate::{
     FxHashMap, FxHashSet, Location,
     compiler::error::InternalCompilationError,
@@ -242,10 +242,19 @@ impl FormatWith<ModuleEnv<'_>> for PFnType {
 pub struct PSubscriptType {
     pub args: Vec<PFnArgType>,
     pub ret: TypeSpan<Parsed>,
-    /// The effects of the `ref` member, if the subscript has one.
-    pub ref_member: Option<PFnEffects>,
-    /// The effects of the `mut` member, if the subscript has one.
-    pub mut_member: Option<PFnEffects>,
+    pub members: PSubscriptTypeMembers,
+}
+
+/// The members of a written subscript type, with their effects as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PSubscriptTypeMembers {
+    /// `ref`, `mut` or `ref mut`: the members of `mode`, with the effects that they share.
+    Shared(SubscriptMemberMode, PFnEffects),
+    /// `ref ! e mut ! f`: both members, each with its own effects.
+    Separate {
+        ref_member: PFnEffects,
+        mut_member: PFnEffects,
+    },
 }
 
 impl PSubscriptType {
@@ -281,26 +290,31 @@ impl FormatWith<ModuleEnv<'_>> for PSubscriptType {
         } else {
             self.ret.0.fmt_with(f, env)?;
         }
-        let mut member = |name: &str, effects: &PFnEffects| {
-            write!(f, " {name}")?;
+        let effects = |f: &mut fmt::Formatter, effects: &PFnEffects| {
             if let PFnEffects::Explicit(effects) = effects {
                 write!(f, " ! ")?;
                 format_effect_binding_value(effects, f)?;
             }
             Ok(())
         };
-        match (&self.ref_member, &self.mut_member) {
-            (Some(ref_member), Some(mut_member)) if ref_member == mut_member => {
-                member("ref mut", ref_member)
+        match &self.members {
+            PSubscriptTypeMembers::Shared(mode, shared) => {
+                if mode.ref_member {
+                    write!(f, " ref")?;
+                }
+                if mode.mut_member {
+                    write!(f, " mut")?;
+                }
+                effects(f, shared)
             }
-            (ref_member, mut_member) => {
-                if let Some(effects) = ref_member {
-                    member("ref", effects)?;
-                }
-                if let Some(effects) = mut_member {
-                    member("mut", effects)?;
-                }
-                Ok(())
+            PSubscriptTypeMembers::Separate {
+                ref_member,
+                mut_member,
+            } => {
+                write!(f, " ref")?;
+                effects(f, ref_member)?;
+                write!(f, " mut")?;
+                effects(f, mut_member)
             }
         }
     }

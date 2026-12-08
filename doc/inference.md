@@ -250,8 +250,10 @@ result. This depends on the expected result capability, whereas argument write-b
 actual callee's access.
 
 Value ascriptions check subtyping and expose the annotated value type; place ascriptions require
-exact equality so writes preserve storage identity. Mutable call arguments require the reverse
-compatibility check whenever the actual callee can write.
+exact equality so writes preserve storage identity. In an annotation, each `_` is inferred on its
+own, and so is each effect that a function type leaves unwritten; one that a type alias repeats
+stays one unknown. Mutable call arguments require the reverse compatibility check whenever the
+actual callee can write.
 
 Types are normalized before comparing structure: type variables through the unification table, and
 effect variables to what the effect solver holds them equal to. Effects made equal are then written
