@@ -4993,7 +4993,7 @@ fn wasm_codegen_small_copies_preserve_overlapping_bytes() {
     use super::abi::WasmLocalId;
     use wasm_encoder::{
         CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction as I,
-        MemArg, MemorySection, MemoryType, Module, TypeSection, ValType,
+        MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection, ValType,
     };
 
     for (size, source_offset, destination_offset, align) in
@@ -5019,12 +5019,14 @@ fn wasm_codegen_small_copies_preserve_overlapping_bytes() {
         let source_address = MemArg {
             offset: source_offset,
             align,
-            memory_index: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
         };
         let destination_address = MemArg {
             offset: destination_offset,
             align,
-            memory_index: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
         };
         emit::emit_small_copy(
             &mut body,

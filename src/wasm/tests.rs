@@ -10,7 +10,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 use wasm_encoder::{
     CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, ImportSection,
-    Instruction, MemArg, MemoryType, Module as WasmModule, TypeSection, ValType,
+    Instruction, MemArg, MemArgTarget, MemoryType, Module as WasmModule, TypeSection, ValType,
 };
 
 use crate::{
@@ -598,7 +598,8 @@ fn wasm_linkage_allocation_and_memory_growth() {
     let memarg = MemArg {
         offset: 0,
         align: 2,
-        memory_index: 0,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
     };
     let mut body = Function::new([]);
     body.instruction(&Instruction::LocalGet(0))

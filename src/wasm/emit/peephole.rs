@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use smallvec::SmallVec;
-use wasm_encoder::{Function as WasmFunction, Instruction as I, MemArg};
+use wasm_encoder::{Function as WasmFunction, Instruction as I, MemArg, MemArgTarget};
 
 use crate::mir::DebugLocation;
 
@@ -377,7 +377,8 @@ fn small_copy(size: i32) -> Option<(I<'static>, I<'static>)> {
     let memarg = MemArg {
         offset: 0,
         align: 0,
-        memory_index: 0,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
     };
     Some(match size {
         1 => (I::I32Load8U(memarg), I::I32Store8(memarg)),
@@ -400,7 +401,8 @@ mod tests {
         MemArg {
             offset,
             align: 2,
-            memory_index: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
         }
     }
 
@@ -445,7 +447,8 @@ mod tests {
         let unaligned = MemArg {
             offset: 0,
             align: 0,
-            memory_index: 0,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
         };
         assert_rewrites(
             &[I::I32Const(8), copy.clone()],

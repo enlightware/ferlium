@@ -27,8 +27,8 @@ use std::{collections::BTreeMap, iter, mem::offset_of, ops::Range};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, ElementSection, Elements, EntityType, ExportKind,
     ExportSection, FuncType as WasmFuncType, Function as WasmFunction, FunctionSection,
-    GlobalSection, GlobalType, ImportSection, Instruction as I, MemArg, MemoryType, Module,
-    NameMap, NameSection, RefType, TableSection, TableType, TypeSection, ValType,
+    GlobalSection, GlobalType, ImportSection, Instruction as I, MemArg, MemArgTarget, MemoryType,
+    Module, NameMap, NameSection, RefType, TableSection, TableType, TypeSection, ValType,
 };
 
 use crate::{
@@ -2011,6 +2011,7 @@ fn memarg_at(align: u32, offset: u32) -> MemArg {
     MemArg {
         offset: offset.into(),
         align,
-        memory_index: 0,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
     }
 }
