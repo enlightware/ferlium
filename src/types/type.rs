@@ -304,6 +304,8 @@ pub struct TypeDisplayEnv<'a, 'm> {
     pub module_env: &'a ModuleEnv<'m>,
     pub ty_var_names: &'a FxHashMap<TypeVar, Ustr>,
     pub eff_var_names: Option<&'a FxHashMap<EffectVar, Ustr>>,
+    /// Names that a variable without one may not print as, besides those of the variables.
+    reserved_names: &'a [Ustr],
     effect_display: EffectDisplay<'a>,
 }
 
@@ -321,8 +323,19 @@ impl<'a, 'm> TypeDisplayEnv<'a, 'm> {
             module_env,
             ty_var_names,
             eff_var_names: None,
+            reserved_names: &[],
             effect_display: EffectDisplay::Full,
         }
+    }
+
+    pub(crate) fn with_reserved_names(mut self, reserved_names: &'a [Ustr]) -> Self {
+        self.reserved_names = reserved_names;
+        self
+    }
+
+    /// Whether a variable without a name may not print as `letter`, as a name in view is it.
+    fn is_taken(&self, letter: Ustr, var_names: impl IntoIterator<Item = &'a Ustr>) -> bool {
+        self.reserved_names.contains(&letter) || var_names.into_iter().any(|name| *name == letter)
     }
 
     pub(crate) fn with_eff_var_names(
@@ -445,18 +458,33 @@ impl TypeFormatEnv for TypeDisplayEnv<'_, '_> {
     }
 
     fn fmt_type_var(&self, var: TypeVar, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.ty_var_names.get(&var) {
-            Some(name) => write_identifier(f, name.as_str()),
-            None => write!(f, "{var}"),
+        if let Some(name) = self.ty_var_names.get(&var) {
+            return write_identifier(f, name.as_str());
         }
+        let letter = Ustr::from(&var.to_string());
+        let taken =
+            self.is_taken(letter, self.ty_var_names.values()) || self.module_env.names_type(letter);
+        write_unnamed_var(f, letter, taken)
     }
 
     fn fmt_effect_var(&self, var: EffectVar, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.eff_var_names.and_then(|names| names.get(&var)) {
-            Some(name) => write_identifier(f, name.as_str()),
-            None => write!(f, "{var}"),
+        let names = self.eff_var_names;
+        if let Some(name) = names.and_then(|names| names.get(&var)) {
+            return write_identifier(f, name.as_str());
         }
+        let letter = Ustr::from(&var.to_string());
+        let taken = self.is_taken(letter, names.into_iter().flat_map(|names| names.values()));
+        write_unnamed_var(f, letter, taken)
     }
+}
+
+/// Writes a variable without a name by its letter, which tells it from the other variables, or,
+/// if `taken` because a name in view is that letter, by `?` and its letter, which no name can be.
+fn write_unnamed_var(f: &mut fmt::Formatter<'_>, letter: Ustr, taken: bool) -> fmt::Result {
+    if taken {
+        write!(f, "?")?;
+    }
+    write!(f, "{letter}")
 }
 
 define_id_type!(

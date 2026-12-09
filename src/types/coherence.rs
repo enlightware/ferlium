@@ -284,6 +284,8 @@ impl<'a> InputGraph<'a> {
     }
 }
 
+/// Checks that an implementation may be added, its types being published already: an error names
+/// their variables as `generic_names` does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_trait_impl(
     current: &Module,
@@ -296,6 +298,34 @@ pub(crate) fn check_trait_impl(
     eff_var_count: u32,
     constraints: &[PubTypeConstraint],
     generic_names: &GenericNames,
+    span: Location,
+) -> Result<(), InternalCompilationError> {
+    check_published_trait_impl(
+        current,
+        others,
+        trait_id,
+        trait_is_local,
+        input_tys,
+        output_tys,
+        ty_var_count,
+        eff_var_count,
+        constraints,
+        span,
+    )
+    .map_err(|error| error.with_written_names(|| generic_names.written()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_published_trait_impl(
+    current: &Module,
+    others: &Modules,
+    trait_id: TraitId,
+    trait_is_local: bool,
+    input_tys: &[Type],
+    output_tys: &[Type],
+    ty_var_count: u32,
+    eff_var_count: u32,
+    constraints: &[PubTypeConstraint],
     span: Location,
 ) -> Result<(), InternalCompilationError> {
     let env = ModuleEnv::new(current, others);
@@ -391,7 +421,6 @@ pub(crate) fn check_trait_impl(
             return Err(internal_compilation_error!(OverlappingTraitImpls {
                 trait_ref: trait_id,
                 input_tys: input_tys.to_vec(),
-                generic_names: generic_names.clone(),
                 impl_span: span,
                 existing_impl: existing_impl_header(&key, imp, module_id),
                 existing_span: imp.source_span,
@@ -504,13 +533,13 @@ pub(crate) fn check_module_coherence(
                 return Err(internal_compilation_error!(OverlappingTraitImpls {
                     trait_ref: key.trait_id(),
                     input_tys,
-                    generic_names: imp.generic_names.clone(),
                     impl_span,
                     existing_impl: existing_impl_header(other_key, other_imp, *other_module_id),
                     existing_span: other_imp.source_span,
                     effects_ignored: has_effect_requirement(key)
                         || has_effect_requirement(other_key),
-                }));
+                })
+                .with_written_names(|| imp.generic_names.written()));
             }
         }
     }

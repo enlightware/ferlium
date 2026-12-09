@@ -446,11 +446,8 @@ pub(super) fn emit_auto_value_impls(
             continue;
         }
         let type_def_span = type_def.span;
-        let type_names = type_def
-            .param_names()
-            .enumerate()
-            .map(|(index, name)| (TypeVar::new(index as u32), name))
-            .collect::<Vec<_>>();
+        let generic_names =
+            GenericNames::declared(&type_def.generic_params, &type_def.generic_effect_params);
         let type_def_param_count = type_def.param_count();
         let type_def_effect_param_count = type_def.effect_param_count();
         let input_ty = Type::named_with_effects(
@@ -493,9 +490,7 @@ pub(super) fn emit_auto_value_impls(
                         &mut inference,
                         solver_arena,
                     )
-                    .map_err(|error| {
-                        error.with_private_requirement_names(type_names.iter().copied())
-                    })?;
+                    .map_err(|error| error.with_written_names(|| generic_names.written()))?;
                 constraints = reduced.requirements;
                 evidence_plan = reduced.evidence;
                 inference.finalize_effects()?;

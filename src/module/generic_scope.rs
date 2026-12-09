@@ -16,6 +16,7 @@ use ustr::Ustr;
 use crate::{
     FxHashMap, FxHashSet,
     ast::UstrSpan,
+    compiler::error::WrittenNames,
     format::{
         escape_identifier, format_generic_param_list, type_variable_index_to_string_latin,
         type_variable_subscript,
@@ -87,6 +88,17 @@ impl GenericNames {
         Self::leading(tys.copied(), trait_def.output_effect_names.iter().copied())
     }
 
+    /// The names that the source writes for the variables that are still these generics.
+    pub(crate) fn written(&self) -> WrittenNames {
+        let ty_names = self.tys.iter().map(|(name, _)| *name);
+        let eff_names = self.effs.iter().map(|(name, _)| *name);
+        WrittenNames {
+            tys: written_var_names(&self.tys),
+            effs: written_var_names(&self.effs),
+            reserved: ty_names.chain(eff_names).collect(),
+        }
+    }
+
     /// A name for each named type variable and each of `vars`, as read in `env`: the first that
     /// the source gives it, or else the first letter that names no other, nor a type of `env`,
     /// which it would hide.
@@ -130,12 +142,7 @@ fn var_names<V: Copy + Ord + Hash>(
         .iter()
         .map(|(name, _)| *name)
         .collect::<FxHashSet<_>>();
-    let mut names = FxHashMap::default();
-    for (name, var) in named {
-        if let Some(var) = var {
-            names.entry(*var).or_insert(*name);
-        }
-    }
+    let mut names = written_var_names(named);
     for var in vars.into_iter().sorted() {
         if names.contains_key(&var) {
             continue;
@@ -146,6 +153,17 @@ fn var_names<V: Copy + Ord + Hash>(
             .expect("some name is free");
         used.insert(name);
         names.insert(var, name);
+    }
+    names
+}
+
+/// The first name that `named` gives to each of its variables.
+fn written_var_names<V: Copy + Hash + Eq>(named: &[(Ustr, Option<V>)]) -> FxHashMap<V, Ustr> {
+    let mut names = FxHashMap::default();
+    for (name, var) in named {
+        if let Some(var) = var {
+            names.entry(*var).or_insert(*name);
+        }
     }
     names
 }

@@ -8,7 +8,11 @@ use ena::unify::InPlaceUnificationTable;
 use smallvec::SmallVec;
 use ustr::{Ustr, ustr};
 
-use super::{effect_solver::EffectConstraintOrigin, substitution::InstSubst};
+use super::{
+    effect_solver::EffectConstraintOrigin,
+    substitution::InstSubst,
+    written_generics::{WrittenGenerics, WrittenVariables},
+};
 use crate::{
     FxHashMap, FxHashSet,
     ast::{
@@ -162,6 +166,8 @@ pub struct TypeInference {
     pub(super) contract_constraints: Vec<PubTypeConstraint>,
     /// The type variables standing for generic parameters written by the enclosing declaration.
     pub(super) declared_generics: Vec<Type>,
+    /// The generics that the declarations write, which name the variables of an error.
+    pub(super) written_generics: WrittenGenerics,
     /// For each function of a recursive group whose bodies are inferred together against their
     /// shapes, the types that its type quantifiers take: the group keeps one type instance, only
     /// effects vary.
@@ -764,6 +770,36 @@ impl TypeInference {
     /// Declare `generics` as written generic parameters: selecting an impl will not narrow them.
     pub(crate) fn add_declared_generics(&mut self, generics: impl IntoIterator<Item = Type>) {
         self.declared_generics.extend(generics);
+    }
+
+    /// Record that the declaration at `scope`, or each one of the inference if none, writes the
+    /// type generics `tys` and the effect generics `effs`, by the variables that stand for them.
+    pub(crate) fn add_written_generics(
+        &mut self,
+        scope: Option<Location>,
+        tys: impl IntoIterator<Item = (Ustr, Type)>,
+        effs: impl IntoIterator<Item = (Ustr, EffectVar)>,
+    ) {
+        self.written_generics.add(scope, tys, effs);
+    }
+
+    /// `error`, with the variables of its types named by the generics written where it is found.
+    pub(crate) fn name_error(
+        &mut self,
+        error: InternalCompilationError,
+    ) -> InternalCompilationError {
+        self.name_error_in(error, None)
+    }
+
+    fn name_error_in(
+        &mut self,
+        error: InternalCompilationError,
+        at: Option<Location>,
+    ) -> InternalCompilationError {
+        let written = mem::take(&mut self.written_generics);
+        let error = written.name_error(error, at, self);
+        self.written_generics = written;
+        error
     }
 
     /// Give the functions of a recursive group one instance of their type quantifiers each, in
@@ -8572,4 +8608,15 @@ fn fields_to_record_type<P: Phase>(fields: &[&RecordField<P>], types: Vec<Type>)
             .zip(types)
             .collect::<Vec<_>>(),
     )
+}
+
+impl WrittenVariables for TypeInference {
+    fn type_variable(&mut self, ty: Type) -> Option<TypeVar> {
+        // Types are only made the same when the inference is unified.
+        ty.data().as_variable().copied()
+    }
+
+    fn effect_class(&mut self, var: EffectVar) -> EffectVar {
+        self.effects.class_root(var)
+    }
 }

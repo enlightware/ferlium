@@ -15,5 +15,6 @@ pub mod substitution;
 pub mod tables;
 mod type_bounds;
 pub mod unify;
+mod written_generics;
 
 pub(crate) use evidence_uses::GivenId;

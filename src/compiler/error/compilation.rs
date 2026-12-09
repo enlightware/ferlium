@@ -982,6 +982,21 @@ pub trait Scope: Sized {
     type TraitName: Debug + Clone;
     type TraitImplHeader: Debug + Clone;
     type ValidVariant: Debug + Clone;
+    /// What names the variables of the error's types: the written names of an internal error,
+    /// once captured, and nothing once its types are text.
+    type WrittenNames: Debug + Clone + Default;
+}
+
+/// The names that a source writes for the variables of an error's types: those of the generics
+/// of the declarations that the error is in, by the variables that stand for them where the error
+/// is found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenNames {
+    pub tys: FxHashMap<TypeVar, Ustr>,
+    pub effs: FxHashMap<EffectVar, Ustr>,
+    /// Every name that these generics write, also of one that inference made no variable or
+    /// merged with another: no variable without a name may print as one of them.
+    pub reserved: Vec<Ustr>,
 }
 
 #[derive(Debug, Clone)]
@@ -1025,6 +1040,7 @@ impl Scope for Internal {
     type TraitName = TraitId;
     type TraitImplHeader = InternalTraitImplHeader;
     type ValidVariant = ();
+    type WrittenNames = Option<WrittenNames>;
 }
 
 /// External scope, using user-facing representations.
@@ -1039,6 +1055,7 @@ impl Scope for External {
     type TraitName = String;
     type TraitImplHeader = ExternalTraitImplHeader;
     type ValidVariant = Vec<String>;
+    type WrittenNames = ();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumAsInner)]
@@ -1216,7 +1233,6 @@ pub enum CompilationErrorImpl<S: Scope> {
         function: Ustr,
         rounds: usize,
         growing: Option<S::PubTypeConstraint>,
-        type_names: FxHashMap<TypeVar, Ustr>,
         span: Location,
     },
     TraitNotFound(Location),
@@ -1311,14 +1327,12 @@ pub enum CompilationErrorImpl<S: Scope> {
     },
     PrivateRequirementInPublicContract {
         requirement: S::PubTypeConstraint,
-        type_names: FxHashMap<TypeVar, Ustr>,
         span: Location,
     },
     /// Under a complete `where` clause, a requirement of the body that the clause neither writes
     /// nor implies, and that the definition cannot solve itself.
     UndeclaredRequirement {
         requirement: S::PubTypeConstraint,
-        type_names: FxHashMap<TypeVar, Ustr>,
         /// Whether the requirement is on a type that no generic names, which only a resolved
         /// error knows.
         unnamed: bool,
@@ -1514,8 +1528,6 @@ pub enum CompilationErrorImpl<S: Scope> {
     OverlappingTraitImpls {
         trait_ref: S::TraitName,
         input_tys: Vec<S::Type>,
-        /// The names the new impl gives to its variables.
-        generic_names: GenericNames,
         impl_span: Location,
         existing_impl: S::TraitImplHeader,
         existing_span: Option<Location>,
@@ -1658,13 +1670,23 @@ pub enum CompilationErrorImpl<S: Scope> {
 }
 
 #[derive(Debug, Clone)]
-pub struct BoxedCompilationError<S: Scope>(Box<CompilationErrorImpl<S>>);
+pub struct BoxedCompilationError<S: Scope>(Box<NamedCompilationError<S>>);
+
+#[derive(Debug, Clone)]
+struct NamedCompilationError<S: Scope> {
+    error: CompilationErrorImpl<S>,
+    names: S::WrittenNames,
+}
+
 impl<S: Scope> BoxedCompilationError<S> {
     pub fn new(error: CompilationErrorImpl<S>) -> Self {
-        Self(Box::new(error))
+        Self(Box::new(NamedCompilationError {
+            error,
+            names: S::WrittenNames::default(),
+        }))
     }
     pub fn into_inner(self) -> CompilationErrorImpl<S> {
-        *self.0
+        self.0.error
     }
 }
 
@@ -1672,7 +1694,7 @@ impl<S: Scope> Deref for BoxedCompilationError<S> {
     type Target = CompilationErrorImpl<S>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.0.error
     }
 }
 
@@ -1700,7 +1722,7 @@ impl InternalCompilationError {
     /// it as a failure of the attempt.
     pub(crate) fn is_resource_limit(&self) -> bool {
         matches!(
-            &*self.0,
+            &self.0.error,
             CompilationErrorImpl::CompilerLimitExceeded(_)
                 | CompilationErrorImpl::TraitSolverRecursionLimitExceeded { .. }
         )
@@ -1720,7 +1742,7 @@ impl InternalCompilationError {
     /// Give a resource limit error without a span, such as one converted from
     /// `TypeLimitExceeded`, the span of the operation that exceeded the limit.
     pub(crate) fn locate_limit(mut self, span: Location) -> Self {
-        let error_span = match &mut *self.0 {
+        let error_span = match &mut self.0.error {
             CompilationErrorImpl::CompilerLimitExceeded(limit) => &mut limit.span,
             CompilationErrorImpl::TraitSolverRecursionLimitExceeded { fn_span, .. } => fn_span,
             _ => return self,
@@ -1731,14 +1753,11 @@ impl InternalCompilationError {
         self
     }
 
-    pub(crate) fn with_private_requirement_names(
-        mut self,
-        names: impl IntoIterator<Item = (TypeVar, Ustr)>,
-    ) -> Self {
-        if let CompilationErrorImpl::PrivateRequirementInPublicContract { type_names, .. }
-        | CompilationErrorImpl::UndeclaredRequirement { type_names, .. } = &mut *self.0
-        {
-            type_names.extend(names);
+    /// The error, with `names` naming the variables of its types if they were not captured yet:
+    /// the names that are closest to where the error is found are right, even if there are none.
+    pub(crate) fn with_written_names(mut self, names: impl FnOnce() -> WrittenNames) -> Self {
+        if self.0.names.is_none() {
+            self.0.names = Some(names());
         }
         self
     }
@@ -2946,7 +2965,12 @@ macro_rules! compilation_error {
 impl CompilationError {
     pub fn resolve_types(error: InternalCompilationError, env: &ModuleEnv<'_>) -> Self {
         use CompilationErrorImpl::*;
-        match error.into_inner() {
+        let NamedCompilationError { error, names } = *error.0;
+        let names = names.unwrap_or_default();
+        let display = TypeDisplayEnv::new(env, &names.tys)
+            .with_eff_var_names(&names.effs)
+            .with_reserved_names(&names.reserved);
+        match error {
             CompilerLimitExceeded(error) => compilation_error!(CompilerLimitExceeded(error)),
             ParsingFailed(errors) => compilation_error!(ParsingFailed(errors)),
             NameDefinedMultipleTimes {
@@ -2994,19 +3018,13 @@ impl CompilationError {
                 function,
                 rounds,
                 growing,
-                type_names,
                 span,
-            } => {
-                let display = TypeDisplayEnv::new(env, &type_names);
-                compilation_error!(RecursiveGroupDoesNotSettle {
-                    function,
-                    rounds,
-                    growing: growing
-                        .map(|requirement| requirement.format_with(&display).to_string()),
-                    type_names,
-                    span,
-                })
-            }
+            } => compilation_error!(RecursiveGroupDoesNotSettle {
+                function,
+                rounds,
+                growing: growing.map(|requirement| requirement.format_with(&display).to_string()),
+                span,
+            }),
             TraitNotFound(span) => compilation_error!(TraitNotFound(span)),
             AmbiguousTraitMethod {
                 method_name,
@@ -3116,9 +3134,9 @@ impl CompilationError {
                 expected_span,
                 sub_or_same,
             } => compilation_error!(TypeMismatch {
-                current_ty: current_ty.format_with(env).to_string(),
+                current_ty: current_ty.format_with(&display).to_string(),
                 current_span,
-                expected_ty: expected_ty.format_with(env).to_string(),
+                expected_ty: expected_ty.format_with(&display).to_string(),
                 expected_span,
                 sub_or_same,
             }),
@@ -3152,16 +3170,16 @@ impl CompilationError {
                 let kind = match kind {
                     InfiniteTypeKind::TypeVariableCycle { ty_var, ty } => {
                         InfiniteTypeKind::TypeVariableCycle {
-                            ty_var: ty_var.to_string(),
-                            ty: ty.format_with(env).to_string(),
+                            ty_var: Type::variable(ty_var).format_with(&display).to_string(),
+                            ty: ty.format_with(&display).to_string(),
                         }
                     }
                     InfiniteTypeKind::TypeVariableSumCycleWithoutTerminatingVariant {
                         ty_var,
                         ty,
                     } => InfiniteTypeKind::TypeVariableSumCycleWithoutTerminatingVariant {
-                        ty_var: ty_var.to_string(),
-                        ty: ty.format_with(env).to_string(),
+                        ty_var: Type::variable(ty_var).format_with(&display).to_string(),
+                        ty: ty.format_with(&display).to_string(),
                     },
                     InfiniteTypeKind::ProductCycleWithoutSum { name } => {
                         InfiniteTypeKind::ProductCycleWithoutSum { name }
@@ -3176,45 +3194,34 @@ impl CompilationError {
                 compilation_error!(InvalidRecursiveType { kind, span })
             }
             UnboundTypeVar { ty_var, ty, span } => compilation_error!(UnboundTypeVar {
-                ty_var: ty_var.to_string(),
-                ty: ty.format_with(env).to_string(),
+                ty_var: Type::variable(ty_var).format_with(&display).to_string(),
+                ty: ty.format_with(&display).to_string(),
                 span,
             }),
             UnresolvedConstraints { constraints, span } => {
                 compilation_error!(UnresolvedConstraints {
                     constraints: constraints
                         .iter()
-                        .map(|c| c.format_with(env).to_string())
+                        .map(|c| c.format_with(&display).to_string())
                         .collect(),
                     span,
                 })
             }
-            PrivateRequirementInPublicContract {
-                requirement,
-                type_names,
-                span,
-            } => {
-                let display = TypeDisplayEnv::new(env, &type_names);
+            PrivateRequirementInPublicContract { requirement, span } => {
                 compilation_error!(PrivateRequirementInPublicContract {
                     requirement: requirement.format_with(&display).to_string(),
-                    type_names,
                     span,
                 })
             }
             UndeclaredRequirement {
-                requirement,
-                type_names,
-                span,
-                ..
+                requirement, span, ..
             } => {
                 let unnamed = requirement
                     .inner_ty_vars()
                     .iter()
-                    .any(|var| !type_names.contains_key(var));
-                let display = TypeDisplayEnv::new(env, &type_names);
+                    .any(|var| !names.tys.contains_key(var));
                 compilation_error!(UndeclaredRequirement {
                     requirement: requirement.format_with(&display).to_string(),
-                    type_names,
                     unnamed,
                     span,
                 })
@@ -3248,7 +3255,7 @@ impl CompilationError {
                 expr_span,
                 index_span,
             } => compilation_error!(InvalidTupleProjection {
-                expr_ty: expr_ty.format_with(env).to_string(),
+                expr_ty: expr_ty.format_with(&display).to_string(),
                 expr_span,
                 index_span,
             }),
@@ -3270,7 +3277,7 @@ impl CompilationError {
                 ctx,
             } => compilation_error!(InvalidRecordField {
                 field,
-                record_ty: record_ty.format_with(env).to_string(),
+                record_ty: record_ty.format_with(&display).to_string(),
                 site,
                 ctx,
             }),
@@ -3281,13 +3288,13 @@ impl CompilationError {
                 ctx,
             } => compilation_error!(InvalidRecordFieldAccess {
                 field,
-                record_ty: record_ty.format_with(env).to_string(),
+                record_ty: record_ty.format_with(&display).to_string(),
                 site,
                 ctx,
             }),
             InvalidVariantName { name, ty, .. } => compilation_error!(InvalidVariantName {
                 name,
-                ty: ty.format_with(env).to_string(),
+                ty: ty.format_with(&display).to_string(),
                 valid: ty
                     .data()
                     .as_variant()
@@ -3298,7 +3305,7 @@ impl CompilationError {
             }),
             InvalidVariantType { name, ty } => compilation_error!(InvalidVariantType {
                 name,
-                ty: ty.format_with(env).to_string(),
+                ty: ty.format_with(&display).to_string(),
             }),
             InvalidVariantConstructor { span } => {
                 compilation_error!(InvalidVariantConstructor { span })
@@ -3403,7 +3410,7 @@ impl CompilationError {
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
-                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(env)))
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
                     .collect(),
                 fn_span,
             }),
@@ -3417,7 +3424,7 @@ impl CompilationError {
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
-                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(env)))
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
                     .collect(),
                 mismatches,
                 fn_span,
@@ -3431,7 +3438,7 @@ impl CompilationError {
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
-                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(env)))
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
                     .collect(),
                 fn_span,
             }),
@@ -3444,7 +3451,7 @@ impl CompilationError {
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
-                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(env)))
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
                     .collect(),
                 fn_span,
             }),
@@ -3481,7 +3488,7 @@ impl CompilationError {
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
-                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(env)))
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
                     .collect(),
                 impl_span,
             }),
@@ -3491,14 +3498,14 @@ impl CompilationError {
                 impl_span,
             } => compilation_error!(PublicTraitImplMentionsPrivateType {
                 trait_ref: env.written_trait_name(trait_ref).to_string(),
-                private_ty: private_ty.format_with(env).to_string(),
+                private_ty: private_ty.format_with(&display).to_string(),
                 impl_span,
             }),
             TraitImplForAnonymousStructuralType {
                 input_ty,
                 impl_span,
             } => compilation_error!(TraitImplForAnonymousStructuralType {
-                input_ty: input_ty.format_with(env).to_string(),
+                input_ty: input_ty.format_with(&display).to_string(),
                 impl_span,
             }),
             TraitImplInputRestrictsEffect {
@@ -3508,13 +3515,13 @@ impl CompilationError {
                 impl_span,
             } => compilation_error!(TraitImplInputRestrictsEffect {
                 trait_ref: env.written_trait_name(trait_ref).to_string(),
-                input_ty: input_ty.format_with(env).to_string(),
+                input_ty: input_ty.format_with(&display).to_string(),
                 restriction,
                 impl_span,
             }),
             TraitImplEffectsMismatch { input_ty, fn_span } => {
                 compilation_error!(TraitImplEffectsMismatch {
-                    input_ty: input_ty.format_with(env).to_string(),
+                    input_ty: input_ty.format_with(&display).to_string(),
                     fn_span,
                 })
             }
@@ -3524,7 +3531,7 @@ impl CompilationError {
                 impl_span,
             } => compilation_error!(TraitImplOutputNotDetermined {
                 trait_ref: env.written_trait_name(trait_ref).to_string(),
-                output_ty: output_ty.format_with(env).to_string(),
+                output_ty: output_ty.format_with(&display).to_string(),
                 impl_span,
             }),
             InferenceBlockedByPendingImpls { blocked } => {
@@ -3547,27 +3554,17 @@ impl CompilationError {
             OverlappingTraitImpls {
                 trait_ref,
                 input_tys,
-                generic_names,
                 impl_span,
                 existing_impl,
                 existing_span,
                 effects_ignored,
             } => compilation_error!(OverlappingTraitImpls {
                 trait_ref: env.written_trait_name(trait_ref).to_string(),
-                input_tys: {
-                    let ty_vars = input_tys.iter().flat_map(|ty| ty.inner_ty_vars());
-                    let ty_var_names = generic_names.ty_var_names(ty_vars, env);
-                    let eff_vars = input_tys.iter().flat_map(|ty| ty.inner_effect_vars());
-                    let eff_var_names = generic_names.eff_var_names(eff_vars);
-                    let type_env =
-                        TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
-                    input_tys
-                        .iter()
-                        .zip(env.trait_def(trait_ref).input_type_names.iter())
-                        .map(|(ty, name)| format!("{name} = {}", ty.format_with(&type_env)))
-                        .collect()
-                },
-                generic_names,
+                input_tys: input_tys
+                    .iter()
+                    .zip(env.trait_def(trait_ref).input_type_names.iter())
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
+                    .collect(),
                 impl_span,
                 existing_impl: external_trait_impl_header_from_internal(
                     existing_impl,
@@ -3668,12 +3665,12 @@ impl CompilationError {
             }
             NonExhaustivePattern { span, ty } => compilation_error!(NonExhaustivePattern {
                 span,
-                ty: ty.format_with(env).to_string(),
+                ty: ty.format_with(&display).to_string(),
             }),
             TypeValuesCannotBeEnumerated { span, ty } => {
                 compilation_error!(TypeValuesCannotBeEnumerated {
                     span,
-                    ty: ty.format_with(env).to_string(),
+                    ty: ty.format_with(&display).to_string(),
                 })
             }
             MutablePathsOverlap {

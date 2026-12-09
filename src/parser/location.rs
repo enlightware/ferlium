@@ -105,6 +105,13 @@ impl Location {
         source_id.map(|source_id| Self::new(start, end, source_id))
     }
 
+    /// Whether `other` is within this location, in the same source.
+    pub fn contains(&self, other: Location) -> bool {
+        self.source_id == other.source_id
+            && self.start() <= other.start()
+            && other.end() <= self.end()
+    }
+
     /// Returns `true` if this location is synthesized (source ID 0 and empty span).
     pub fn is_synthesized(&self) -> bool {
         self.source_id.as_index() == 0 && self.is_empty()

@@ -503,7 +503,6 @@ fn is_ground_trait_requirement(constraint: &PubTypeConstraint) -> bool {
 fn unresolved(constraint: &PubTypeConstraint) -> InternalCompilationError {
     internal_compilation_error!(PrivateRequirementInPublicContract {
         requirement: constraint.clone(),
-        type_names: FxHashMap::default(),
         span: constraint.use_site(),
     })
 }
@@ -1321,14 +1320,9 @@ impl TraitSolver<'_> {
         result.map_err(|error| match (leaves, &*error) {
             (
                 ReductionLeaves::Written(_),
-                CompilationErrorImpl::PrivateRequirementInPublicContract {
-                    requirement,
-                    type_names,
-                    span,
-                },
+                CompilationErrorImpl::PrivateRequirementInPublicContract { requirement, span },
             ) => internal_compilation_error!(UndeclaredRequirement {
                 requirement: requirement.clone(),
-                type_names: type_names.clone(),
                 unnamed: false,
                 span: *span,
             }),

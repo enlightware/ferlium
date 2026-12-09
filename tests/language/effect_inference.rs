@@ -2527,6 +2527,20 @@ where Pair<T, (() -> int ! E)>: Tr<! Out = O> {
             "{prelude}\nfn f<T>(x: T, g, n: int) -> int {body}\nf(3, || 1, 2)"
         ))
         .expect_recursive_group_does_not_settle("f", "Pair<T, ");
+    // The requirement is named as the contract of its function numbers its effects.
+    TestSession::new()
+        .fail_compilation(&format!(
+            "{prelude}
+fn h<U, ! H>(x: U, g: () -> int ! H, n: int) -> int {{
+    if n == 0 {{
+        0
+    }} else {{
+        f(x, step(x, g), n - 1)
+    }}
+}}
+fn f<T, ! F>(x: T, g: () -> int ! F, n: int) -> int {{ h(x, g, n) }}"
+        ))
+        .expect_recursive_group_does_not_settle("h", "Pair<T, () -> int ! F>");
     // The requirement written with its output equal to its input is a finite contract.
     assert_val_eq!(
         TestSession::new().run(&format!(

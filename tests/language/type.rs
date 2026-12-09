@@ -1610,3 +1610,104 @@ fn defaulting_a_literal_keeps_a_signature_that_its_output_reaches_generic() {
     assert_val_eq!(session.run(&format!("{src}f(2.5)")), float(3.5));
     assert_val_eq!(session.run(&format!("{src}f(2)")), int(3));
 }
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn diagnostics_name_the_generics_that_the_source_writes() {
+    let mismatch = |src: &str| match TestSession::new().fail_compilation(src).into_inner() {
+        CompilationErrorImpl::TypeMismatch {
+            current_ty,
+            expected_ty,
+            ..
+        } => (current_ty, expected_ty),
+        other => panic!("expected TypeMismatch, got {other:?}"),
+    };
+    // An effect generic.
+    assert_eq!(
+        mismatch("struct Cb<! E>(() -> int ! E)\nfn g<! E>(x: Cb<! E>) -> int { x }"),
+        ("Cb<! E>".into(), "int".into())
+    );
+    // The type of `x` is the class of `Left` and `Right`: an error is named by the generics of
+    // the function that it is in.
+    let pair = |left: &str, right: &str| {
+        format!(
+            "struct W<T>(T)
+            fn left<Left>(x: W<Left>) -> W<Left> {{ {left}right(x) }}
+            fn right<Right>(x: W<Right>) -> W<Right> {{ {right}left(x) }}"
+        )
+    };
+    assert_eq!(
+        mismatch(&pair("", "let z: int = x; ")),
+        ("W<Right>".into(), "int".into())
+    );
+    assert_eq!(
+        mismatch(&pair("let z: int = x; ", "")),
+        ("W<Left>".into(), "int".into())
+    );
+    // An unknown whose letter is a written name, or names a type, is marked.
+    assert_eq!(
+        mismatch("fn f<B>(x: [B], y: [_]) -> ([B], int) { y }"),
+        ("[?B]".into(), "([B], int)".into())
+    );
+    assert_eq!(
+        mismatch("fn f<B>(x: [B], y: [_]) -> ([B], [_]) { y }"),
+        ("[?B]".into(), "([B], [C])".into())
+    );
+    assert_eq!(
+        mismatch("struct A(int)\nfn f(x, y: A) { let z: int = (x, y); 0 }"),
+        ("(?A, A)".into(), "int".into())
+    );
+    // A written name stays taken when inference merges its generic with another.
+    assert_eq!(
+        mismatch(
+            "struct W<T>(T)
+            fn f<Elem, C>(x: W<Elem>, y: W<C>, z) { let same: W<Elem> = y; let wrong: int = (x, y, z); 0 }"
+        ),
+        ("(W<Elem>, W<Elem>, ?C)".into(), "int".into())
+    );
+    // The generics of a subscript name types in its shared header too.
+    let mut session = TestSession::new();
+    session.allow_experimental();
+    let error = session.fail_compilation(
+        "trait Get<Self |-> Out> { fn get(x: Self) -> Out; }
+        struct W<T>(T)
+        subscript foo<Elem>(slot: &mut int, x: Elem) -> int
+        where Elem: Get<Out = W<Elem>>, Elem: Get<Out = int> {
+            ref { yield slot }
+            mut { yield slot }
+        }",
+    );
+    match error.into_inner() {
+        CompilationErrorImpl::TypeMismatch {
+            current_ty,
+            expected_ty,
+            ..
+        } => assert!(
+            [&current_ty, &expected_ty].contains(&&"W<Elem>".to_string()),
+            "{current_ty} vs {expected_ty}"
+        ),
+        other => panic!("expected TypeMismatch, got {other:?}"),
+    }
+    // The final checks of an impl name its generics.
+    match TestSession::new()
+        .fail_compilation(
+            "trait Get<Self |-> Out> { fn get(x: Self) -> Out; }
+            struct W<T>(T)
+            impl<Elem, Other> Get for <Self = W<Elem> |-> Out = W<Other>> { fn get(x) { get(x) } }",
+        )
+        .into_inner()
+    {
+        CompilationErrorImpl::TraitImplOutputNotDetermined { output_ty, .. } => {
+            assert_eq!(output_ty, "W<Other>")
+        }
+        other => panic!("expected TraitImplOutputNotDetermined, got {other:?}"),
+    }
+    assert_eq!(
+        mismatch(
+            "trait K<Self> { const C: Self; fn id(v: Self) -> Self; }
+            struct W<T>(T)
+            impl<Elem> K for W<Elem> { const C = 1; fn id(v) { v } }"
+        ),
+        ("int".into(), "W<Elem>".into())
+    );
+}

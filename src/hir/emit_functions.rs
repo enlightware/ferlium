@@ -158,6 +158,13 @@ pub(super) struct EmitFunctionInput<'a> {
 }
 
 impl<'a> EmitFunctionInput<'a> {
+    /// Where the generics that the function writes name types: its definition, which for a body
+    /// of a subscript is the subscript, with the header that its bodies share.
+    pub(super) fn generics_span(&self) -> Location {
+        self.subscript
+            .map_or(self.function.span, |subscript| subscript.span)
+    }
+
     pub(super) fn normal(function: &'a ast::DModuleFunction) -> Self {
         Self {
             function,
@@ -1089,6 +1096,8 @@ struct Settlement {
     left_out: Vec<Option<InternalCompilationError>>,
     /// For each function, its name, its written type generics and their types.
     written_types: Vec<(ast::UstrSpan, Vec<ast::UstrSpan>, Vec<Type>)>,
+    /// For each function, what names its generics give.
+    generics: Vec<FunctionGenerics>,
     /// For each reference, the effect that the round in progress gave to each effect variable
     /// of the contract of the function that it names.
     reference_effects: Vec<EffectsInstSubst>,
@@ -1103,6 +1112,14 @@ struct Settlement {
     written_leaves: Vec<Option<Vec<PubTypeConstraint>>>,
     /// The trait `Value`, which a complete clause leaves to the callers of type variables.
     value_trait: TraitId,
+}
+
+/// What names the generics of a function of a group give.
+struct FunctionGenerics {
+    /// Where they name types.
+    span: Location,
+    /// The names of its effect generics, which its contract numbers first.
+    effects: Vec<Ustr>,
 }
 
 impl Settlement {
@@ -1170,7 +1187,7 @@ impl Settlement {
                 if error.is_resource_limit() {
                     return Err(error);
                 }
-                self.leave_out(index, error);
+                self.leave_out(index, error, ty_inf);
                 return Ok(false);
             }
         }
@@ -1191,8 +1208,24 @@ impl Settlement {
 
     /// Leaves the definition that the function at `index` is a body of out of the round in
     /// progress, for `error`.
-    fn leave_out(&mut self, index: usize, error: InternalCompilationError) {
-        self.left_out[self.units[index]] = Some(error);
+    fn leave_out(
+        &mut self,
+        index: usize,
+        error: InternalCompilationError,
+        ty_inf: &mut UnifiedTypeInference,
+    ) {
+        self.left_out[self.units[index]] = Some(self.name_error(index, error, ty_inf));
+    }
+
+    /// `error` of the function at `index`, named by the generics of that function in `ty_inf`,
+    /// the inference of the round in progress, which a later round does not keep.
+    fn name_error(
+        &self,
+        index: usize,
+        error: InternalCompilationError,
+        ty_inf: &mut UnifiedTypeInference,
+    ) -> InternalCompilationError {
+        ty_inf.name_error_at(error, self.generics[index].span)
     }
 
     /// Gives each reference that a body of the definition at `index` makes an instance of the
@@ -1446,35 +1479,36 @@ impl Settlement {
         let growing = next
             .iter()
             .zip(&self.contracts)
-            .zip(&self.written_types)
-            .find_map(|((next, contract), (_, params, roots))| {
+            .zip(&self.generics)
+            .find_map(|((next, contract), generics)| {
                 let (before, after) = (without_effects(contract), without_effects(next));
                 let count =
                     |all: &[PubTypeConstraint], one| all.iter().filter(|r| *r == one).count();
                 let position = after
                     .iter()
                     .position(|one| count(&after, one) > count(&before, one))?;
-                // A contract has the types of the baseline, which the written generics name.
-                let names = roots
-                    .iter()
-                    .zip(params)
-                    .filter_map(|(root, param)| {
-                        // Only names the types of the message: a root that is too large to
-                        // substitute is left unnamed.
-                        let root = ty_inf.substitute_in_type(*root).ok()?;
-                        Some((*root.data().as_variable()?, param.0))
-                    })
-                    .collect::<FxHashMap<_, _>>();
-                Some((next.scheme.constraints[position].clone(), names))
+                Some((next.scheme.constraints[position].clone(), generics))
             });
-        let (growing, type_names) = growing.unzip();
-        internal_compilation_error!(RecursiveGroupDoesNotSettle {
+        let (growing, generics) = growing.unzip();
+        let error = internal_compilation_error!(RecursiveGroupDoesNotSettle {
             function: first.0,
             rounds: self.rounds_done,
             growing,
-            type_names: type_names.unwrap_or_default(),
             span: first.1,
-        })
+        });
+        // A contract has the types of the baseline, which the generics of its function name, and
+        // numbers its effects itself, its written ones first.
+        match generics {
+            Some(generics) => {
+                let mut names = ty_inf.written_names_at(generics.span);
+                let effects = generics.effects.iter().enumerate();
+                names.effs = effects
+                    .map(|(index, name)| (EffectVar::new(index as u32), *name))
+                    .collect();
+                error.with_written_names(|| names)
+            }
+            None => error,
+        }
     }
 }
 
@@ -1566,7 +1600,6 @@ fn baseline_requirements<'a>(
             ReductionLeaves::Public,
             false,
             input.function,
-            roots,
             *id,
             output,
             others,
@@ -2088,9 +2121,8 @@ fn undeclared_default_requirement(
 /// The requirements that function `id` publishes, from those, `constraints`, that its types
 /// reach: those that are not `leaves` are replaced by the leaves that give their evidence, and
 /// the body records how. `None` if all are public already and the leaves are the public ones.
-/// `rigid` are the types that the requirements must not determine, and `written_roots` the
-/// written type generics of the function. If the function is `exported`, what it publishes must
-/// be public, written requirements included.
+/// `rigid` are the types that the requirements must not determine. If the function is
+/// `exported`, what it publishes must be public, written requirements included.
 #[allow(clippy::too_many_arguments)]
 fn reduced_requirements(
     constraints: &[PubTypeConstraint],
@@ -2098,7 +2130,6 @@ fn reduced_requirements(
     leaves: ReductionLeaves<'_>,
     exported: bool,
     function: &ast::DModuleFunction,
-    written_roots: &[Type],
     id: LocalFunctionId,
     output: &mut Module,
     others: &Modules,
@@ -2113,19 +2144,6 @@ fn reduced_requirements(
     {
         return Ok(None);
     }
-    let type_names = |ty_inf: &mut UnifiedTypeInference| {
-        function
-            .generic_params
-            .type_params()
-            .iter()
-            .zip(written_roots)
-            .filter_map(|(name, root)| {
-                // Only names the types of a message: a root too large to substitute is unnamed.
-                let root = ty_inf.substitute_in_type(*root).ok()?;
-                Some((*root.data().as_variable()?, name.0))
-            })
-            .collect::<Vec<_>>()
-    };
     let reduced = match solver.reduce_public_requirements(
         constraints.to_vec(),
         rigid,
@@ -2134,7 +2152,7 @@ fn reduced_requirements(
         solver_arena,
     ) {
         Ok(reduced) => reduced,
-        Err(error) => return Err(error.with_private_requirement_names(type_names(ty_inf))),
+        Err(error) => return Err(ty_inf.name_error_at(error, function.span)),
     };
     if exported
         && let Some(private) = reduced
@@ -2142,13 +2160,11 @@ fn reduced_requirements(
             .iter()
             .find(|requirement| !solver.requirement_is_public(requirement))
     {
-        return Err(internal_compilation_error!(
-            PrivateRequirementInPublicContract {
-                requirement: private.clone(),
-                type_names: type_names(ty_inf).into_iter().collect(),
-                span: private.use_site(),
-            }
-        ));
+        let error = internal_compilation_error!(PrivateRequirementInPublicContract {
+            requirement: private.clone(),
+            span: private.use_site(),
+        });
+        return Err(ty_inf.name_error_at(error, function.span));
     }
     let generated = solver.finish().commit(
         &mut output.functions,
@@ -2435,7 +2451,8 @@ where
         .map(|trait_ctx| {
             declare_trait_impl(trait_ctx, &ModuleEnv::new(output, others), &mut ty_inf)
         })
-        .transpose()?;
+        .transpose()
+        .map_err(|error| ty_inf.name_error(error))?;
     let declarations = declare_functions(
         output,
         others,
@@ -2445,7 +2462,8 @@ where
         capabilities,
         &mode,
         &mut ty_inf,
-    )?;
+    )
+    .map_err(|error| ty_inf.name_error(error))?;
     let mut bodies = infer_bodies(
         output,
         others,
@@ -2458,8 +2476,9 @@ where
         warnings,
         &declarations,
         &mut ty_inf,
-    )?;
-    let ty_inf = solve_types(
+    )
+    .map_err(|error| ty_inf.name_error(error))?;
+    let mut ty_inf = solve_types(
         output,
         solver_arena,
         others,
@@ -2468,7 +2487,7 @@ where
         ty_inf,
     )?;
     // Fourth pass: default orphan constraints and substitute types.
-    match (trait_ctx, impl_head) {
+    let emitted = match (trait_ctx, impl_head) {
         (Some(trait_ctx), Some(impl_head)) => publish_trait_impl(
             output,
             solver_arena,
@@ -2479,7 +2498,7 @@ where
             impl_head,
             declarations,
             bodies,
-            ty_inf,
+            &mut ty_inf,
         ),
         _ => publish_functions(
             output,
@@ -2490,9 +2509,10 @@ where
             mode,
             declarations,
             bodies,
-            ty_inf,
+            &mut ty_inf,
         ),
-    }
+    };
+    emitted.map_err(|error| ty_inf.name_error(error))
 }
 
 /// The functions of a group and what their declarations give, in the order of the group.
@@ -2592,7 +2612,7 @@ fn declare_trait_impl(
     let explicit_eff_quantifiers = &trait_ctx.generic_effect_param_names;
     let outer_annotation_eff_var_count = explicit_eff_quantifiers.len();
     if !explicit_quantifiers.is_empty() || !explicit_eff_quantifiers.is_empty() {
-        let eff_subst = explicit_eff_quantifiers
+        let eff_subst: EffectsInstSubst = explicit_eff_quantifiers
             .iter()
             .enumerate()
             .map(|(index, name)| {
@@ -2607,6 +2627,18 @@ fn declare_trait_impl(
         if !trait_ctx.generic_type_params.is_empty() {
             ty_inf.add_declared_generics(ty_subst.values().copied());
         }
+        // The names that the header gives, declared or not, name types in all its methods.
+        let declared = trait_ctx.generic_type_params.iter().map(|(name, _)| *name);
+        let named = declared.chain(trait_ctx.implicit_type_params.iter().copied());
+        let written_tys = named
+            .enumerate()
+            .filter_map(|(index, name)| Some((name, *ty_subst.get(&TypeVar::new(index as u32))?)));
+        let effect_names = trait_ctx.generic_effect_param_names.iter();
+        let written_effs = effect_names.enumerate().filter_map(|(index, name)| {
+            let eff = eff_subst.get(&EffectVar::new(index as u32))?;
+            Some((*name, eff.to_single_variable()?))
+        });
+        ty_inf.add_written_generics(None, written_tys, written_effs);
         impl_annotation_subst = Some((ty_subst, eff_subst));
     }
     let explicit_trait_impl = trait_ctx.for_trait.map(|for_trait| {
@@ -3082,6 +3114,14 @@ where
                     .expect("a written effect generic maps to a variable")
             })
             .collect();
+        // The names that these generics give to the types of an error in this function.
+        ty_inf.add_written_generics(
+            Some(input.generics_span()),
+            (generic_params.type_params().iter().map(|(name, _)| *name))
+                .zip(explicit_root_tys.iter().copied()),
+            (generic_params.effect_params().iter().map(|(name, _)| *name))
+                .zip(written_effects.iter().copied()),
+        );
         if let GroupMode::Settle { shapes, .. } = mode {
             // The shape gives the types, and the places of the effects to infer.
             let shape = &shapes[local_fns.len()];
@@ -3705,7 +3745,7 @@ fn solve_types(
         associated_lambdas,
         ..
     } = bodies;
-    // Third pass, perform the unification.
+    // Third pass, perform the unification, which names its own errors.
     let mut solver = trait_solver_from_module!(output, others);
     let mut ty_inf = ty_inf.unify(&mut solver, solver_arena)?;
     ty_inf.set_publication_inputs(
@@ -3722,13 +3762,16 @@ fn solve_types(
             })
             .chain(function_explicit_root_tys.iter().flatten().copied()),
     );
-    ty_inf.prepare_type_bounds()?;
+    ty_inf
+        .prepare_type_bounds()
+        .map_err(|error| ty_inf.name_error(error))?;
     let generated = solver.finish().commit(
         &mut output.functions,
         &mut output.def_table,
         pending_functions,
     );
-    elaborate_generated_functions(output, others, pending_functions, generated)?;
+    elaborate_generated_functions(output, others, pending_functions, generated)
+        .map_err(|error| ty_inf.name_error(error))?;
     let module_env = ModuleEnv::new(output, others);
     ty_inf.log_debug_substitution_tables(module_env);
     ty_inf.log_debug_constraints(module_env);
@@ -3741,18 +3784,19 @@ fn solve_types(
             let descr = pending_functions
                 .get_mut(&function_id)
                 .expect("expected pending function body");
-            ty_inf.resolve_body_and_activate_value_constraints(
-                &mut descr.code.arena,
-                descr.code.entry_node_id,
-                &mut descr.locals,
-                &mut descr.code.held_values,
-                SettlementStage::BeforeDefaulting,
-                value_trait_id,
-                module_env,
-            )?;
+            ty_inf
+                .resolve_body_and_activate_value_constraints(
+                    &mut descr.code.arena,
+                    descr.code.entry_node_id,
+                    &mut descr.locals,
+                    &mut descr.code.held_values,
+                    SettlementStage::BeforeDefaulting,
+                    value_trait_id,
+                    module_env,
+                )
+                .map_err(|error| ty_inf.name_error(error))?;
         }
     }
-
     Ok(ty_inf)
 }
 
@@ -3769,7 +3813,7 @@ fn publish_trait_impl<'a, F, I>(
     head: ImplHead,
     declarations: GroupDeclarations,
     bodies: GroupBodies,
-    mut ty_inf: UnifiedTypeInference,
+    ty_inf: &mut UnifiedTypeInference,
 ) -> Result<Emitted, InternalCompilationError>
 where
     I: Iterator<Item = EmitFunctionInput<'a>>,
@@ -3857,7 +3901,7 @@ where
             protected.extend(ty_inf.substitute_in_fn_type(fn_ty)?.inner_ty_vars());
         }
         default_unconstrained_types_to_never(
-            &mut ty_inf,
+            ty_inf,
             function_bodies(&local_fns, &associated_lambdas, &pending_functions),
             protected,
             ModuleEnv::new(output, others),
@@ -3882,7 +3926,7 @@ where
                     .fill_with_inner_effect_vars(&mut head_effect_vars);
             }
         }
-        minimize_body_effects(output, &[], head_effect_vars, &mut ty_inf)?;
+        minimize_body_effects(output, &[], head_effect_vars, ty_inf)?;
         ty_inf.finalize_effects()?;
 
         // Body inference may not specialize written generics. Context reduction below may
@@ -3928,22 +3972,6 @@ where
             None => None,
         };
         if let Some(leaves) = leaves {
-            let type_names = |ty_inf: &mut UnifiedTypeInference| {
-                impl_ctx
-                    .generic_type_params
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, name)| {
-                        let root = *impl_annotation_subst
-                            .as_ref()?
-                            .0
-                            .get(&TypeVar::new(index as u32))?;
-                        // Only names the types of a message, as above.
-                        let root = ty_inf.substitute_in_type(root).ok()?;
-                        Some((*root.data().as_variable()?, name.0))
-                    })
-                    .collect::<Vec<_>>()
-            };
             ty_inf.normalize_remaining_constraints()?;
             let constraints = ty_inf.remaining_constraints().to_vec();
             let mut solver = trait_solver_from_module!(output, others);
@@ -3951,13 +3979,11 @@ where
                 constraints,
                 &input_tys,
                 leaves,
-                &mut ty_inf,
+                ty_inf,
                 solver_arena,
             ) {
                 Ok(constraints) => constraints,
-                Err(error) => {
-                    return Err(error.with_private_requirement_names(type_names(&mut ty_inf)));
-                }
+                Err(error) => return Err(ty_inf.name_error(error)),
             };
             // What an exportable impl writes is published as written.
             if exportable
@@ -3966,13 +3992,11 @@ where
                     .iter()
                     .find(|requirement| !solver.requirement_is_public(requirement))
             {
-                return Err(internal_compilation_error!(
-                    PrivateRequirementInPublicContract {
-                        requirement: private.clone(),
-                        type_names: type_names(&mut ty_inf).into_iter().collect(),
-                        span: private.use_site(),
-                    }
-                ));
+                let error = internal_compilation_error!(PrivateRequirementInPublicContract {
+                    requirement: private.clone(),
+                    span: private.use_site(),
+                });
+                return Err(ty_inf.name_error(error));
             }
             trait_output.evidence_plan = constraints.evidence;
             for id in &local_fns {
@@ -3984,7 +4008,7 @@ where
                 }
             }
             let requirements = match &complete_clause {
-                Some(complete) => complete.without_held(constraints.requirements, &mut ty_inf)?,
+                Some(complete) => complete.without_held(constraints.requirements, ty_inf)?,
                 None => constraints.requirements,
             };
             ty_inf.replace_remaining_constraints(requirements);
@@ -4025,16 +4049,16 @@ where
         &mut pending_functions,
         &associated_lambdas,
         &local_fns,
-        &ty_inf,
+        ty_inf,
     );
     substitute_and_canonicalize_functions(
         output,
         &mut pending_functions,
         &associated_lambdas,
         &local_fns,
-        &mut ty_inf,
+        ty_inf,
     )?;
-    check_declared_effects_not_combined(output, &associated_lambdas, &local_fns, &mut ty_inf)?;
+    check_declared_effects_not_combined(output, &associated_lambdas, &local_fns, ty_inf)?;
 
     // Resolve input and output types and output effects.
     ty_inf.substitute_in_types_in_place(&mut trait_output.input_tys)?;
@@ -4042,7 +4066,7 @@ where
     // What the methods perform, as minimization left it, which includes what the header writes.
     ty_inf.substitute_in_effect_types_in_place(&mut trait_output.output_effs);
 
-    trait_output.evidence_plan.substitute(&mut ty_inf)?;
+    trait_output.evidence_plan.substitute(ty_inf)?;
     for requirement in written_requirements(&mut trait_output) {
         *requirement = ty_inf.substitute_in_constraint(requirement)?;
     }
@@ -4367,7 +4391,7 @@ fn publish_functions<'a, F, I>(
     mode: GroupMode<'_>,
     declarations: GroupDeclarations,
     bodies: GroupBodies,
-    mut ty_inf: UnifiedTypeInference,
+    ty_inf: &mut UnifiedTypeInference,
 ) -> Result<Emitted, InternalCompilationError>
 where
     I: Iterator<Item = EmitFunctionInput<'a>>,
@@ -4400,12 +4424,12 @@ where
         function_explicit_root_tys,
         &mut pending_functions,
         &associated_lambdas,
-        &mut ty_inf,
+        ty_inf,
     )?;
     if matches!(mode, GroupMode::Discover) {
         let shapes = discovered_shapes(
             output,
-            &mut ty_inf,
+            ty_inf,
             ast_functions(),
             local_fns,
             function_explicit_root_tys,
@@ -4427,7 +4451,7 @@ where
         }
     }
     default_unconstrained_types_to_never(
-        &mut ty_inf,
+        ty_inf,
         function_bodies(local_fns, &associated_lambdas, &pending_functions),
         protected,
         ModuleEnv::new(output, others),
@@ -4489,7 +4513,7 @@ where
             *exported,
             &mut pending_functions,
             &associated_lambdas,
-            &mut ty_inf,
+            ty_inf,
             solver_arena,
         )?;
         Some(Settlement {
@@ -4518,6 +4542,14 @@ where
                     (input.item_name(), params, roots.clone())
                 })
                 .collect(),
+            generics: ast_functions()
+                .map(|input| FunctionGenerics {
+                    span: input.generics_span(),
+                    effects: (input.function.generic_params.effect_params().iter())
+                        .map(|(name, _)| *name)
+                        .collect(),
+                })
+                .collect(),
             reference_effects: Vec::new(),
             answered_applications: ty_inf.answered_applications(),
             alike: FxHashMap::default(),
@@ -4530,7 +4562,7 @@ where
     let function_leading_effects = loop {
         if let Some(settlement) = &mut settlement {
             let started = settlement.start_round(
-                &mut ty_inf,
+                ty_inf,
                 &mut pending_functions,
                 output,
                 others,
@@ -4554,7 +4586,7 @@ where
             &mut pending_functions,
             &associated_lambdas,
             &recursive_function_ids,
-            &mut ty_inf,
+            ty_inf,
         )?
         else {
             continue;
@@ -4567,12 +4599,7 @@ where
                 .expect("a group has a function")
                 .item_name();
             // The signatures number their effects as the contracts do.
-            match settlement.end_round(
-                &mut ty_inf,
-                function_written_effects,
-                first,
-                round_errors,
-            )? {
+            match settlement.end_round(ty_inf, function_written_effects, first, round_errors)? {
                 Some(numbered) => function_leading_effects = numbered,
                 None => continue,
             }
@@ -4589,7 +4616,7 @@ where
             &declarations,
             &mut pending_functions,
             &associated_lambdas,
-            &mut ty_inf,
+            ty_inf,
         )?;
     }
 
@@ -4620,7 +4647,7 @@ where
                 &function_leading_effects,
                 &function_effect_substs,
                 &quantifier_counts,
-                &mut ty_inf,
+                ty_inf,
             )
         }
         None => vec![FxHashMap::default(); local_fns.len()],
@@ -4841,18 +4868,13 @@ where
         // determined by one that a later contract brings: its function is left out.
         let function = match &*error {
             CompilationErrorImpl::AmbiguousEffectGeneric { span, .. } => {
-                ast_functions().position(|input| {
-                    let function = input.function.span;
-                    function.source_id() == span.source_id()
-                        && function.start() <= span.start()
-                        && span.end() <= function.end()
-                })
+                ast_functions().position(|input| input.function.span.contains(*span))
             }
             _ => None,
         };
         match (&mut *settlement, function) {
             (Some(settlement), Some(index)) if !settlement.is_left_out(index) => {
-                settlement.leave_out(index, error);
+                settlement.leave_out(index, error, ty_inf);
                 return Ok(None);
             }
             _ => return Err(error),
@@ -4907,7 +4929,7 @@ where
                 }
             }
             if let Some((index, error)) = left_out {
-                settlement.leave_out(index, error);
+                settlement.leave_out(index, error, ty_inf);
                 return Ok(None);
             }
         } else {
@@ -4935,11 +4957,11 @@ where
             slice::from_ref(id),
             ty_inf,
         );
-        match checked {
-            Err(error) if settlement.is_some() => {
-                round_error.get_or_insert(error);
+        match (checked, &*settlement) {
+            (Err(error), Some(settlement)) => {
+                round_error.get_or_insert(settlement.name_error(index, error, ty_inf));
             }
-            checked => checked?,
+            (checked, _) => checked?,
         }
     }
 
@@ -5196,13 +5218,13 @@ where
             }
             Ok(())
         })();
-        match published {
+        match (published, &*settlement) {
             // A resource limit fails compilation, rather than being kept for the end of the
             // round, which discards it if the contracts change.
-            Err(error) if settlement.is_some() && !error.is_resource_limit() => {
-                *round_error = Some(error)
+            (Err(error), Some(settlement)) if !error.is_resource_limit() => {
+                *round_error = Some(settlement.name_error(index, error, ty_inf))
             }
-            published => published?,
+            (published, _) => published?,
         }
     }
 
@@ -5322,7 +5344,6 @@ where
             leaves,
             input.is_exported(),
             input.function,
-            explicit_roots,
             *id,
             output,
             others,

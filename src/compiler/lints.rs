@@ -20,11 +20,7 @@ fn is_unreachable(location: Location, warnings: &[CompilationWarning]) -> bool {
     warnings.iter().any(|warning| match warning {
         CompilationWarning::UnreachableCode {
             location: unreachable,
-        } => {
-            unreachable.source_id() == location.source_id()
-                && unreachable.start() <= location.start()
-                && unreachable.end() >= location.end()
-        }
+        } => unreachable.contains(location),
         CompilationWarning::NeedlessReturn { .. } => false,
     })
 }

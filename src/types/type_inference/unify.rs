@@ -22,13 +22,14 @@ use super::{
     speculation::{Snapshotting, Speculation},
     tables::{ConstraintsSnapshot, Revision, RevisionedConstraints, RevisionedTable},
     type_bounds::{TypeBound, TypeBounds},
+    written_generics::{WrittenGenerics, WrittenVariables},
 };
 use crate::{
     FxHashMap, FxHashSet,
     compiler::error::{
         ADTAccessType, CompilationErrorImpl, FieldAccessSite, InfiniteTypeKind,
         InternalCompilationError, InvalidRecordFieldContext, InvalidSubscriptUseKind,
-        MutabilityMustBeContext, MutabilityMustBeWhat,
+        MutabilityMustBeContext, MutabilityMustBeWhat, WrittenNames,
     },
     hir::{NodeArena, value::LiteralValue},
     internal_compilation_error,
@@ -177,6 +178,8 @@ pub struct UnifiedTypeInference {
     /// See [`TypeInference::contract_constraints`].
     contract_constraints: Vec<PubTypeConstraint>,
     pub(super) declared_generics: Vec<Type>,
+    /// See [`TypeInference::written_generics`].
+    written_generics: WrittenGenerics,
     pub(super) evidence_uses: EvidenceUses,
     pub(super) ty_unification_table: RevisionedTable<TyVarKey>,
     /// Remaining constraints that cannot be solved, will be part of the resulting type scheme
@@ -316,6 +319,43 @@ impl ConstraintPassAggregation<'_> {
 }
 
 impl UnifiedTypeInference {
+    /// `error`, with the variables of its types named by the generics written where it is found.
+    pub(crate) fn name_error(
+        &mut self,
+        error: InternalCompilationError,
+    ) -> InternalCompilationError {
+        self.name_error_in(error, None)
+    }
+
+    /// `error`, with the variables of its types named by the generics written at `owner`, the
+    /// declaration that the error is about.
+    pub(crate) fn name_error_at(
+        &mut self,
+        error: InternalCompilationError,
+        owner: Location,
+    ) -> InternalCompilationError {
+        self.name_error_in(error, Some(owner))
+    }
+
+    /// The names that the generics written at `owner` give to the variables of its types now.
+    pub(crate) fn written_names_at(&mut self, owner: Location) -> WrittenNames {
+        let written = mem::take(&mut self.written_generics);
+        let names = written.names_at(Some(owner), self);
+        self.written_generics = written;
+        names
+    }
+
+    fn name_error_in(
+        &mut self,
+        error: InternalCompilationError,
+        at: Option<Location>,
+    ) -> InternalCompilationError {
+        let written = mem::take(&mut self.written_generics);
+        let error = written.name_error(error, at, self);
+        self.written_generics = written;
+        error
+    }
+
     pub(crate) fn given_used_by(&self, owner: LocalFunctionId, given: GivenId) -> bool {
         self.evidence_uses.used_by(owner, given)
     }
@@ -968,6 +1008,7 @@ impl UnifiedTypeInference {
             derived_constraints,
             contract_constraints,
             declared_generics,
+            written_generics,
             evidence_uses,
             ty_unification_table,
             ty_constraints,
@@ -993,6 +1034,7 @@ impl UnifiedTypeInference {
             derived_constraints,
             contract_constraints,
             declared_generics,
+            written_generics,
             evidence_uses,
             ty_unification_table: ty_unification_table.into(),
             remaining_ty_constraints: RevisionedConstraints::default(),
@@ -1165,9 +1207,11 @@ impl UnifiedTypeInference {
             (Err(error), Some(mutability_error))
                 if matches!(*error, CompilationErrorImpl::MutabilityMustBe { .. }) =>
             {
-                return Err(mutability_error);
+                return Err(unified_ty_inf.name_error(mutability_error));
             }
-            (Err(error), _) | (Ok(_), Some(error)) => return Err(error),
+            (Err(error), _) | (Ok(_), Some(error)) => {
+                return Err(unified_ty_inf.name_error(error));
+            }
             (Ok(remaining_constraints), None) => remaining_constraints,
         };
 
@@ -5047,5 +5091,17 @@ mod given_tests {
         );
         assert!(inference.given_used_by(owner, GivenId(1)));
         assert!(!inference.given_used_by(owner, GivenId(0)));
+    }
+}
+
+impl WrittenVariables for UnifiedTypeInference {
+    fn type_variable(&mut self, ty: Type) -> Option<TypeVar> {
+        // A type too large to substitute is left unnamed: naming is not worth an error.
+        let ty = self.substitute_in_type(ty).ok()?;
+        ty.data().as_variable().copied()
+    }
+
+    fn effect_class(&mut self, var: EffectVar) -> EffectVar {
+        self.effects.class_root(var)
     }
 }

@@ -1515,7 +1515,8 @@ impl ModuleEmission<'_> {
                     span: imp.span,
                 },
                 &trait_solver_from_module!(output, others),
-            )?;
+            )
+            .map_err(|error| error.with_written_names(|| emit_output.generic_names.written()))?;
             let public = output.is_trait_impl_exportable(trait_id, &emit_output.input_tys, others);
             let associated_const_tys = trait_def_for_consts
                 .instantiate_associated_const_tys_for_tys(

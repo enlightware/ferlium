@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 use crate::{
     Location, SourceId, SourceTable,
     compiler::{
-        error::{CompilationError, CompilationErrorImpl, FieldAccessSite},
+        error::{CompilationError, CompilationErrorImpl, FieldAccessSite, Scope},
         session::{CompilationRevision, SourceVersion},
     },
     format::FormatWith,
@@ -130,23 +130,29 @@ pub(crate) fn diagnostics_from_error(
         severity: DiagnosticSeverity::Error,
     };
 
+    if let CompilationErrorImpl::ParsingFailed(errors) = error.deref() {
+        return errors
+            .iter()
+            .map(|(message, location)| ModuleDiagnostic {
+                module_id,
+                source_version,
+                compilation_revision,
+                source_id,
+                location: *location,
+                message: message.clone(),
+                severity: DiagnosticSeverity::Error,
+            })
+            .collect();
+    }
+    error_locations(error).into_iter().map(diagnostic).collect()
+}
+
+/// The places in the source that `error` is about, the first being where it is found.
+pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<Location> {
     use CompilationErrorImpl::*;
-    let locations: Vec<Location> = match error.deref() {
+    match error {
         CompilerLimitExceeded(error) => vec![error.span],
-        ParsingFailed(errors) => {
-            return errors
-                .iter()
-                .map(|(message, location)| ModuleDiagnostic {
-                    module_id,
-                    source_version,
-                    compilation_revision,
-                    source_id,
-                    location: *location,
-                    message: message.clone(),
-                    severity: DiagnosticSeverity::Error,
-                })
-                .collect();
-        }
+        ParsingFailed(errors) => errors.iter().map(|(_, location)| *location).collect(),
         NameDefinedMultipleTimes {
             first_occurrence,
             second_occurrence,
@@ -406,7 +412,5 @@ pub(crate) fn diagnostics_from_error(
             existing_span,
             ..
         } => existing_span.map_or_else(|| vec![*impl_span], |span| vec![*impl_span, span]),
-    };
-
-    locations.into_iter().map(diagnostic).collect()
+    }
 }
