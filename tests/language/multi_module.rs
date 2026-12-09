@@ -3723,7 +3723,7 @@ fn an_exported_function_reads_a_field_of_a_private_type_through_a_private_implem
     // What the subscript requires is a requirement of the exported function.
     session
         .fail_compilation("a::marked(1.5)")
-        .expect_trait_impl_not_found("Mark", &["Self = float"]);
+        .expect_trait_impl_not_found("a::Mark", &["Self = float"]);
 }
 
 #[test]

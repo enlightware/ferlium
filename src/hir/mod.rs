@@ -1629,7 +1629,7 @@ impl<P: HirPhase> HirPayload<P> for B<TraitMethodApplication<P>> {
         let method_data = trait_def.method(self.method_index);
         let method_name = method_data.0;
         let method_def = &method_data.1;
-        let trait_name = trait_def.name;
+        let trait_name = env.module_env.written_trait_name(self.trait_id);
         writeln!(
             f,
             "{indent_str}trait method apply {method_name} (from {trait_name})"
@@ -1679,7 +1679,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitMethod> {
     ) -> fmt::Result {
         let trait_def = env.module_env.trait_def(self.trait_id);
         let method_name = trait_def.method(self.method_index).0;
-        let trait_name = trait_def.name;
+        let trait_name = env.module_env.written_trait_name(self.trait_id);
         writeln!(
             f,
             "{indent_str}get trait method {method_name} (from {trait_name})"
@@ -1718,7 +1718,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitAssociatedConst> {
         _indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_name = env.module_env.trait_def(self.trait_id).name;
+        let trait_name = env.module_env.written_trait_name(self.trait_id);
         let const_name = self.associated_const_name;
         writeln!(
             f,
@@ -1738,7 +1738,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitDictionary> {
         _indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_name = env.module_env.trait_def(self.trait_id).name;
+        let trait_name = env.module_env.written_trait_name(self.trait_id);
         writeln!(f, "{indent_str}get trait dictionary (from {trait_name})")
     }
 }

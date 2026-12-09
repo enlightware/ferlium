@@ -489,7 +489,11 @@ fn ide_annotations_name_no_generic_as_a_type_in_scope() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn ide_annotations_qualify_a_type_that_its_name_does_not_name() {
     let mut session = CompilerSession::new();
-    let foreign = "pub struct B(int) pub fn make() -> B { B(1) }";
+    let foreign = "pub struct B(int) pub fn make() -> B { B(1) } \
+        pub type Al = (int, bool); pub fn al() -> Al { (1, true) } \
+        pub type r#match = (bool, int); pub fn mt() -> r#match { (true, 1) } \
+        pub trait Tr<Self> { fn tr(x: Self) -> int; } \
+        pub fn use_tr<T>(x: T) -> int where T: Tr { tr(x) }";
     let uses = Uses::new_with_std;
     for name in ["foreign", "type"] {
         session
@@ -532,6 +536,63 @@ fn ide_annotations_qualify_a_type_that_its_name_does_not_name() {
         (
             "use foreign::*; fn f(x, y: B) { (x, y) }",
             "use foreign::*; fn f<A>(x: A, y: B) -> (A, B) where A: Value { (x, y) }",
+        ),
+        // Aliases and traits likewise.
+        (
+            "fn f() { r#type::al() }",
+            "fn f() -> r#type::Al { r#type::al() }",
+        ),
+        (
+            "fn f() { foreign::mt() }",
+            "fn f() -> foreign::r#match { foreign::mt() }",
+        ),
+        (
+            "fn f(x) { r#type::use_tr(x) }",
+            "fn f<A>(x: A) -> int where A: r#type::Tr { r#type::use_tr(x) }",
+        ),
+        (
+            "use foreign::Tr; fn f(x) { foreign::use_tr(x) }",
+            "use foreign::Tr; fn f<A>(x: A) -> int where A: Tr { foreign::use_tr(x) }",
+        ),
+    ] {
+        assert!(compiler.compile(src).is_none(), "{src} should compile");
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ide_annotations_keep_traits_of_one_name_apart_and_skip_aliases_out_of_reach() {
+    let mut session = CompilerSession::new();
+    for name in ["a", "b"] {
+        let source = "pub trait Mark<Self> {} impl Mark for int {} \
+            pub fn mark<T>(x: T) -> T where T: Mark { x } \
+            type Hidden = (bool, int); pub fn hidden() -> (bool, int) { (true, 1) } \
+            pub type Public = Leaf(int) | Next(Public); type Shadow = Public; \
+            pub fn public() -> Public { Leaf(1) } \
+            pub type Pair<T> = (T, T); type P<T> = (T, T); pub fn pair() -> (int, int) { (1, 2) }";
+        session
+            .compile_to(source, name, Path::single_str(name), Uses::new_with_std())
+            .unwrap();
+    }
+    let mut compiler = IdeCompiler::new_with_session_and_uses(session, Uses::new_with_std());
+    for (src, expected) in [
+        (
+            "fn f(x) { b::mark(a::mark(x)) }",
+            "fn f<A>(x: A) -> A where A: Value + a::Mark + b::Mark { b::mark(a::mark(x)) }",
+        ),
+        (
+            "fn f() { a::hidden() }",
+            "fn f() -> (bool, int) { a::hidden() }",
+        ),
+        // A private alias neither hides nor beats a public one of the same type.
+        (
+            "fn f() { a::public() }",
+            "fn f() -> a::Public { a::public() }",
+        ),
+        (
+            "fn f() { a::pair() }",
+            "fn f() -> a::Pair<int> { a::pair() }",
         ),
     ] {
         assert!(compiler.compile(src).is_none(), "{src} should compile");

@@ -3016,7 +3016,7 @@ impl CompilationError {
                 method_name,
                 trait_refs: trait_refs
                     .into_iter()
-                    .map(|trait_ref| env.trait_name(trait_ref).to_string())
+                    .map(|trait_ref| env.written_trait_name(trait_ref).to_string())
                     .collect(),
                 span,
             }),
@@ -3399,7 +3399,7 @@ impl CompilationError {
                 input_tys,
                 fn_span,
             } => compilation_error!(TraitImplNotFound {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
@@ -3413,7 +3413,7 @@ impl CompilationError {
                 mismatches,
                 fn_span,
             } => compilation_error!(TraitImplOutputEffectsMismatch {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
@@ -3427,7 +3427,7 @@ impl CompilationError {
                 input_tys,
                 fn_span,
             } => compilation_error!(TraitSolverRecursionLimitExceeded {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
@@ -3440,7 +3440,7 @@ impl CompilationError {
                 input_tys,
                 fn_span,
             } => compilation_error!(TraitSolverCycleDetected {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
@@ -3450,7 +3450,7 @@ impl CompilationError {
             }),
             MethodsNotPartOfTrait { trait_ref, spans } => {
                 compilation_error!(MethodsNotPartOfTrait {
-                    trait_ref: env.trait_name(trait_ref).to_string(),
+                    trait_ref: env.written_trait_name(trait_ref).to_string(),
                     spans
                 })
             }
@@ -3459,7 +3459,7 @@ impl CompilationError {
                 missings,
                 impl_span,
             } => compilation_error!(TraitMethodImplsMissing {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 missings,
                 impl_span,
             }),
@@ -3468,7 +3468,7 @@ impl CompilationError {
                 kind,
                 span,
             } => compilation_error!(InvalidTraitAssociatedConstImpl {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 kind,
                 span,
             }),
@@ -3477,7 +3477,7 @@ impl CompilationError {
                 input_tys,
                 impl_span,
             } => compilation_error!(TraitImplOrphanRuleViolation {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: input_tys
                     .iter()
                     .zip(env.trait_def(trait_ref).input_type_names.iter())
@@ -3490,7 +3490,7 @@ impl CompilationError {
                 private_ty,
                 impl_span,
             } => compilation_error!(PublicTraitImplMentionsPrivateType {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 private_ty: private_ty.format_with(env).to_string(),
                 impl_span,
             }),
@@ -3507,7 +3507,7 @@ impl CompilationError {
                 restriction,
                 impl_span,
             } => compilation_error!(TraitImplInputRestrictsEffect {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_ty: input_ty.format_with(env).to_string(),
                 restriction,
                 impl_span,
@@ -3523,7 +3523,7 @@ impl CompilationError {
                 output_ty,
                 impl_span,
             } => compilation_error!(TraitImplOutputNotDetermined {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 output_ty: output_ty.format_with(env).to_string(),
                 impl_span,
             }),
@@ -3534,14 +3534,14 @@ impl CompilationError {
                 trait_ref,
                 impl_span,
             } => compilation_error!(TraitImplNativeOnly {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 impl_span,
             }),
             TraitImplSealed {
                 trait_ref,
                 impl_span,
             } => compilation_error!(TraitImplSealed {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 impl_span,
             }),
             OverlappingTraitImpls {
@@ -3553,7 +3553,7 @@ impl CompilationError {
                 existing_span,
                 effects_ignored,
             } => compilation_error!(OverlappingTraitImpls {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 input_tys: {
                     let ty_vars = input_tys.iter().flat_map(|ty| ty.inner_ty_vars());
                     let ty_var_names = generic_names.ty_var_names(ty_vars, env);
@@ -3585,7 +3585,7 @@ impl CompilationError {
                 got,
                 args_span,
             } => compilation_error!(TraitMethodArgCountMismatch {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 method_name,
                 method_index,
                 expected,
@@ -3600,7 +3600,7 @@ impl CompilationError {
                 span,
                 names,
             } => compilation_error!(TraitMethodEffectMismatch {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 method_name,
                 expected,
                 got,
@@ -3616,7 +3616,7 @@ impl CompilationError {
                 span,
                 names,
             } => compilation_error!(TraitOutputEffectMismatch {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 output,
                 source,
                 source_span,
@@ -3629,7 +3629,7 @@ impl CompilationError {
                 method_name,
                 span,
             } => compilation_error!(CompilerOnlyTraitMethodUse {
-                trait_ref: env.trait_name(trait_ref).to_string(),
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
                 method_name,
                 span,
             }),

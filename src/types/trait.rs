@@ -13,7 +13,7 @@ use crate::{
         InternalCompilationError, InvalidTraitDefinitionKind, UnsupportedTraitDefinitionKind,
     },
     define_id_type,
-    format::{FormatWith, write_with_separator_and_format_fn},
+    format::{FormatWith, write_identifier, write_with_separator_and_format_fn},
     hir::{NodeArena, dictionary::DictionaryReq, function::CallableDefinition},
     module::{FunctionId, GenericNames, GenericScope, ModuleEnv, TraitId, TraitImplId, id::Id},
     types::{
@@ -943,7 +943,9 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
         let names = GenericNames::of_trait(self);
         let (ty_var_names, eff_var_names) = (names.ty_var_names([], env), names.eff_var_names([]));
         let type_env = TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
-        write!(f, "trait {} <", self.name)?;
+        write!(f, "trait ")?;
+        write_identifier(f, self.name.as_str())?;
+        write!(f, " <")?;
         write_with_separator_and_format_fn(
             &self.input_type_names,
             ", ",

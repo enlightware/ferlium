@@ -352,6 +352,25 @@ fn recursive_type_aliases() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn the_listing_of_an_alias_of_a_native_type_names_it_as_the_language_does() {
+    let mut session = TestSession::new();
+    let rendered = format_compiled_module(
+        &mut session,
+        indoc! { r#"
+            type Phantom<T> = int;
+            type Real = float;
+        "# },
+    );
+    for line in ["Phantom<T>: int", "Real: float"] {
+        assert!(
+            rendered.lines().any(|shown| shown == line),
+            "expected `{line}` in:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn recursive_generic_alias_formatting_preserves_recursive_only_arguments() {
     let mut session = TestSession::new();
     let rendered = format_compiled_module(

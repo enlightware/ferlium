@@ -1703,6 +1703,7 @@ impl fmt::Display for ImplHeader<'_> {
         } = self;
         let type_env = scope.type_display_env();
         let trait_def = type_env.module_env.trait_def(*trait_id);
+        let trait_name = type_env.module_env.written_trait_name(*trait_id);
         write!(f, "impl")?;
         if let Some(generic_params) = scope.own_generic_param_list() {
             write!(f, "{generic_params}")?;
@@ -1710,12 +1711,11 @@ impl fmt::Display for ImplHeader<'_> {
         if input_tys.len() == 1 && output_tys.is_empty() && output_effs.is_empty() {
             write!(
                 f,
-                " {} for {}",
-                trait_def.name,
+                " {trait_name} for {}",
                 input_tys[0].format_with(&type_env)
             )?;
         } else {
-            write!(f, " {} for <", trait_def.name)?;
+            write!(f, " {trait_name} for <")?;
             write_with_separator_and_format_fn(
                 input_tys.iter().zip(trait_def.input_type_names.iter()),
                 ", ",

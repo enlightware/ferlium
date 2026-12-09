@@ -366,7 +366,7 @@ impl<'a, 'm> TypeDisplayEnv<'a, 'm> {
         matches!(self.effect_display, EffectDisplay::Light { .. })
     }
 
-    fn format_type(&self, ty: Type) -> String {
+    pub(crate) fn format_type(&self, ty: Type) -> String {
         ty.format_with(self).to_string()
     }
 }
@@ -1897,6 +1897,14 @@ impl TypeAliases {
 
     pub fn get_name(&self, ty: Type) -> Option<Ustr> {
         self.type_to_name.get(&ty).copied()
+    }
+
+    /// The name of the last alias without generics of `ty` whose name `accepts`, as `get_name`
+    /// gives the last of all.
+    pub fn get_name_where(&self, ty: Type, accepts: impl Fn(Ustr) -> bool) -> Option<Ustr> {
+        let entries = self.entries.iter().rev();
+        let entries = entries.filter(|entry| entry.generic_params.is_empty() && entry.ty == ty);
+        entries.map(|entry| entry.name).find(|name| accepts(*name))
     }
 
     pub fn get_native_name(&self, native: &NativeType) -> Option<Ustr> {

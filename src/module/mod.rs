@@ -2877,7 +2877,14 @@ impl Module {
                     write!(f, "{generic_params}")?;
                 }
                 let type_env = scope.type_display_env();
-                writeln!(f, ": {}", alias.ty.data().format_with(&type_env))?;
+                // The definition spells out its type, which an alias of this module, this one
+                // first, would name: by an alias of a used module, as `int`, or by its constructor.
+                let used_alias =
+                    env.used_type_alias_name_with(alias.ty, |ty| type_env.format_type(ty));
+                match used_alias {
+                    Some(name) => writeln!(f, ": {name}")?,
+                    None => writeln!(f, ": {}", alias.ty.data().format_with(&type_env))?,
+                }
             }
             writeln!(f, "\n")?;
         }

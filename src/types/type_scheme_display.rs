@@ -473,8 +473,9 @@ impl<'a> DisplayConstraints<'a> {
             .iter()
             .map(|(ty, trait_ids)| {
                 let mut trait_ids = trait_ids.clone();
-                trait_ids.sort_by_key(|trait_id| env.module_env().trait_name(*trait_id));
-                trait_ids.dedup_by_key(|trait_id| env.module_env().trait_name(*trait_id));
+                // Two traits never show the same name, so the same ones end up side by side.
+                trait_ids.sort_by_cached_key(|id| env.module_env().written_trait_name(*id));
+                trait_ids.dedup();
                 ConstraintDisplayItem::UnaryTraitGroup {
                     input_ty: *ty,
                     trait_ids,
@@ -526,7 +527,7 @@ impl ConstraintDisplayItem<'_> {
                 Some(*input_ty),
                 trait_ids
                     .iter()
-                    .map(|trait_id| env.module_env().trait_name(*trait_id).as_str())
+                    .map(|trait_id| env.module_env().written_trait_name(*trait_id))
                     .join(" + "),
                 env,
             ),
@@ -539,7 +540,7 @@ impl ConstraintDisplayItem<'_> {
                 constraint_sort_key(
                     category,
                     constraint.input_tys.first().copied(),
-                    env.module_env().trait_name(constraint.trait_id).to_string(),
+                    env.module_env().written_trait_name(constraint.trait_id),
                     env,
                 )
             }
@@ -575,7 +576,7 @@ impl ConstraintDisplayItem<'_> {
                 write_with_separator_and_format_fn(
                     trait_ids,
                     " + ",
-                    |trait_id, f| write!(f, "{}", env.module_env().trait_name(*trait_id)),
+                    |trait_id, f| write!(f, "{}", env.module_env().written_trait_name(*trait_id)),
                     f,
                 )
             }
@@ -927,7 +928,7 @@ where
             output_tys[0].format_with(env)
         );
     }
-    let trait_name = trait_def.name;
+    let trait_name = env.module_env().written_trait_name(trait_id);
     let use_unary_where_clause =
         input_tys.len() == 1 && matches!(style, TypeConstraintRenderStyle::WhereClause);
     let displayed_output_effs = output_effs

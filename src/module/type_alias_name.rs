@@ -7,8 +7,8 @@ use ustr::Ustr;
 
 use crate::{
     FxHashSet,
-    format::{FormatWith, escape_identifier},
-    module::{Module, ModuleEnv},
+    format::escape_identifier,
+    module::Module,
     types::r#type::{NamedType, Type, TypeAliasEntry, TypeInstSubst, TypeKind, TypeVar},
 };
 
@@ -68,27 +68,18 @@ impl PartialOrd for GenericAliasScore {
     }
 }
 
-pub(crate) fn find_generic_alias_name(
-    module: &Module,
-    ty: Type,
-    env: &ModuleEnv<'_>,
-) -> Option<GenericAliasName> {
-    find_generic_alias_name_with(module, ty, |ty| ty.format_with(env).to_string())
-}
-
+/// The best generic alias of `module` for `ty` among those whose name `accepts`.
 pub(crate) fn find_generic_alias_name_with(
     module: &Module,
     ty: Type,
+    accepts: impl Fn(Ustr) -> bool,
     mut format_type: impl FnMut(Type) -> String,
 ) -> Option<GenericAliasName> {
     module
         .type_aliases
         .type_entries()
-        .filter_map(|alias| {
-            (!alias.generic_params.is_empty())
-                .then(|| render_generic_alias_name_with(alias, ty, &mut format_type))
-                .flatten()
-        })
+        .filter(|alias| !alias.generic_params.is_empty() && accepts(alias.name))
+        .filter_map(|alias| render_generic_alias_name_with(alias, ty, &mut format_type))
         .max_by(|left, right| left.score.cmp(&right.score))
 }
 

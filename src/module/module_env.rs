@@ -17,11 +17,8 @@ use crate::{
         FunctionId, GenericScope, Module, ModuleFunction, ModuleId, Modules, ProjectionEntry,
         ProjectionKey, ProjectionOrigin, ProjectionReceiverKey, SubscriptId,
         SubscriptMemberFunctionKind, TraitId, TypeDefId, Visibility, YieldProvenance,
-        disambiguated_subscript_member_function_name,
-        id::Id,
-        path::Path,
-        stable_generated_name_hash,
-        type_alias_name::{find_generic_alias_name, find_generic_alias_name_with},
+        disambiguated_subscript_member_function_name, id::Id, path::Path,
+        stable_generated_name_hash, type_alias_name::find_generic_alias_name_with,
     },
     std::{STD_MODULE_ID, core_traits_names::TRIVIAL_COPY_TRAIT_NAME},
     types::{
@@ -722,106 +719,72 @@ impl<'m> ModuleEnv<'m> {
     }
 
     pub fn type_alias_name(&self, ty: Type) -> Option<String> {
-        if let Some(name) = self.current.type_aliases.get_name(ty) {
-            return Some(name.to_string());
-        }
-        if let Some(alias_name) = find_generic_alias_name(self.current, ty, self) {
-            return Some(alias_name.rendered);
-        }
-
-        if let Some(name) = named_modules_in_environment(self.modules, &self.current.environment)
-            .find_map(|(mod_path, module)| {
-                module.type_aliases.get_name(ty).map(|ty_name| {
-                    if self.current.uses(mod_path, ty_name) {
-                        ty_name.to_string()
-                    } else {
-                        format!("{mod_path}::{ty_name}")
-                    }
-                })
-            })
-        {
-            return Some(name);
-        }
-
-        named_modules_in_environment(self.modules, &self.current.environment)
-            .filter_map(|(mod_path, module)| {
-                find_generic_alias_name(module, ty, self).map(|alias_name| {
-                    let rendered = if self.current.uses(mod_path, alias_name.name) {
-                        alias_name.rendered
-                    } else {
-                        format!("{mod_path}::{}", alias_name.rendered)
-                    };
-                    (alias_name.score, rendered)
-                })
-            })
-            .max_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)))
-            .map(|(_, rendered)| rendered)
+        self.type_alias_name_with(ty, |ty| ty.format_with(self).to_string())
     }
 
+    /// The alias that a source writes here for `ty`, with its arguments that `format_type`
+    /// writes, if one names it: one of this module, or else one of a module it uses.
     pub fn type_alias_name_with(
         &self,
         ty: Type,
         mut format_type: impl FnMut(Type) -> String,
     ) -> Option<String> {
         if let Some(name) = self.current.type_aliases.get_name(ty) {
-            return Some(name.to_string());
+            return Some(escape_identifier(name.as_str()));
         }
-        if let Some(alias_name) = find_generic_alias_name_with(self.current, ty, &mut format_type) {
+        let any = |_| true;
+        if let Some(alias_name) =
+            find_generic_alias_name_with(self.current, ty, any, &mut format_type)
+        {
             return Some(alias_name.rendered);
         }
+        self.used_type_alias_name_with(ty, format_type)
+    }
 
+    /// The alias of a module used here that a source writes here for `ty`, with its arguments
+    /// that `format_type` writes, if one names it. An alias is only one spelling of a type: one
+    /// that this module cannot reach is no spelling here.
+    pub(crate) fn used_type_alias_name_with(
+        &self,
+        ty: Type,
+        mut format_type: impl FnMut(Type) -> String,
+    ) -> Option<String> {
+        let here = self.current.module_id();
         if let Some(name) = named_modules_in_environment(self.modules, &self.current.environment)
-            .find_map(|(mod_path, module)| {
-                module.type_aliases.get_name(ty).map(|ty_name| {
-                    if self.current.uses(mod_path, ty_name) {
-                        ty_name.to_string()
-                    } else {
-                        format!("{mod_path}::{ty_name}")
-                    }
-                })
+            .find_map(|(_, module)| {
+                let reachable = |name| module.is_symbol_accessible_from(name, here);
+                let ty_name = module.type_aliases.get_name_where(ty, reachable)?;
+                let rendered = escape_identifier(ty_name.as_str());
+                Some(self.written_alias_name(ty_name, module.module_id(), rendered))
             })
         {
             return Some(name);
         }
 
         named_modules_in_environment(self.modules, &self.current.environment)
-            .filter_map(|(mod_path, module)| {
-                find_generic_alias_name_with(module, ty, &mut format_type).map(|alias_name| {
-                    let rendered = if self.current.uses(mod_path, alias_name.name) {
-                        alias_name.rendered
-                    } else {
-                        format!("{mod_path}::{}", alias_name.rendered)
-                    };
-                    (alias_name.score, rendered)
-                })
+            .filter_map(|(_, module)| {
+                let reachable = |name| module.is_symbol_accessible_from(name, here);
+                let alias_name =
+                    find_generic_alias_name_with(module, ty, reachable, &mut format_type)?;
+                let module_id = module.module_id();
+                let rendered =
+                    self.written_alias_name(alias_name.name, module_id, alias_name.rendered);
+                Some((alias_name.score, rendered))
             })
             .max_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)))
             .map(|(_, rendered)| rendered)
     }
 
     pub fn bare_native_name(&self, native: &BareNativeTypeB) -> Option<String> {
-        self.current
-            .type_aliases
-            .get_bare_native_name(native)
-            .map_or_else(
-                || {
-                    named_modules_in_environment(self.modules, &self.current.environment).find_map(
-                        |(mod_name, module)| {
-                            module
-                                .type_aliases
-                                .get_bare_native_name(native)
-                                .map(|ty_name| {
-                                    if self.current.uses(mod_name, ty_name) {
-                                        ty_name.to_string()
-                                    } else {
-                                        format!("{mod_name}::{ty_name}")
-                                    }
-                                })
-                        },
-                    )
-                },
-                |name| Some(name.to_string()),
-            )
+        if let Some(name) = self.current.type_aliases.get_bare_native_name(native) {
+            return Some(escape_identifier(name.as_str()));
+        }
+        named_modules_in_environment(self.modules, &self.current.environment).find_map(
+            |(_, module)| {
+                let name = module.type_aliases.get_bare_native_name(native)?;
+                Some(self.written_bare_native_name(name, module.module_id()))
+            },
+        )
     }
 
     pub fn type_alias_type(
@@ -920,17 +883,65 @@ impl<'m> ModuleEnv<'m> {
     /// here, or else the one that its module qualifies.
     pub(crate) fn written_type_def_name(&self, id: TypeDefId) -> Option<String> {
         let name = self.try_type_def_name(id)?;
-        let path = ast::Path::single(name, Location::new_synthesized());
-        let item = self.type_item(&path);
-        let names_it = matches!(item, Ok(Some((_, TypeItem::TypeDef(def)))) if def == id);
-        // A module that is this one or has no path does not qualify it.
-        let module = (!names_it && id.module != self.current.module_id())
-            .then(|| self.modules.get_name(id.module))
-            .flatten();
-        let segments = module.map_or(&[][..], |module| &module.segments);
-        let segments = segments.iter().chain([&name]);
-        let segments = segments.map(|segment| escape_identifier(segment.as_str()));
-        Some(segments.collect::<Vec<_>>().join("::"))
+        let escaped = escape_identifier(name.as_str());
+        Some(self.written_item_name(name, escaped, id.module, |path| {
+            matches!(self.type_item(path), Ok(Some((_, TypeItem::TypeDef(def)))) if def == id)
+        }))
+    }
+
+    /// The name that a written type gives here to the alias `name` of `module`, which `rendered`
+    /// writes with its arguments.
+    fn written_alias_name(&self, name: Ustr, module: ModuleId, rendered: String) -> String {
+        self.written_item_name(name, rendered, module, |path| {
+            matches!(self.type_item(path), Ok(Some((found, TypeItem::Alias(_))))
+                if found.unwrap_or(self.current.module_id()) == module)
+        })
+    }
+
+    /// The name that a written type gives here to the bare native alias `name` of `module`.
+    fn written_bare_native_name(&self, name: Ustr, module: ModuleId) -> String {
+        let escaped = escape_identifier(name.as_str());
+        self.written_item_name(name, escaped, module, |path| {
+            matches!(self.type_item(path), Ok(Some((found, TypeItem::BareNative(_))))
+                if found.unwrap_or(self.current.module_id()) == module)
+        })
+    }
+
+    /// The name that a source gives here to the trait `id`.
+    pub(crate) fn written_trait_name(&self, id: TraitId) -> String {
+        let name = self.trait_name(id);
+        let escaped = escape_identifier(name.as_str());
+        self.written_item_name(
+            name,
+            escaped,
+            id.module,
+            |path| matches!(self.trait_id_with_module(path), Ok(Some((_, found))) if found == id),
+        )
+    }
+
+    /// How a source writes here the item `name` of `module`, which `rendered` writes escaped: by
+    /// its name if that names it here, as `names` tells of a path, or else after the path of its
+    /// module. An item private to its module gets that path too: no path names it here, and its
+    /// name alone could name another item.
+    fn written_item_name(
+        &self,
+        name: Ustr,
+        rendered: String,
+        module: ModuleId,
+        names: impl Fn(&ast::Path) -> bool,
+    ) -> String {
+        let bare = ast::Path::single(name, Location::new_synthesized());
+        if module == self.current.module_id() || names(&bare) {
+            return rendered;
+        }
+        match self.modules.get_name(module) {
+            Some(path) if !path.segments.is_empty() => {
+                let prefix = path.segments.iter();
+                let prefix = prefix.map(|segment| escape_identifier(segment.as_str()));
+                prefix.chain([rendered]).collect::<Vec<_>>().join("::")
+            }
+            _ => rendered,
+        }
     }
 
     pub fn type_def_with_module(
@@ -1241,9 +1252,9 @@ impl<'m> ModuleEnv<'m> {
             .map(|(_, trait_id)| trait_id))
     }
 
-    pub fn trait_id_with_module(
-        &'m self,
-        path: &'m ast::Path,
+    pub fn trait_id_with_module<'a>(
+        &'a self,
+        path: &'a ast::Path,
     ) -> Result<Option<(Option<ModuleId>, TraitId)>, InternalCompilationError> {
         self.get_module_member(&path.segments, &|name, module| {
             module.get_trait_id(ustr(name))

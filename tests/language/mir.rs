@@ -2028,13 +2028,13 @@ fn std::Value<(std::int,)>::ne#impl:f3a9fd5c(%p0: @extra (((int,), (int,)) -> bo
     ret %r0
 
 fn std::Value<(std::int,)>::to_string#impl:30b07f9c(%p0: @arg let (int,), %p1: @ret string):
-  @c0: StaticStr = "("
+  @c0: std::StaticStr = "("
   @c1: int = 0
-  @c2: StaticStr = ")"
+  @c2: std::StaticStr = ")"
   b0:
     %r0: place string = alloca string
     %r1: place string = alloca string
-    %r2: place StaticStr = alloca StaticStr
+    %r2: place std::StaticStr = alloca std::StaticStr
     store @c0 to %r2
     call std::string_from_static(%r2, %r0)
     %r3: place int = subfield @c1 from %p0
@@ -2042,7 +2042,7 @@ fn std::Value<(std::int,)>::to_string#impl:30b07f9c(%p0: @arg let (int,), %p1: @
     call std::Value<std::int>::to_string#impl:a5db1d9f(%r4, %r1)
     call no_value std::string_push_str(%r0, %r1)
     drop string %r1 via std::Value<std::string>::drop#impl:1d429675
-    %r5: place StaticStr = alloca StaticStr
+    %r5: place std::StaticStr = alloca std::StaticStr
     store @c2 to %r5
     call no_value std::string_push_static_str(%r0, %r5)
     move %r0 to %p1
@@ -2258,25 +2258,25 @@ fn std::Value<<test>::A>::ne#impl:8939a6d8(%p0: @extra ((A, A) -> bool, (A) -> s
     ret %r0
 
 fn std::Value<<test>::A>::to_string#impl:78412598(%p0: @arg let A, %p1: @ret string):
-  @c0: StaticStr = "A { "
-  @c1: StaticStr = "x"
-  @c2: StaticStr = ": "
+  @c0: std::StaticStr = "A { "
+  @c1: std::StaticStr = "x"
+  @c2: std::StaticStr = ": "
   @c3: int = 0
-  @c4: StaticStr = ", "
-  @c5: StaticStr = "y"
+  @c4: std::StaticStr = ", "
+  @c5: std::StaticStr = "y"
   @c6: int = 1
-  @c7: StaticStr = " }"
+  @c7: std::StaticStr = " }"
   b0:
     %r0: place string = alloca string
     %r1: place string = alloca string
     %r2: place string = alloca string
-    %r3: place StaticStr = alloca StaticStr
+    %r3: place std::StaticStr = alloca std::StaticStr
     store @c0 to %r3
     call std::string_from_static(%r3, %r0)
-    %r4: place StaticStr = alloca StaticStr
+    %r4: place std::StaticStr = alloca std::StaticStr
     store @c1 to %r4
     call no_value std::string_push_static_str(%r0, %r4)
-    %r5: place StaticStr = alloca StaticStr
+    %r5: place std::StaticStr = alloca std::StaticStr
     store @c2 to %r5
     call no_value std::string_push_static_str(%r0, %r5)
     %r6: place int = subfield @c3 from %p0
@@ -2284,13 +2284,13 @@ fn std::Value<<test>::A>::to_string#impl:78412598(%p0: @arg let A, %p1: @ret str
     call std::Value<std::int>::to_string#impl:a5db1d9f(%r7, %r1)
     call no_value std::string_push_str(%r0, %r1)
     drop string %r1 via std::Value<std::string>::drop#impl:1d429675
-    %r8: place StaticStr = alloca StaticStr
+    %r8: place std::StaticStr = alloca std::StaticStr
     store @c4 to %r8
     call no_value std::string_push_static_str(%r0, %r8)
-    %r9: place StaticStr = alloca StaticStr
+    %r9: place std::StaticStr = alloca std::StaticStr
     store @c5 to %r9
     call no_value std::string_push_static_str(%r0, %r9)
-    %r10: place StaticStr = alloca StaticStr
+    %r10: place std::StaticStr = alloca std::StaticStr
     store @c2 to %r10
     call no_value std::string_push_static_str(%r0, %r10)
     %r11: place int = subfield @c6 from %p0
@@ -2298,7 +2298,7 @@ fn std::Value<<test>::A>::to_string#impl:78412598(%p0: @arg let A, %p1: @ret str
     call std::Value<std::int>::to_string#impl:a5db1d9f(%r12, %r2)
     call no_value std::string_push_str(%r0, %r2)
     drop string %r2 via std::Value<std::string>::drop#impl:1d429675
-    %r13: place StaticStr = alloca StaticStr
+    %r13: place std::StaticStr = alloca std::StaticStr
     store @c7 to %r13
     call no_value std::string_push_static_str(%r0, %r13)
     move %r0 to %p1
@@ -2361,45 +2361,45 @@ fn std::Value<<test>::Wrapper>::ne#impl:eb6b5990(%p0: @extra ((Wrapper, Wrapper)
     ret %r0
 
 fn std::Value<<test>::Wrapper>::to_string#impl:7f6f6750(%p0: @arg let Wrapper, %p1: @ret string):
-  @c0: StaticStr = "Wrapper { "
-  @c1: StaticStr = "left"
-  @c2: StaticStr = ": "
+  @c0: std::StaticStr = "Wrapper { "
+  @c1: std::StaticStr = "left"
+  @c2: std::StaticStr = ": "
   @c3: int = 0
-  @c4: StaticStr = ", "
-  @c5: StaticStr = "right"
+  @c4: std::StaticStr = ", "
+  @c5: std::StaticStr = "right"
   @c6: int = 1
-  @c7: StaticStr = " }"
+  @c7: std::StaticStr = " }"
   b0:
     %r0: place string = alloca string
     %r1: place string = alloca string
     %r2: place string = alloca string
-    %r3: place StaticStr = alloca StaticStr
+    %r3: place std::StaticStr = alloca std::StaticStr
     store @c0 to %r3
     call std::string_from_static(%r3, %r0)
-    %r4: place StaticStr = alloca StaticStr
+    %r4: place std::StaticStr = alloca std::StaticStr
     store @c1 to %r4
     call no_value std::string_push_static_str(%r0, %r4)
-    %r5: place StaticStr = alloca StaticStr
+    %r5: place std::StaticStr = alloca std::StaticStr
     store @c2 to %r5
     call no_value std::string_push_static_str(%r0, %r5)
     %r6: place A = subfield @c3 from %p0
     call <test>::std::Value<<test>::A>::to_string#impl:78412598(%r6, %r1)
     call no_value std::string_push_str(%r0, %r1)
     drop string %r1 via std::Value<std::string>::drop#impl:1d429675
-    %r7: place StaticStr = alloca StaticStr
+    %r7: place std::StaticStr = alloca std::StaticStr
     store @c4 to %r7
     call no_value std::string_push_static_str(%r0, %r7)
-    %r8: place StaticStr = alloca StaticStr
+    %r8: place std::StaticStr = alloca std::StaticStr
     store @c5 to %r8
     call no_value std::string_push_static_str(%r0, %r8)
-    %r9: place StaticStr = alloca StaticStr
+    %r9: place std::StaticStr = alloca std::StaticStr
     store @c2 to %r9
     call no_value std::string_push_static_str(%r0, %r9)
     %r10: place A = subfield @c6 from %p0
     call <test>::std::Value<<test>::A>::to_string#impl:78412598(%r10, %r2)
     call no_value std::string_push_str(%r0, %r2)
     drop string %r2 via std::Value<std::string>::drop#impl:1d429675
-    %r11: place StaticStr = alloca StaticStr
+    %r11: place std::StaticStr = alloca std::StaticStr
     store @c7 to %r11
     call no_value std::string_push_static_str(%r0, %r11)
     move %r0 to %p1

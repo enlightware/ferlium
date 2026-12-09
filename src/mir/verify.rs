@@ -3072,7 +3072,7 @@ mod tests {
     /// The refinement holds for values only: a place keeps its exact type.
     #[test]
     #[should_panic(
-        expected = "operand 1 place representation float differs from expected raw_float"
+        expected = "operand 1 place representation float differs from expected std::raw_float"
     )]
     fn rejects_float_storage_for_a_raw_float_argument() {
         verify(call_reading_raw_float_from_float(true));
