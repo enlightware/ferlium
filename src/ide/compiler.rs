@@ -850,6 +850,26 @@ mod tests {
     }
 
     #[test]
+    fn impl_function_names_write_the_generics_of_the_impl_by_their_names() {
+        let mut compiler = Compiler::new();
+        let source = "trait Show<Self> { const C: int; fn show(x: Self) -> int; } \
+            struct W<T>(T) \
+            impl<Elem> Show for W<Elem> { const C = 3; fn show(x: W<Elem>) -> int { 4 } } \
+            struct F<! e>(() -> int ! e) \
+            impl<! fx> Show for F<! fx> { const C = 3; fn show(x) { 0 } }";
+        assert!(compiler.compile_repl_report(source).succeeded);
+        let module = compiler.repl_module_text(None).unwrap();
+        for name in [
+            "fn Show<repl0::W<Elem>>::show#impl:",
+            "fn Show<repl0::W<Elem>>::C#impl:",
+            "fn Show<repl0::F<! fx>>::show#impl:",
+            "fn Show<repl0::F<! fx>>::C#impl:",
+        ] {
+            assert!(module.contains(name), "expected `{name}` in:\n{module}");
+        }
+    }
+
+    #[test]
     fn repl_inspection_supports_native_command_forms() {
         let mut compiler = Compiler::new();
         assert!(

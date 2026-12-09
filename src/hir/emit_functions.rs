@@ -45,12 +45,12 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        DictionaryEntryRequirements, FunctionId, GENERATED_LAMBDA_PREFIX, GenericNames, LocalDecl,
-        LocalDeclId, LocalFunctionId, LocalSubscriptId, Module, ModuleCheckpoint, ModuleEnv,
-        ModuleFunction, ModuleFunctionSpans, PendingFunctionBody, PendingModuleFunction,
-        ProjectionKey, QualifiedNameEnv, SubscriptId, SubscriptMemberFunctionKind,
-        SubscriptMemberKind, SubscriptSignature, TraitId, Visibility, WrittenWhereClause,
-        YieldProvenance, id::Id,
+        DictionaryEntryRequirements, FunctionId, GENERATED_LAMBDA_PREFIX, GenericNames,
+        GenericScope, LocalDecl, LocalDeclId, LocalFunctionId, LocalSubscriptId, Module,
+        ModuleCheckpoint, ModuleEnv, ModuleFunction, ModuleFunctionSpans, PendingFunctionBody,
+        PendingModuleFunction, ProjectionKey, QualifiedNameEnv, SubscriptId,
+        SubscriptMemberFunctionKind, SubscriptMemberKind, SubscriptSignature, TraitId, Visibility,
+        WrittenWhereClause, YieldProvenance, id::Id,
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -4274,9 +4274,17 @@ where
             instantiate_function_descr_in_place(pending, &mut mapper);
         }
 
-        // Name the function
-        let qualified_name_env = QualifiedNameEnv::new_from_module(output, others);
-        let name = qualified_name_env
+        // Name the function, writing the generics of the impl by their names.
+        let env = ModuleEnv::new(output, others);
+        let scope = GenericScope::of_impl_variables(
+            &trait_output.generic_names,
+            trait_output.ty_var_count,
+            trait_output.eff_var_count,
+            &env,
+        );
+        let qualified_name_env =
+            QualifiedNameEnv::new_from_module(output, others).naming_variables_of(&scope);
+        let name: Ustr = qualified_name_env
             .disambiguated_impl_method_name(
                 trait_id,
                 trait_def,

@@ -68,7 +68,7 @@ use crate::{
     types::{
         effect_polarity::{EffectPolarity, trait_output_effect_polarities},
         effects::{EffType, EffectVar},
-        r#trait::{Trait, TraitAssociatedConstIndex},
+        r#trait::Trait,
         r#type::{SubscriptType, Type, TypeDef},
         type_inference::{effect_solver::EffectConstraintOrigin, unify::UnifiedTypeInference},
         type_like::TypeLike,
@@ -608,25 +608,16 @@ impl<'a> TraitSolver<'a> {
         eff_var_count: u32,
         constraints: &[PubTypeConstraint],
     ) -> Vec<Ustr> {
-        let trait_def = self.trait_def(trait_id);
-        let env = self.qualified_name_env();
-        (0..trait_def.associated_const_count())
-            .map(TraitAssociatedConstIndex::from_index)
-            .map(|index| {
-                env.disambiguated_impl_associated_const_name(
-                    trait_id,
-                    trait_def,
-                    index,
-                    input_tys,
-                    output_tys,
-                    output_effs,
-                    ty_var_count,
-                    eff_var_count,
-                    constraints,
-                )
-                .into()
-            })
-            .collect()
+        self.qualified_name_env().impl_associated_const_names(
+            trait_id,
+            self.trait_def(trait_id),
+            input_tys,
+            output_tys,
+            output_effs,
+            ty_var_count,
+            eff_var_count,
+            constraints,
+        )
     }
 
     pub(crate) fn solve_concrete_trivial_copy_layout(

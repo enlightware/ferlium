@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::RefCell;
+use std::{cell::RefCell, fmt};
 
 use ustr::{Ustr, ustr};
 
@@ -9,14 +9,15 @@ use crate::{
     FxHashMap, FxHashSet, Location,
     ast::{self, UstrSpan},
     compiler::{CompilationCapabilities, MirOptimization, error::InternalCompilationError},
-    format::{FormatWith, escape_identifier},
+    format::{FormatWith, escape_identifier, write_identifier},
     hir::function::CallableDefinition,
     internal_compilation_error,
     mir::InlineSites,
     module::{
-        FunctionId, Module, ModuleFunction, ModuleId, Modules, ProjectionEntry, ProjectionKey,
-        ProjectionOrigin, ProjectionReceiverKey, SubscriptId, SubscriptMemberFunctionKind, TraitId,
-        TypeDefId, Visibility, YieldProvenance, disambiguated_subscript_member_function_name,
+        FunctionId, GenericScope, Module, ModuleFunction, ModuleId, Modules, ProjectionEntry,
+        ProjectionKey, ProjectionOrigin, ProjectionReceiverKey, SubscriptId,
+        SubscriptMemberFunctionKind, TraitId, TypeDefId, Visibility, YieldProvenance,
+        disambiguated_subscript_member_function_name,
         id::Id,
         path::Path,
         stable_generated_name_hash,
@@ -24,11 +25,11 @@ use crate::{
     },
     std::{STD_MODULE_ID, core_traits_names::TRIVIAL_COPY_TRAIT_NAME},
     types::{
-        effects::EffType,
+        effects::{EffType, EffectVar},
         r#trait::{Trait, TraitAssociatedConstIndex, TraitMethodIndex},
         r#type::{
             BareNativeTypeB, FnArgType, NativeType, Type, TypeAliasEntry, TypeAliases, TypeDef,
-            TypeDefSlot,
+            TypeDefSlot, TypeVar,
         },
         type_properties::{TypeDefEnv, TypePropertyEnv, trivial_copy_impl_key},
         type_scheme::PubTypeConstraint,
@@ -170,11 +171,55 @@ impl<'m> CurrentTypeItems<'m> {
 pub(crate) struct QualifiedNameEnv<'m> {
     pub(crate) current: CurrentTypeItems<'m>,
     pub(crate) modules: &'m Modules,
+    /// The names of the type and effect variables that a readable name writes, if a source names
+    /// them; a variable without a name is written by its position, as an identity writes them all.
+    var_names: Option<VarNames<'m>>,
 }
+
+type VarNames<'m> = (&'m FxHashMap<TypeVar, Ustr>, &'m FxHashMap<EffectVar, Ustr>);
 
 impl<'m> QualifiedNameEnv<'m> {
     pub(crate) fn new(current: CurrentTypeItems<'m>, modules: &'m Modules) -> Self {
-        Self { current, modules }
+        Self {
+            current,
+            modules,
+            var_names: None,
+        }
+    }
+
+    /// This environment, writing the variables of `scope` by their names in readable names.
+    pub(crate) fn naming_variables_of<'s>(self, scope: &'s GenericScope<'_>) -> QualifiedNameEnv<'s>
+    where
+        'm: 's,
+    {
+        QualifiedNameEnv {
+            current: self.current,
+            modules: self.modules,
+            var_names: Some((scope.ty_var_names(), scope.eff_var_names())),
+        }
+    }
+
+    /// This environment, writing every variable by its position, as an identity does: a name
+    /// given in a source does not make an item another one.
+    fn positional(self) -> Self {
+        Self {
+            var_names: None,
+            ..self
+        }
+    }
+
+    pub(crate) fn fmt_type_var(&self, var: TypeVar, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.var_names.and_then(|(tys, _)| tys.get(&var)) {
+            Some(name) => write_identifier(f, name.as_str()),
+            None => write!(f, "{var}"),
+        }
+    }
+
+    pub(crate) fn fmt_effect_var(&self, var: EffectVar, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.var_names.and_then(|(_, effs)| effs.get(&var)) {
+            Some(name) => write_identifier(f, name.as_str()),
+            None => write!(f, "{var}"),
+        }
     }
 
     pub(crate) fn new_from_module(current: &'m Module, modules: &'m Modules) -> Self {
@@ -506,16 +551,17 @@ impl<'m> QualifiedNameEnv<'m> {
         constraints: &[PubTypeConstraint],
     ) -> String {
         let readable_name = self.qualified_method_name(trait_id, trait_def, index, input_tys);
+        let canonical = self.positional();
         let canonical_identity = format!(
             "trait={}; method={}; inputs=[{}]; outputs=[{}]; effects=[{}]; ty_vars={}; eff_vars={}; constraints=[{}]",
-            self.format_trait_id(trait_id, trait_def.name),
+            canonical.format_trait_id(trait_id, trait_def.name),
             trait_def.method(index).0,
-            self.format_type_list(input_tys),
-            self.format_type_list(output_tys),
+            canonical.format_type_list(input_tys),
+            canonical.format_type_list(output_tys),
             Self::format_effect_list(output_effs),
             ty_var_count,
             eff_var_count,
-            self.format_constraint_list(constraints)
+            canonical.format_constraint_list(constraints)
         );
         format!(
             "{readable_name}#impl:{:08x}",
@@ -539,21 +585,54 @@ impl<'m> QualifiedNameEnv<'m> {
         let associated_const = trait_def.associated_const(index);
         let readable_name =
             self.qualified_associated_const_name(trait_id, trait_def, index, input_tys);
+        let canonical = self.positional();
         let canonical_identity = format!(
             "trait={}; associated_const={}; inputs=[{}]; outputs=[{}]; effects=[{}]; ty_vars={}; eff_vars={}; constraints=[{}]",
-            self.format_trait_id(trait_id, trait_def.name),
+            canonical.format_trait_id(trait_id, trait_def.name),
             associated_const.name,
-            self.format_type_list(input_tys),
-            self.format_type_list(output_tys),
+            canonical.format_type_list(input_tys),
+            canonical.format_type_list(output_tys),
             Self::format_effect_list(output_effs),
             ty_var_count,
             eff_var_count,
-            self.format_constraint_list(constraints)
+            canonical.format_constraint_list(constraints)
         );
         format!(
             "{readable_name}#impl:{:08x}",
             stable_generated_name_hash(&canonical_identity)
         )
+    }
+
+    /// The names of the getters of the associated constants of an impl.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn impl_associated_const_names(
+        &self,
+        trait_id: TraitId,
+        trait_def: &Trait,
+        input_tys: &[Type],
+        output_tys: &[Type],
+        output_effs: &[EffType],
+        ty_var_count: u32,
+        eff_var_count: u32,
+        constraints: &[PubTypeConstraint],
+    ) -> Vec<Ustr> {
+        (0..trait_def.associated_const_count())
+            .map(TraitAssociatedConstIndex::from_index)
+            .map(|index| {
+                self.disambiguated_impl_associated_const_name(
+                    trait_id,
+                    trait_def,
+                    index,
+                    input_tys,
+                    output_tys,
+                    output_effs,
+                    ty_var_count,
+                    eff_var_count,
+                    constraints,
+                )
+                .into()
+            })
+            .collect()
     }
 
     pub(crate) fn disambiguated_subscript_member_name(

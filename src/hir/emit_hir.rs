@@ -72,12 +72,12 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ConcreteTraitImplKey, GenericNames, ImplHeaderSpans, LocalFunctionId, LocalImplId,
-        LocalSubscriptId, Module, ModuleEnv, ModuleFunction, ModuleId, Path as ModulePath,
-        PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction, ProjectionKey,
-        SubscriptMemberFunctionKind, TraitImpl, UModuleFunction, Visibility, YieldProvenance,
-        build_capturing_dictionary_value, build_dictionary_value, check_public_signatures,
-        dictionary_capture_plan, id::Id,
+        ConcreteTraitImplKey, GenericNames, GenericScope, ImplHeaderSpans, LocalFunctionId,
+        LocalImplId, LocalSubscriptId, Module, ModuleEnv, ModuleFunction, ModuleId,
+        Path as ModulePath, PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction,
+        ProjectionKey, QualifiedNameEnv, SubscriptMemberFunctionKind, TraitImpl, UModuleFunction,
+        Visibility, YieldProvenance, build_capturing_dictionary_value, build_dictionary_value,
+        check_public_signatures, dictionary_capture_plan, id::Id,
     },
     std::{
         STD_MODULE_ID,
@@ -1523,16 +1523,28 @@ impl ModuleEmission<'_> {
                     &emit_output.output_tys,
                     &emit_output.output_effs,
                 );
-            let mut associated_const_names = trait_solver_from_module!(output, others)
-                .impl_associated_const_names(
-                    trait_id,
-                    &emit_output.input_tys,
-                    &emit_output.output_tys,
-                    &emit_output.output_effs,
+            let mut associated_const_names = {
+                // Their names write the generics of the impl by their names.
+                let env = ModuleEnv::new(output, others);
+                let scope = GenericScope::of_impl_variables(
+                    &emit_output.generic_names,
                     emit_output.ty_var_count,
                     emit_output.eff_var_count,
-                    &emit_output.constraints,
+                    &env,
                 );
+                QualifiedNameEnv::new_from_module(output, others)
+                    .naming_variables_of(&scope)
+                    .impl_associated_const_names(
+                        trait_id,
+                        &trait_def_for_consts,
+                        &emit_output.input_tys,
+                        &emit_output.output_tys,
+                        &emit_output.output_effs,
+                        emit_output.ty_var_count,
+                        emit_output.eff_var_count,
+                        &emit_output.constraints,
+                    )
+            };
             let associated_const_getters = if associated_const_values.is_empty()
                 && !associated_const_tys.is_empty()
                 && is_value_trait(trait_id, &trait_def_for_consts)

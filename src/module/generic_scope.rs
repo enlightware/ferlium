@@ -303,6 +303,18 @@ impl<'a> GenericScope<'a> {
         scope
     }
 
+    /// The scope, read in `env`, of an impl that names its generics `names` and has
+    /// `ty_var_count` type and `eff_var_count` effect variables, without its requirements.
+    pub(crate) fn of_impl_variables(
+        names: &GenericNames,
+        ty_var_count: u32,
+        eff_var_count: u32,
+        env: &ModuleEnv<'a>,
+    ) -> Self {
+        let (ty_vars, eff_vars) = var_ranges(ty_var_count, eff_var_count);
+        Self::of_binder(names, &ty_vars, &eff_vars, &[], env)
+    }
+
     fn of_callable(
         names: &GenericNames,
         definition: &'a CallableDefinition,
@@ -435,6 +447,11 @@ impl<'a> GenericScope<'a> {
 /// The variables of an impl that the solver selects by the key `blanket`, if it has one.
 fn impl_vars(blanket: Option<&BlanketTraitImplSubKey>) -> (Vec<TypeVar>, Vec<EffectVar>) {
     let (ty_count, eff_count) = blanket.map_or((0, 0), |key| (key.ty_var_count, key.eff_var_count));
+    var_ranges(ty_count, eff_count)
+}
+
+/// The first `ty_count` type and `eff_count` effect variables, as an impl numbers its own.
+fn var_ranges(ty_count: u32, eff_count: u32) -> (Vec<TypeVar>, Vec<EffectVar>) {
     (
         (0..ty_count).map(TypeVar::new).collect(),
         (0..eff_count).map(EffectVar::new).collect(),

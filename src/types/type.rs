@@ -42,7 +42,7 @@ use crate::{
     sync::SyncPhantomData,
     types::{
         effect_polarity::EffectVarPolarities,
-        effects::{EffType, Effect, EffectVar, PrimitiveEffect, format_effect_binding_value},
+        effects::{EffType, Effect, EffectVar, PrimitiveEffect},
         mutability::{FormatInFnArg, MutType, MutVar},
         never::NEVER_NAME,
         type_like::{CastableToType, TypeLike},
@@ -1065,7 +1065,9 @@ impl FormatWith<QualifiedNameEnv<'_>> for FnType {
         fmt_fn_ret(self.ret, f, |ty, f| ty.fmt_with(f, env))?;
         if !self.effects.is_empty() {
             write!(f, " ! ")?;
-            format_effect_binding_value(&self.effects, f)?;
+            format_effect_binding_value_naming(&self.effects, f, |var, f| {
+                env.fmt_effect_var(var, f)
+            })?;
         }
         Ok(())
     }
@@ -1093,7 +1095,9 @@ impl FormatWith<QualifiedNameEnv<'_>> for CallImplType {
         fmt_fn_ret(self.fn_ty.ret, f, |ty, f| ty.fmt_with(f, env))?;
         if !self.fn_ty.effects.is_empty() {
             write!(f, " ! ")?;
-            format_effect_binding_value(&self.fn_ty.effects, f)?;
+            format_effect_binding_value_naming(&self.fn_ty.effects, f, |var, f| {
+                env.fmt_effect_var(var, f)
+            })?;
         }
         Ok(())
     }
@@ -1187,7 +1191,7 @@ fn fmt_subscript_type_with_qualified_name_env(
             Ok(())
         } else {
             write!(f, " ! ")?;
-            format_effect_binding_value(effects, f)
+            format_effect_binding_value_naming(effects, f, |var, f| env.fmt_effect_var(var, f))
         }
     })
 }
@@ -1353,8 +1357,17 @@ pub(crate) fn format_effect_binding_value_with_env<Env>(
 where
     Env: TypeFormatEnv,
 {
+    format_effect_binding_value_naming(eff, f, |var, f| env.fmt_effect_var(var, f))
+}
+
+/// Writes `eff` as a source binds it, its variables written by `fmt_var`.
+fn format_effect_binding_value_naming(
+    eff: &EffType,
+    f: &mut fmt::Formatter<'_>,
+    fmt_var: impl Fn(EffectVar, &mut fmt::Formatter<'_>) -> fmt::Result,
+) -> fmt::Result {
     match eff.as_single() {
-        Some(Effect::Variable(var)) => env.fmt_effect_var(var, f),
+        Some(Effect::Variable(var)) => fmt_var(var, f),
         Some(effect) => Display::fmt(&effect, f),
         None if eff.is_empty() => write!(f, "()"),
         None => {
@@ -1363,7 +1376,7 @@ where
                 eff.iter(),
                 ", ",
                 |effect, f| match effect {
-                    Effect::Variable(var) => env.fmt_effect_var(var, f),
+                    Effect::Variable(var) => fmt_var(var, f),
                     effect => Display::fmt(&effect, f),
                 },
                 f,
@@ -3105,7 +3118,7 @@ fn fmt_type_kind_with_qualified_name_env(
 ) -> fmt::Result {
     use TypeKind::*;
     match kind {
-        Variable(var) => write!(f, "{var}"),
+        Variable(var) => env.fmt_type_var(*var, f),
         Native(native) => native.fmt_with(f, env),
         Variant(types) => {
             for (i, (name, ty)) in types.iter().enumerate() {
@@ -3190,7 +3203,9 @@ fn fmt_type_kind_with_qualified_name_env(
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        format_effect_binding_value(eff, f)?;
+                        format_effect_binding_value_naming(eff, f, |var, f| {
+                            env.fmt_effect_var(var, f)
+                        })?;
                     }
                 }
                 write!(f, ">")?;
