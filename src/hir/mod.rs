@@ -61,7 +61,10 @@ use crate::{
         mutability::MutType,
         never::Never,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
-        r#type::{ArgumentId, CallImplType, FnArgType, SubscriptResultConvention, Type, TypeVar},
+        r#type::{
+            ArgumentId, CallImplType, FnArgType, SubscriptResultConvention, Type, TypeDisplayEnv,
+            TypeVar,
+        },
         type_like::{
             CastableToType, TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place,
         },
@@ -1474,7 +1477,7 @@ pub trait HirPayload<P: HirPhase>: fmt::Debug + Clone {
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
         indent_str: &str,
@@ -1492,7 +1495,7 @@ impl<P: HirPhase> HirPayload<P> for Never {
         _arena: &NodeArena<P>,
         _f: &mut fmt::Formatter,
         _locals: &[LocalDecl<P>],
-        _env: &ModuleEnv<'_>,
+        _env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
         _indent_str: &str,
@@ -1515,7 +1518,7 @@ impl HirPayload<Unelaborated> for B<PendingAssignment> {
         arena: &UNodeArena,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
         indent_str: &str,
@@ -1544,7 +1547,7 @@ impl HirPayload<Unelaborated> for B<PendingArgument> {
         arena: &UNodeArena,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
         indent_str: &str,
@@ -1566,7 +1569,7 @@ fn format_call_argument<P: HirPhase>(
     arena: &NodeArena<P>,
     f: &mut fmt::Formatter,
     locals: &[LocalDecl<P>],
-    env: &ModuleEnv<'_>,
+    env: &TypeDisplayEnv<'_, '_>,
     spacing: usize,
     indent: usize,
     indent_str: &str,
@@ -1592,7 +1595,7 @@ impl<P: HirPhase> HirPayload<P> for FieldAccess<P> {
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
         indent_str: &str,
@@ -1617,12 +1620,12 @@ impl<P: HirPhase> HirPayload<P> for B<TraitMethodApplication<P>> {
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_def = env.trait_def(self.trait_id);
+        let trait_def = env.module_env.trait_def(self.trait_id);
         let method_data = trait_def.method(self.method_index);
         let method_name = method_data.0;
         let method_def = &method_data.1;
@@ -1669,12 +1672,12 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitMethod> {
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         _locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_def = env.trait_def(self.trait_id);
+        let trait_def = env.module_env.trait_def(self.trait_id);
         let method_name = trait_def.method(self.method_index).0;
         let trait_name = trait_def.name;
         writeln!(
@@ -1690,7 +1693,7 @@ impl<P: HirPhase> HirPayload<P> for GetVariantPayloadStorage {
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         _locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
         indent_str: &str,
@@ -1710,12 +1713,12 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitAssociatedConst> {
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         _locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_name = env.trait_def(self.trait_id).name;
+        let trait_name = env.module_env.trait_def(self.trait_id).name;
         let const_name = self.associated_const_name;
         writeln!(
             f,
@@ -1730,12 +1733,12 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitDictionary> {
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         _locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
         indent_str: &str,
     ) -> fmt::Result {
-        let trait_name = env.trait_def(self.trait_id).name;
+        let trait_name = env.module_env.trait_def(self.trait_id).name;
         writeln!(f, "{indent_str}get trait dictionary (from {trait_name})")
     }
 }
@@ -1745,7 +1748,7 @@ pub(crate) fn format_ind<P: HirPhase>(
     node_id: NodeId<P>,
     f: &mut fmt::Formatter,
     locals: &[LocalDecl<P>],
-    env: &ModuleEnv<'_>,
+    env: &TypeDisplayEnv<'_, '_>,
     spacing: usize,
     indent: usize,
 ) -> fmt::Result {
@@ -1786,7 +1789,7 @@ impl<P: HirPhase> Node<P> {
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
         locals: &[LocalDecl<P>],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {
@@ -1916,7 +1919,11 @@ impl<P: HirPhase> Node<P> {
             StaticApply(app) => {
                 writeln!(f, "{indent_str}static apply")?;
                 let ty = app.ty.format_with(env);
-                writeln!(f, "{indent_str}  {}: {ty}", app.function.format_with(env))?;
+                writeln!(
+                    f,
+                    "{indent_str}  {}: {ty}",
+                    app.function.format_with(env.module_env)
+                )?;
                 if !app.extra_arguments.is_empty() {
                     writeln!(f, "{indent_str}with dictionary/evidence (")?;
                     for &arg in &app.extra_arguments {
@@ -1948,7 +1955,11 @@ impl<P: HirPhase> Node<P> {
                 app.format_ind(arena, f, locals, env, spacing, indent, &indent_str)?
             }
             GetFunction(get_fn) => {
-                writeln!(f, "{indent_str}get {}", get_fn.function.format_with(env))?;
+                writeln!(
+                    f,
+                    "{indent_str}get {}",
+                    get_fn.function.format_with(env.module_env)
+                )?;
             }
             GetSubscript(get_subscript) => {
                 writeln!(
@@ -1973,7 +1984,7 @@ impl<P: HirPhase> Node<P> {
                 writeln!(
                     f,
                     "{indent_str}get {}",
-                    get_dict.dictionary.format_with(env)
+                    get_dict.dictionary.format_with(env.module_env)
                 )?;
             }
             LoadDictionary(load) => {
@@ -2149,7 +2160,7 @@ impl<P: HirPhase> Node<P> {
                 let inner_ty = if ty_data.is_named() {
                     let named = ty_data.as_named().unwrap().clone();
                     drop(ty_data);
-                    named.instantiated_shape(env)
+                    named.instantiated_shape(env.module_env)
                 } else {
                     drop(ty_data);
                     self.ty
@@ -2214,7 +2225,7 @@ impl<P: HirPhase> Node<P> {
         };
         write!(f, "{indent_str}↳ {}", self.ty.format_with(env))?;
         if !self.effects.is_empty() {
-            write!(f, " ! {}", self.effects)?;
+            write!(f, " ! {}", self.effects.format_with(env))?;
         }
         writeln!(f)
     }
@@ -2713,8 +2724,9 @@ pub struct ExprDisplay<'a> {
     pub locals: &'a [LocalDecl<Elaborated>],
 }
 
-impl FormatWith<ModuleEnv<'_>> for ExprDisplay<'_> {
-    fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
-        format_ind(&env.current.hir_arena, self.body, f, self.locals, env, 0, 0)
+impl FormatWith<TypeDisplayEnv<'_, '_>> for ExprDisplay<'_> {
+    fn fmt_with(&self, f: &mut fmt::Formatter, env: &TypeDisplayEnv<'_, '_>) -> fmt::Result {
+        let arena = &env.module_env.current.hir_arena;
+        format_ind(arena, self.body, f, self.locals, env, 0, 0)
     }
 }

@@ -43,7 +43,7 @@ use crate::{
         effects::EffectVar,
         mutability::MutType,
         trait_solver::EvidencePlan,
-        r#type::{FnArgType, Type, TypeVar},
+        r#type::{FnArgType, Type, TypeDisplayEnv, TypeVar},
         type_like::TypeLike,
         type_scheme::PubTypeConstraint,
         typing_env::HeldValue,
@@ -951,12 +951,14 @@ impl ModuleFunction {
         self.definition.gen_locals_no_bounds(arg_locations, scope)
     }
 
-    pub(crate) fn fmt_code(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
-        let requirements = self
-            .definition
-            .ty_scheme
-            .extra_parameters(*env)
-            .requirements;
+    /// Its code, with the dictionaries that it takes first, its types named as `env` names them.
+    pub(crate) fn fmt_code(
+        &self,
+        f: &mut fmt::Formatter,
+        env: &TypeDisplayEnv<'_, '_>,
+    ) -> fmt::Result {
+        let scheme = &self.definition.ty_scheme;
+        let requirements = scheme.extra_parameters(*env.module_env).requirements;
         let requirement_count = requirements.len();
         if requirement_count > 0 {
             writeln!(
@@ -972,7 +974,7 @@ impl ModuleFunction {
     pub(crate) fn fmt_code_ind(
         &self,
         f: &mut fmt::Formatter,
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {
@@ -990,6 +992,6 @@ impl FormatWith<ModuleEnv<'_>> for (LocalFunctionId, Ustr) {
             .definition
             .fmt_with_name_and_scope(f, name, "", &scope)?;
         writeln!(f)?;
-        function.fmt_code(f, env)
+        function.fmt_code(f, &scope.type_display_env())
     }
 }

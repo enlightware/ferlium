@@ -1714,6 +1714,21 @@ impl FormatWith<TypeDisplayEnv<'_, '_>> for Type {
     }
 }
 
+/// The effects listed bare, as their `Display` does, with the names of `env` for variables.
+impl FormatWith<TypeDisplayEnv<'_, '_>> for EffType {
+    fn fmt_with(&self, f: &mut fmt::Formatter, env: &TypeDisplayEnv<'_, '_>) -> fmt::Result {
+        write_with_separator_and_format_fn(
+            self.iter(),
+            ", ",
+            |effect, f| match effect {
+                Effect::Variable(var) => env.fmt_effect_var(var, f),
+                effect => Display::fmt(&effect, f),
+            },
+            f,
+        )
+    }
+}
+
 thread_local! {
     /// The numbers of the members of recursive types printed so far by the outermost qualified
     /// printing of a type, see `FormatWith<QualifiedNameEnv>` for `Type`.

@@ -13,7 +13,7 @@ use crate::{
     },
     module::{
         self, BlanketTraitImplSubKey, ConcreteTraitImplKey, CurrentTypeItems, ELocalDecl,
-        LocalFunctionId, LocalTraitId, Module, ModuleEnv, ModuleId, Path, PendingFunctionCollector,
+        LocalFunctionId, LocalTraitId, Module, ModuleId, Path, PendingFunctionCollector,
         TraitDictionary, TraitId, TraitImpl, TypeDefId, Visibility, id::Id,
     },
     std::{
@@ -22,7 +22,7 @@ use crate::{
     types::{
         effects::{EffType, PrimitiveEffect, effect},
         r#trait::Trait,
-        r#type::{FnType, SubscriptType, Type, TypeKind},
+        r#type::{FnType, SubscriptType, Type, TypeDisplayEnv, TypeKind},
         type_inference::unify::UnifiedTypeInference,
     },
 };
@@ -443,7 +443,7 @@ impl Callable for UnexecutedEffectMethod {
         &self,
         f: &mut fmt::Formatter,
         _: &[ELocalDecl],
-        _: &ModuleEnv,
+        _: &TypeDisplayEnv,
         _: usize,
         _: usize,
     ) -> fmt::Result {

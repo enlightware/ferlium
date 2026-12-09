@@ -3448,7 +3448,7 @@ mod tests {
                 &self,
                 f: &mut fmt::Formatter,
                 _: &[crate::module::ELocalDecl],
-                _: &crate::module::ModuleEnv<'_>,
+                _: &crate::types::r#type::TypeDisplayEnv<'_, '_>,
                 _: usize,
                 _: usize,
             ) -> fmt::Result {

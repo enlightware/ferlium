@@ -8,7 +8,8 @@ use std::fmt;
 use crate::{
     eval::{EvalCtx, EvalResult, ValOrMut},
     hir::function::{ArgConvention, Callable},
-    module::{ELocalDecl, ModuleEnv},
+    module::ELocalDecl,
+    types::r#type::TypeDisplayEnv,
 };
 
 const LET: ArgConvention = ArgConvention::Let;
@@ -66,7 +67,7 @@ impl Callable for BufferPrimitive {
         &self,
         f: &mut fmt::Formatter,
         _: &[ELocalDecl],
-        _: &ModuleEnv,
+        _: &TypeDisplayEnv,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {

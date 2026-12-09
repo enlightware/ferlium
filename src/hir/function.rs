@@ -23,7 +23,7 @@ use crate::{
         self, ENodeId, UNodeArena, UNodeId,
         value::{LiteralNativeValue, LiteralValue, Value, ValueRef},
     },
-    module::{ELocalDecl, GenericScope, ModuleEnv, ProjectionIndex, ULocalDecl, id::Id},
+    module::{ELocalDecl, GenericScope, ProjectionIndex, ULocalDecl, id::Id},
     std::{
         math::{Float, RawFloat},
         string::StaticStr,
@@ -31,7 +31,7 @@ use crate::{
     types::{
         r#type::{
             ArgumentId, CallImplType, CallResultConvention, FnArgType, FnType, Type,
-            fmt_call_impl_type_with_arg_names,
+            TypeDisplayEnv, fmt_call_impl_type_with_arg_names,
         },
         type_like::TypeLike,
         type_mapper::TypeMapper,
@@ -384,7 +384,7 @@ pub trait Callable: DynClone {
         &self,
         f: &mut fmt::Formatter,
         locals: &[ELocalDecl],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result;
@@ -514,7 +514,7 @@ impl Callable for VoidFunction {
         &self,
         f: &mut fmt::Formatter,
         _locals: &[ELocalDecl],
-        _env: &ModuleEnv<'_>,
+        _env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {
@@ -553,12 +553,12 @@ impl Callable for ScriptFunction {
         &self,
         f: &mut fmt::Formatter,
         locals: &[ELocalDecl],
-        env: &ModuleEnv<'_>,
+        env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {
         hir::format_ind(
-            &env.current.hir_arena,
+            &env.module_env.current.hir_arena,
             self.entry_node_id,
             f,
             locals,
@@ -679,7 +679,7 @@ impl Callable for StructuralFieldAddressor {
         &self,
         f: &mut fmt::Formatter,
         _locals: &[ELocalDecl],
-        _env: &ModuleEnv<'_>,
+        _env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
     ) -> fmt::Result {

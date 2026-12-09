@@ -831,6 +831,25 @@ mod tests {
     }
 
     #[test]
+    fn repl_function_dump_names_generics_as_its_signature_does() {
+        let mut compiler = Compiler::new();
+        let source = "fn f<X, ! e>(x: X, g: (X) -> X ! e) { (g(x), x) }";
+        assert!(compiler.compile_repl_report(source).succeeded);
+        let function = compiler.repl_function_text("f", None).unwrap();
+        for line in [
+            "fn f<X ! e>(x: X, g: (X) -> X ! e) -> (X, X) ! e where X: Value",
+            "⎸ 1 extra argument for dictionaries: X: Value",
+            "⎸ ⎸ ⎸ ⎸ ⎸ ↳ (X) -> X ! e",
+            "⎸ ↳ (X, X) ! e",
+        ] {
+            assert!(
+                function.lines().any(|shown| shown == line),
+                "expected `{line}` in:\n{function}"
+            );
+        }
+    }
+
+    #[test]
     fn repl_inspection_supports_native_command_forms() {
         let mut compiler = Compiler::new();
         assert!(

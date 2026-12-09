@@ -63,8 +63,8 @@ use crate::{
         terminator::TerminatorKind,
     },
     module::{
-        self, FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleFunction, ModuleId, Path,
-        ResolvedValueLayout, Uses,
+        self, FunctionId, GenericScope, LocalFunctionId, Module, ModuleEnv, ModuleFunction,
+        ModuleId, Path, ResolvedValueLayout, Uses,
         id::{Id, NamedIndexed},
     },
     parser::{self, describe_parse_error},
@@ -1294,10 +1294,11 @@ impl CompilerSession {
                     let env = ModuleEnv::new(module, &self.modules);
                     let function = module.get_function_by_id(expr).unwrap();
                     let script = function.code.as_script().unwrap();
+                    let scope = GenericScope::of_function(module, expr, &env);
                     log::trace!(
                         "Expr HIR\n{}",
                         hir::ExprDisplay::new(script.entry_node_id, &function.locals)
-                            .format_with(&env)
+                            .format_with(&scope.type_display_env())
                     );
                 }
             }

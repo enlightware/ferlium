@@ -881,14 +881,18 @@ where
     }
 }
 
-pub fn format_have_trait(
+pub(crate) fn format_have_trait<Env>(
     trait_id: TraitId,
     input_tys: &[Type],
     output_tys: &[Type],
     output_effs: &[EffType],
     f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
+    env: &Env,
+) -> fmt::Result
+where
+    Type: FormatWith<Env>,
+    Env: TypeFormatEnv,
+{
     format_have_trait_with_env(
         trait_id,
         input_tys,

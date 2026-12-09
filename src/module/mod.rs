@@ -2963,7 +2963,7 @@ impl Module {
                     .fmt_with_name_and_scope(f, name, "", &scope)?;
                 writeln!(f, " (#{i})")?;
                 if show_details {
-                    function.fmt_code(f, &env)?;
+                    function.fmt_code(f, &scope.type_display_env())?;
                     writeln!(f)?;
                 }
             }
@@ -3073,7 +3073,10 @@ pub(crate) mod tests {
             value::Value,
         },
         std::{logic::bool_type, math::int_type, option::option_type},
-        types::{effects::no_effects, r#type::FnType},
+        types::{
+            effects::no_effects,
+            r#type::{FnType, TypeDisplayEnv},
+        },
     };
 
     /// Deliberately lacks the optional C protocol: registration must reject its boxed result.
@@ -3094,7 +3097,7 @@ pub(crate) mod tests {
             &self,
             f: &mut fmt::Formatter,
             _: &[ELocalDecl],
-            _: &ModuleEnv,
+            _: &TypeDisplayEnv,
             _: usize,
             _: usize,
         ) -> fmt::Result {

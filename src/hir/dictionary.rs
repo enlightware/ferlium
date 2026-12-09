@@ -18,7 +18,7 @@ use crate::{
         effects::{EffType, EffectVar},
         r#trait::{Trait, TraitParentSlotIndex},
         trait_solver::{EvidencePlan, TraitSolver, alpha_canonicalize_dictionary_requirements},
-        r#type::{SubscriptType, Type, TypeVar},
+        r#type::{SubscriptType, Type, TypeFormatEnv, TypeVar},
         type_like::{TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place},
         type_mapper::TypeMapper,
         type_matching::erase_type_effects,
@@ -330,8 +330,11 @@ impl PartialEq for DictionaryReq {
 
 impl Eq for DictionaryReq {}
 
-impl FormatWith<ModuleEnv<'_>> for DictionaryReq {
-    fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
+impl<Env: TypeFormatEnv> FormatWith<Env> for DictionaryReq
+where
+    Type: FormatWith<Env>,
+{
+    fn fmt_with(&self, f: &mut fmt::Formatter, env: &Env) -> fmt::Result {
         use DictionaryReq::*;
         match self {
             ProjectionSubscript {

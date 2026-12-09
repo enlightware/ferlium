@@ -1673,7 +1673,8 @@ impl<'a> SelectableImpl<'a> {
             fmt_fn_type_with_arg_names(&ty, &def.arg_names, f, &type_env)?;
             writeln!(f, " (#{id})")?;
             if show_code {
-                function.fmt_code_ind(f, env, 2, 1)?;
+                let scope = GenericScope::of_function(env.current, *id, env);
+                function.fmt_code_ind(f, &scope.type_display_env(), 2, 1)?;
             }
         }
         writeln!(f, "}}")
