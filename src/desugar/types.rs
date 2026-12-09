@@ -9,7 +9,7 @@ use crate::compiler::error::{
     AttributeTarget, CompilationErrorImpl, InvalidAttributeKind, InvalidRecursiveTypeKind,
     UnsafeFeature,
 };
-use crate::module::WrittenType;
+use crate::module::{TypeItem, WrittenType};
 use crate::std::{array::array_type_def, value::NO_DERIVE_VALUE_ATTRIBUTE};
 use crate::types::never::reject_reserved_name;
 use crate::types::r#type::{
@@ -1844,41 +1844,27 @@ fn resolve_type_path(
     env: &ModuleEnv<'_>,
     modules_used: &mut FxHashSet<ModuleId>,
 ) -> Result<Option<ResolvedTypePath>, InternalCompilationError> {
-    if let [(name, _)] = &path.segments[..] {
-        if let Some(entry) = env.current.get_type_alias(ustr(name)).cloned() {
-            return Ok(Some(ResolvedTypePath::Alias(entry)));
+    let Some((module_id, item)) = env.type_item(path)? else {
+        return Ok(None);
+    };
+    let resolved = match item {
+        TypeItem::Alias(entry) => ResolvedTypePath::Alias(entry.clone()),
+        TypeItem::TypeDef(type_def) => ResolvedTypePath::TypeDef(type_def),
+        TypeItem::BareNative(bare) => {
+            let type_name = path.segments.last().unwrap().0;
+            if env.is_unsafe_item_unavailable_in_current_context(module_id, type_name) {
+                return Err(
+                    InternalCompilationError::new_unsafe_feature_use_not_allowed(
+                        UnsafeFeature::TypeAlias(type_name),
+                        path.span().unwrap_or(Location::new_synthesized()),
+                    ),
+                );
+            }
+            ResolvedTypePath::BareNative(bare)
         }
-        if let Some(type_def) = env.current.get_type_def_id(ustr(name)) {
-            return Ok(Some(ResolvedTypePath::TypeDef(type_def)));
-        }
-        if let Some(bare) = env.current.get_bare_native_type_alias(ustr(name)) {
-            return Ok(Some(ResolvedTypePath::BareNative(bare)));
-        }
-    }
-
-    if let Some((module_id, entry)) = env.type_alias_with_module(path)? {
-        record_module_use(module_id, modules_used);
-        return Ok(Some(ResolvedTypePath::Alias(entry.clone())));
-    }
-    if let Some((module_id, type_def)) = env.type_def_with_module(path)? {
-        record_module_use(module_id, modules_used);
-        return Ok(Some(ResolvedTypePath::TypeDef(type_def)));
-    }
-    if let Some((module_id, bare)) = env.bare_native_type_alias_with_module(path)? {
-        let type_name = path.segments.last().unwrap().0;
-        if env.is_unsafe_item_unavailable_in_current_context(module_id, type_name) {
-            return Err(
-                InternalCompilationError::new_unsafe_feature_use_not_allowed(
-                    UnsafeFeature::TypeAlias(type_name),
-                    path.span().unwrap_or(Location::new_synthesized()),
-                ),
-            );
-        }
-        record_module_use(module_id, modules_used);
-        return Ok(Some(ResolvedTypePath::BareNative(bare)));
-    }
-
-    Ok(None)
+    };
+    record_module_use(module_id, modules_used);
+    Ok(Some(resolved))
 }
 
 fn desugar_array_syntax_type(

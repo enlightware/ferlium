@@ -2872,11 +2872,11 @@ impl Module {
                 write_identifier(f, alias.name.as_str())?;
                 let names = GenericNames::declared(&alias.generic_params, &[]);
                 let ty_vars = (0..alias.ty_var_count).map(TypeVar::new).collect_vec();
-                let scope = GenericScope::of_binder(&names, &ty_vars, &[], &[]);
+                let scope = GenericScope::of_binder(&names, &ty_vars, &[], &[], &env);
                 if let Some(generic_params) = scope.own_generic_param_list() {
                     write!(f, "{generic_params}")?;
                 }
-                let type_env = scope.type_display_env(&env);
+                let type_env = scope.type_display_env();
                 writeln!(f, ": {}", alias.ty.data().format_with(&type_env))?;
             }
             writeln!(f, "\n")?;
@@ -2957,10 +2957,10 @@ impl Module {
                     continue;
                 }
                 let function = &self.functions[id.as_index()];
-                let scope = GenericScope::of_function(self, id);
+                let scope = GenericScope::of_function(self, id, &env);
                 function
                     .definition
-                    .fmt_with_name_and_scope(f, name, "", &scope, &env)?;
+                    .fmt_with_name_and_scope(f, name, "", &scope)?;
                 writeln!(f, " (#{i})")?;
                 if show_details {
                     function.fmt_code(f, &env)?;

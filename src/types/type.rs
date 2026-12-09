@@ -2288,7 +2288,7 @@ impl TypeDef {
             write!(f, "{generic_params}")?;
         }
         let names = GenericNames::declared(&self.generic_params, &self.generic_effect_params);
-        let ty_var_names = names.ty_var_names(self.shape.ty_quantifiers.iter().copied());
+        let ty_var_names = names.ty_var_names(self.shape.ty_quantifiers.iter().copied(), env);
         let eff_var_names = names.eff_var_names(self.shape.eff_quantifiers.iter().copied());
         let type_env = self
             .shape
@@ -3044,7 +3044,7 @@ where
             params: args,
             effect_params,
         }) => {
-            match env.module_env().try_type_def_name(*def) {
+            match env.module_env().written_type_def_name(*def) {
                 Some(name) => write!(f, "{name}")?,
                 None => write!(f, "#{}:{}", def.module, def.index)?,
             }

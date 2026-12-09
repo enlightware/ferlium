@@ -78,14 +78,10 @@ pub(super) fn display_annotations(
         }
         if let Some(script_fn) = function.code.as_script() {
             let id = LocalFunctionId::from_index(index);
-            let generic_scope = GenericScope::of_function(module, id);
+            let generic_scope = GenericScope::of_function(module, id, &env);
             let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
-            let type_env = annotation_type_display_env(
-                &generic_scope,
-                &env,
-                constraint_mode,
-                &hidden_effect_vars,
-            );
+            let type_env =
+                annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
             let mut hints = Vec::new();
             let scope = BodyScope {
                 locals: &function.locals,
@@ -117,10 +113,10 @@ pub(super) fn display_annotations(
         let script = function.code.as_script().unwrap();
         let root = &module.hir_arena[script.entry_node_id];
         let ty_scheme = &function.definition.ty_scheme;
-        let generic_scope = GenericScope::of_function(module, *expr);
+        let generic_scope = GenericScope::of_function(module, *expr, &env);
         let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
         let type_env =
-            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
+            annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
         if root.span.source_id == source_id {
             let scope = BodyScope {
                 locals: &function.locals,
@@ -166,10 +162,10 @@ pub(super) fn display_annotations(
         let mut hints = Vec::new();
         let member = members.get(&index);
         let id = LocalFunctionId::from_index(index);
-        let generic_scope = GenericScope::of_function(module, id);
+        let generic_scope = GenericScope::of_function(module, id, &env);
         let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
         let type_env =
-            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
+            annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
         let definition = &function.definition;
         let (inserted_type_quantifiers, inserted_effect_quantifiers) = quantifier_names(
             &generic_scope,
@@ -251,10 +247,10 @@ pub(super) fn display_annotations(
         if header.span.source_id != source_id {
             continue;
         }
-        let generic_scope = selectable.generic_scope();
+        let generic_scope = selectable.generic_scope(&env);
         let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
         let type_env =
-            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
+            annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
         let inferred = quantifier_names(
             &generic_scope,
             generic_scope.inferred_ty_quantifiers(),
@@ -532,12 +528,11 @@ fn requirements_hint(
 }
 
 fn annotation_type_display_env<'a, 'm>(
-    scope: &'a GenericScope<'_>,
-    env: &'a ModuleEnv<'m>,
+    scope: &'a GenericScope<'m>,
     constraint_mode: TypeSchemeConstraintRenderMode,
     hidden_effect_vars: &'a FxHashSet<EffectVar>,
 ) -> TypeDisplayEnv<'a, 'm> {
-    let type_env = scope.type_display_env(env);
+    let type_env = scope.type_display_env();
     match constraint_mode {
         TypeSchemeConstraintRenderMode::Full => type_env,
         TypeSchemeConstraintRenderMode::Light => {

@@ -190,8 +190,8 @@ impl Compiler {
             .flatten();
         if let Some((_, (owner, id))) = found {
             let module_env = ModuleEnv::new(module, self.session.raw_modules());
-            let scope = GenericScope::of_function(owner, id);
-            let type_env = scope.type_display_env(&module_env);
+            let scope = GenericScope::of_function(owner, id, &module_env);
+            let type_env = scope.type_display_env();
             let ty_scheme = &owner.functions[id.as_index()].definition.ty_scheme;
             let mut signature = ty_scheme.ty.format_with(&type_env).to_string();
             let requirements = scope.own_requirements();

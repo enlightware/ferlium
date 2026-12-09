@@ -7,11 +7,13 @@ use derive_new::new;
 
 use crate::{FxHashMap, types::never::Never};
 
+/// Whether the parser reserves `identifier`, which a source then writes as `r#identifier`.
 pub(crate) fn is_keyword(identifier: &str) -> bool {
     matches!(
         identifier,
         "_" | "and"
             | "as"
+            | "const"
             | "effects_unsafe"
             | "else"
             | "enum"
@@ -28,15 +30,18 @@ pub(crate) fn is_keyword(identifier: &str) -> bool {
             | "not"
             | "or"
             | "pub"
+            | "ref"
             | "return"
             | "break"
             | "continue"
             | "struct"
+            | "subscript"
             | "trait"
             | "true"
             | "type"
             | "use"
             | "where"
+            | "yield"
     )
 }
 

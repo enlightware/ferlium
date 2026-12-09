@@ -284,7 +284,6 @@ impl CallableDefinition {
         name: Ustr,
         prefix: &str,
         scope: &GenericScope<'_>,
-        env: &ModuleEnv<'_>,
     ) -> fmt::Result {
         if let Some(doc) = &self.doc {
             for line in doc.split("\n") {
@@ -296,7 +295,7 @@ impl CallableDefinition {
         if let Some(generic_params) = scope.own_generic_param_list() {
             write!(f, "{generic_params}")?;
         }
-        let type_env = scope.type_display_env(env);
+        let type_env = scope.type_display_env();
         fmt_call_impl_type_with_arg_names(
             &CallImplType::new(self.ty_scheme.ty.clone(), self.result_convention),
             &self.arg_names,

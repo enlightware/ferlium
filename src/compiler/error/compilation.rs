@@ -1813,10 +1813,10 @@ fn external_trait_impl_header_from_internal(
         input_tys: &header.input_tys,
         output_tys: &header.output_tys,
         output_effs: &header.output_effs,
-        scope: GenericScope::of_binder(names, &ty_vars, &eff_vars, &header.constraints),
+        scope: GenericScope::of_binder(names, &ty_vars, &eff_vars, &header.constraints, env),
     };
     ExternalTraitImplHeader {
-        header: rendered.format_with(env).to_string(),
+        header: rendered.to_string(),
         module_name: header
             .module_id
             .and_then(|module_id| env.modules.get_name(module_id).map(ToString::to_string)),
@@ -3556,7 +3556,7 @@ impl CompilationError {
                 trait_ref: env.trait_name(trait_ref).to_string(),
                 input_tys: {
                     let ty_vars = input_tys.iter().flat_map(|ty| ty.inner_ty_vars());
-                    let ty_var_names = generic_names.ty_var_names(ty_vars);
+                    let ty_var_names = generic_names.ty_var_names(ty_vars, env);
                     let eff_vars = input_tys.iter().flat_map(|ty| ty.inner_effect_vars());
                     let eff_var_names = generic_names.eff_var_names(eff_vars);
                     let type_env =

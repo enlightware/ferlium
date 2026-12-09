@@ -941,7 +941,7 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
         }
         // The trait's variables are named as its definition writes them.
         let names = GenericNames::of_trait(self);
-        let (ty_var_names, eff_var_names) = (names.ty_var_names([]), names.eff_var_names([]));
+        let (ty_var_names, eff_var_names) = (names.ty_var_names([], env), names.eff_var_names([]));
         let type_env = TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
         write!(f, "trait {} <", self.name)?;
         write_with_separator_and_format_fn(
@@ -1003,8 +1003,8 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
             } else {
                 writeln!(f)?;
             }
-            let scope = GenericScope::of_trait_method(self, def);
-            def.fmt_with_name_and_scope(f, *name, "    ", &scope, env)?;
+            let scope = GenericScope::of_trait_method(self, def, env);
+            def.fmt_with_name_and_scope(f, *name, "    ", &scope)?;
             if self.default_methods[index].is_some() {
                 write!(f, " {{ … }}")?;
             } else {

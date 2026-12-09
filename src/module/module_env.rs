@@ -9,7 +9,7 @@ use crate::{
     FxHashMap, FxHashSet, Location,
     ast::{self, UstrSpan},
     compiler::{CompilationCapabilities, MirOptimization, error::InternalCompilationError},
-    format::FormatWith,
+    format::{FormatWith, escape_identifier},
     hir::function::CallableDefinition,
     internal_compilation_error,
     mir::InlineSites,
@@ -89,6 +89,13 @@ pub struct ModuleEnv<'m> {
     pub(crate) current: &'m Module,
     pub(crate) modules: &'m Modules,
     unsafe_allowed: bool,
+}
+
+/// What the path of a written type names.
+pub(crate) enum TypeItem<'a> {
+    Alias(&'a TypeAliasEntry),
+    TypeDef(TypeDefId),
+    BareNative(BareNativeTypeB),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -793,6 +800,58 @@ impl<'m> ModuleEnv<'m> {
             .get(module_id)
             .and_then(|entry| entry.module())
             .is_some_and(|module| module.is_unsafe_item(name))
+    }
+
+    /// What the path of a written type names here, with the module that gives it if it is another
+    /// one. A name of this module comes first, then an alias, a named type and a native one.
+    pub(crate) fn type_item<'a>(
+        &'a self,
+        path: &'a ast::Path,
+    ) -> Result<Option<(Option<ModuleId>, TypeItem<'a>)>, InternalCompilationError> {
+        if let [(name, _)] = &path.segments[..] {
+            let current = self.current;
+            if let Some(entry) = current.get_type_alias(*name) {
+                return Ok(Some((None, TypeItem::Alias(entry))));
+            }
+            if let Some(type_def) = current.get_type_def_id(*name) {
+                return Ok(Some((None, TypeItem::TypeDef(type_def))));
+            }
+            if let Some(bare) = current.get_bare_native_type_alias(*name) {
+                return Ok(Some((None, TypeItem::BareNative(bare))));
+            }
+        }
+        if let Some((module_id, entry)) = self.type_alias_with_module(path)? {
+            return Ok(Some((module_id, TypeItem::Alias(entry))));
+        }
+        if let Some((module_id, type_def)) = self.type_def_with_module(path)? {
+            return Ok(Some((module_id, TypeItem::TypeDef(type_def))));
+        }
+        let bare = self.bare_native_type_alias_with_module(path)?;
+        Ok(bare.map(|(module_id, bare)| (module_id, TypeItem::BareNative(bare))))
+    }
+
+    /// Whether the unqualified `name` names a type here.
+    pub(crate) fn names_type(&self, name: Ustr) -> bool {
+        let path = ast::Path::single(name, Location::new_synthesized());
+        // A name that several used modules give names one too.
+        !matches!(self.type_item(&path), Ok(None))
+    }
+
+    /// The name that a written type gives to the named type `id` here: its own if that names it
+    /// here, or else the one that its module qualifies.
+    pub(crate) fn written_type_def_name(&self, id: TypeDefId) -> Option<String> {
+        let name = self.try_type_def_name(id)?;
+        let path = ast::Path::single(name, Location::new_synthesized());
+        let item = self.type_item(&path);
+        let names_it = matches!(item, Ok(Some((_, TypeItem::TypeDef(def)))) if def == id);
+        // A module that is this one or has no path does not qualify it.
+        let module = (!names_it && id.module != self.current.module_id())
+            .then(|| self.modules.get_name(id.module))
+            .flatten();
+        let segments = module.map_or(&[][..], |module| &module.segments);
+        let segments = segments.iter().chain([&name]);
+        let segments = segments.map(|segment| escape_identifier(segment.as_str()));
+        Some(segments.collect::<Vec<_>>().join("::"))
     }
 
     pub fn type_def_with_module(

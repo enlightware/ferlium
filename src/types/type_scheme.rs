@@ -969,9 +969,9 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         }
     }
 
-    /// A name for each type variable of the scheme, which no source names.
-    pub(crate) fn display_ty_var_names(&self) -> FxHashMap<TypeVar, Ustr> {
-        GenericNames::default().ty_var_names(self.ty_quantifiers.iter().copied())
+    /// A name for each type variable of the scheme, which no source names, as read in `env`.
+    pub(crate) fn display_ty_var_names(&self, env: &ModuleEnv<'_>) -> FxHashMap<TypeVar, Ustr> {
+        GenericNames::default().ty_var_names(self.ty_quantifiers.iter().copied(), env)
     }
 
     pub(crate) fn type_display_env<'a, 'm>(

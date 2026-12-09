@@ -3,7 +3,11 @@
 
 use test_log::test;
 
-use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
+use ferlium::{
+    CompilerSession, Path,
+    ide::{AnnotationData, Compiler as IdeCompiler},
+    module::Uses,
+};
 use indoc::indoc;
 
 #[cfg(target_arch = "wasm32")]
@@ -439,6 +443,100 @@ fn ide_annotations_preserve_and_extend_source_generic_names() {
             && !annotations.contains("<B, X>"),
         "expected IDE annotations to keep explicit generic first even when inferred arguments appear first, got: {annotations}"
     );
+}
+
+/// A generic that no source names bears the name of no type in scope, which it would hide.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ide_annotations_name_no_generic_as_a_type_in_scope() {
+    let d = "trait Src<Self |-> Out> { fn get(x: Self) -> Out; } trait D<Self> { fn d(a: Self) -> int; } struct P<X, Y>(X, Y) struct B(int)";
+    let impl_hint = "impl<T, C> D for P<B, T> where T: Src <Out = C>, T: Value, C: Value { fn d(a: P<B, T>) -> int { get(a.1); 0 } }";
+    for (prelude, src, expected) in [
+        // A named type, in a function and in an impl header, which declares its generics or not.
+        (
+            "struct A(int)",
+            "fn f(x, y: A) { x }",
+            "fn f<B>(x: B, y: A) -> B where B: Value { x }",
+        ),
+        (
+            d,
+            "impl<T> D for P<B, T> { fn d(a) { get(a.1); 0 } }",
+            impl_hint,
+        ),
+        (
+            d,
+            "impl D for P<B, T> { fn d(a) { get(a.1); 0 } }",
+            impl_hint,
+        ),
+        // An alias and a named type.
+        (
+            "type A = int; struct B(int)",
+            "fn f(x, y) { (x, y) }",
+            "fn f<C, D>(x: C, y: D) -> (C, D) where C: Value, D: Value { (x, y) }",
+        ),
+    ] {
+        let src = format!("{prelude} {src}");
+        let mut compiler = compile_source(&src);
+        assert_eq!(
+            annotated_ide_source(&mut compiler, &src),
+            format!("{prelude} {expected}")
+        );
+    }
+}
+
+/// A named type that its bare name does not name where a hint is read is shown by its module.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ide_annotations_qualify_a_type_that_its_name_does_not_name() {
+    let mut session = CompilerSession::new();
+    let foreign = "pub struct B(int) pub fn make() -> B { B(1) }";
+    let uses = Uses::new_with_std;
+    for name in ["foreign", "type"] {
+        session
+            .compile_to(foreign, name, Path::single_str(name), uses())
+            .unwrap();
+    }
+    let mut compiler = IdeCompiler::new_with_session_and_uses(session, uses());
+    for (src, expected) in [
+        // Names that are keywords stay escaped, those of modules and of types.
+        (
+            "fn f(x: r#type::B) { x }",
+            "fn f(x: r#type::B) -> r#type::B { x }",
+        ),
+        (
+            "struct r#match(int) fn f(x: r#match) { x }",
+            "struct r#match(int) fn f(x: r#match) -> r#match { x }",
+        ),
+        (
+            "struct r#const(int) struct r#ref(int) struct r#subscript(int) struct r#yield(int) fn f(a: r#const, b: r#ref, c: r#subscript, d: r#yield) { (a, b, c, d) }",
+            "struct r#const(int) struct r#ref(int) struct r#subscript(int) struct r#yield(int) fn f(a: r#const, b: r#ref, c: r#subscript, d: r#yield) -> (r#const, r#ref, r#subscript, r#yield) { (a, b, c, d) }",
+        ),
+        // Not named here, written or inferred, beside a generic or a type of the same name.
+        (
+            "struct A(int) fn f(x, y: foreign::B) { (x, y) }",
+            "struct A(int) fn f<B>(x: B, y: foreign::B) -> (B, foreign::B) where B: Value { (x, y) }",
+        ),
+        (
+            "struct A(int) fn f(x) { (x, foreign::make()) }",
+            "struct A(int) fn f<B>(x: B) -> (B, foreign::B) where B: Value { (x, foreign::make()) }",
+        ),
+        (
+            "struct B(bool) fn f(x: B) { (x, foreign::make()) }",
+            "struct B(bool) fn f(x: B) -> (B, foreign::B) { (x, foreign::make()) }",
+        ),
+        // Named here, which no generic then is.
+        (
+            "use foreign::B; fn f(x, y: B) { (x, y) }",
+            "use foreign::B; fn f<A>(x: A, y: B) -> (A, B) where A: Value { (x, y) }",
+        ),
+        (
+            "use foreign::*; fn f(x, y: B) { (x, y) }",
+            "use foreign::*; fn f<A>(x: A, y: B) -> (A, B) where A: Value { (x, y) }",
+        ),
+    ] {
+        assert!(compiler.compile(src).is_none(), "{src} should compile");
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
 }
 
 #[test]

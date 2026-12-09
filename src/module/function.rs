@@ -985,10 +985,10 @@ impl FormatWith<ModuleEnv<'_>> for (LocalFunctionId, Ustr) {
     fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
         let (id, name) = *self;
         let function = &env.current.functions[id.as_index()];
-        let scope = GenericScope::of_function(env.current, id);
+        let scope = GenericScope::of_function(env.current, id, env);
         function
             .definition
-            .fmt_with_name_and_scope(f, name, "", &scope, env)?;
+            .fmt_with_name_and_scope(f, name, "", &scope)?;
         writeln!(f)?;
         function.fmt_code(f, env)
     }

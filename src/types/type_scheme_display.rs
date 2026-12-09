@@ -862,7 +862,7 @@ where
         env: &ModuleEnv<'a>,
     ) -> fmt::Result {
         let has_constraints = !self.constraints.is_empty();
-        let ty_var_names = self.display_ty_var_names();
+        let ty_var_names = self.display_ty_var_names(env);
         let type_env = self.type_display_env(env, &ty_var_names);
         write!(f, "{}", self.ty.format_with(&type_env))?;
         if has_constraints {

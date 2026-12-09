@@ -1388,7 +1388,7 @@ fn generic_named_type_from_user_definition() {
         &mut session,
         &make_some_src,
         "make_some",
-        "() -> Option<string>",
+        "() -> test::Option<string>",
     );
 
     let unwrap_or_zero_src = join_src(&[
@@ -1506,7 +1506,7 @@ fn constrained_named_type_from_user_definition() {
         &mut session,
         &make_bool_src,
         "make_bool",
-        "() -> Witnessed<bool, string>",
+        "() -> test::Witnessed<bool, string>",
     );
 }
 
@@ -1536,7 +1536,7 @@ fn multi_parameter_trait_constraints_from_user_definition() {
             .ty()
             .format_with(&session.std_module_env())
             .to_string(),
-        "() -> CastBox<int, float>"
+        "() -> test::CastBox<int, float>"
     );
 }
 
@@ -1577,7 +1577,7 @@ fn map_iterator_named_type_from_user_definition() {
         &mut session,
         &build_map_iterator_src,
         "build_map_iterator",
-        "() -> MapIterator<ArrayIterator<string>, string, int>",
+        "() -> test::MapIterator<ArrayIterator<string>, string, int>",
     );
 
     let run_map_iterator_src = join_src(&[
@@ -1614,7 +1614,7 @@ fn generic_trait_impl_with_explicit_binders_for_user_defined_map_iterator() {
         &mut session,
         &build_map_iterator_src,
         "build_map_iterator",
-        "() -> MapIterator<ArrayIterator<string>, string, int>",
+        "() -> test::MapIterator<ArrayIterator<string>, string, int>",
     );
 
     let run_map_iterator_src = join_src(&[
@@ -1651,7 +1651,7 @@ fn generic_trait_impl_with_explicit_outputs_for_user_defined_map_iterator() {
         &mut session,
         &build_map_iterator_src,
         "build_map_iterator",
-        "() -> MapIterator<ArrayIterator<string>, string, int>",
+        "() -> test::MapIterator<ArrayIterator<string>, string, int>",
     );
 
     let run_map_iterator_src = join_src(&[
@@ -1688,7 +1688,7 @@ fn generic_trait_impl_with_where_clause_for_user_defined_map_iterator() {
         &mut session,
         &build_map_iterator_src,
         "build_map_iterator",
-        "() -> MapIterator<ArrayIterator<string>, string, int>",
+        "() -> test::MapIterator<ArrayIterator<string>, string, int>",
     );
 
     let run_map_iterator_src = join_src(&[
@@ -1796,7 +1796,7 @@ fn generic_trait_impl_for_user_defined_zip_iterator() {
         &mut session,
         &build_zip_iterator_src,
         "build_zip_iterator",
-        "() -> ZipIterator<ArrayIterator<int>, ArrayIterator<string>, int, string> ! fallible",
+        "() -> test::ZipIterator<ArrayIterator<int>, ArrayIterator<string>, int, string> ! fallible",
     );
 
     let run_zip_iterator_src = join_src(&[
@@ -2228,7 +2228,7 @@ fn generic_named_type_from_rust_definition() {
             .ty()
             .format_with(&session.std_module_env())
             .to_string(),
-        "() -> Option<string>"
+        "() -> testing::Option<string>"
     );
 
     assert_val_eq!(
@@ -2296,7 +2296,7 @@ fn constrained_named_type_from_rust_definition() {
             .ty()
             .format_with(&session.std_module_env())
             .to_string(),
-        "() -> Witnessed<string, int>"
+        "() -> testing::Witnessed<string, int>"
     );
 
     let make_bool = session.compile_and_get_fn_def(
@@ -2318,7 +2318,7 @@ fn constrained_named_type_from_rust_definition() {
             .ty()
             .format_with(&session.std_module_env())
             .to_string(),
-        "() -> Witnessed<bool, string>"
+        "() -> testing::Witnessed<bool, string>"
     );
 }
 
@@ -2340,7 +2340,7 @@ fn structured_trait_improvement_uses_trait_policy_not_trait_name() {
             }
         "# },
         "project_witness",
-        "(Witnessed<string, int>) -> DemandsWitness<Witnessed<string, int>>",
+        "(testing::Witnessed<string, int>) -> test::DemandsWitness<testing::Witnessed<string, int>>",
     );
 }
 
@@ -2373,7 +2373,7 @@ fn map_iterator_named_type_from_rust_definition() {
             .ty()
             .format_with(&session.std_module_env())
             .to_string(),
-        "() -> MapIterator<ArrayIterator<string>, string, int>"
+        "() -> testing::MapIterator<ArrayIterator<string>, string, int>"
     );
 
     assert_val_eq!(

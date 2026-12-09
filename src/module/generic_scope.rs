@@ -87,15 +87,18 @@ impl GenericNames {
         Self::leading(tys.copied(), trait_def.output_effect_names.iter().copied())
     }
 
-    /// A name for each named type variable and each of `vars`: the first that the source gives
-    /// it, or else the first letter that names no other.
+    /// A name for each named type variable and each of `vars`, as read in `env`: the first that
+    /// the source gives it, or else the first letter that names no other, nor a type of `env`,
+    /// which it would hide.
     pub fn ty_var_names(
         &self,
         vars: impl IntoIterator<Item = TypeVar>,
+        env: &ModuleEnv<'_>,
     ) -> FxHashMap<TypeVar, Ustr> {
-        var_names(&self.tys, vars, |var, offset| {
+        let fresh = |var: TypeVar, offset| {
             Ustr::from(&type_variable_index_to_string_latin(var.name() + offset))
-        })
+        };
+        var_names(&self.tys, vars, fresh, |name| env.names_type(name))
     }
 
     /// A name for each named effect variable and each of `vars`: the first that the source gives
@@ -104,21 +107,24 @@ impl GenericNames {
         &self,
         vars: impl IntoIterator<Item = EffectVar>,
     ) -> FxHashMap<EffectVar, Ustr> {
-        var_names(&self.effs, vars, |var, offset| {
+        let fresh = |var: EffectVar, offset| {
             Ustr::from(&format!(
                 "e{}",
                 type_variable_subscript(var.name() + offset)
             ))
-        })
+        };
+        var_names(&self.effs, vars, fresh, |_| false)
     }
 }
 
 /// A name for each variable of `named` and of `vars`: its first one in `named`, or else the first
-/// that `fresh` makes, from the variable and a growing offset, that names no other.
+/// that `fresh` makes, from the variable and a growing offset, that names no other and that is
+/// not `taken`.
 fn var_names<V: Copy + Ord + Hash>(
     named: &[(Ustr, Option<V>)],
     vars: impl IntoIterator<Item = V>,
     fresh: impl Fn(V, u32) -> Ustr,
+    taken: impl Fn(Ustr) -> bool,
 ) -> FxHashMap<V, Ustr> {
     let mut used = named
         .iter()
@@ -136,7 +142,7 @@ fn var_names<V: Copy + Ord + Hash>(
         }
         let name = (0..)
             .map(|offset| fresh(var, offset))
-            .find(|name| !used.contains(name))
+            .find(|name| !used.contains(name) && !taken(*name))
             .expect("some name is free");
         used.insert(name);
         names.insert(var, name);
@@ -170,6 +176,8 @@ fn quantifiers<V: Copy + Ord + Hash>(
 /// The generics that a callable or an impl sees, named as its source writes them, and what of
 /// them is its own.
 pub(crate) struct GenericScope<'a> {
+    /// Where its names are read: one that no source writes hides no type of it.
+    env: ModuleEnv<'a>,
     ty_var_names: FxHashMap<TypeVar, Ustr>,
     eff_var_names: FxHashMap<EffectVar, Ustr>,
     /// The variable that each type generic that the source names is, in its order.
@@ -206,20 +214,26 @@ impl<'a> Own<'a> {
 }
 
 impl<'a> GenericScope<'a> {
-    /// The scope of a binder with no outer one, whose source names `names`: it quantifies
-    /// `ty_vars` and `eff_vars`, and requires `requirements`.
+    /// The scope, read in `env`, of a binder with no outer one, whose source names `names`: it
+    /// quantifies `ty_vars` and `eff_vars`, and requires `requirements`.
     pub(crate) fn of_binder(
         names: &GenericNames,
         ty_vars: &[TypeVar],
         eff_vars: &[EffectVar],
         requirements: &'a [PubTypeConstraint],
+        env: &ModuleEnv<'a>,
     ) -> Self {
-        Self::new(names, ty_vars, eff_vars, Some(Own::outermost(requirements)))
+        let own = Own::outermost(requirements);
+        Self::new(names, ty_vars, eff_vars, Some(own), env)
     }
 
-    /// The scope of a method signature of `trait_def`: the generics of the trait, then its own,
-    /// which follow them among its variables.
-    pub(crate) fn of_trait_method(trait_def: &Trait, definition: &'a CallableDefinition) -> Self {
+    /// The scope, read in `env`, of a method signature of `trait_def`: the generics of the trait,
+    /// then its own, which follow them among its variables.
+    pub(crate) fn of_trait_method(
+        trait_def: &Trait,
+        definition: &'a CallableDefinition,
+        env: &ModuleEnv<'a>,
+    ) -> Self {
         let outer = GenericNames::of_trait(trait_def);
         let own = Own {
             first_ty_name: outer.tys.len(),
@@ -235,39 +249,48 @@ impl<'a> GenericScope<'a> {
             names(&outer.tys, &method.tys),
             names(&outer.effs, &method.effs),
         );
-        Self::of_callable(&names, definition, Some(own))
+        Self::of_callable(&names, definition, Some(own), env)
     }
 
-    /// The scope of the function `id` of `module`. A method has no generics nor requirements of
+    /// The scope, read in `env`, of the function `id` of `module`. A method has no generics nor requirements of
     /// its own: its quantifiers are those of its impl, and its requirements are those of its impl
     /// and, if it uses it, its impl itself. Nor has a lambda, which sees what the function in
     /// whose body it is written sees.
-    pub(crate) fn of_function(module: &'a Module, id: LocalFunctionId) -> Self {
+    pub(crate) fn of_function(
+        module: &'a Module,
+        id: LocalFunctionId,
+        env: &ModuleEnv<'a>,
+    ) -> Self {
         let function = &module.functions[id.as_index()];
         let binder = enclosing_function(module, id).unwrap_or(id);
         let outer = &module.functions[binder.as_index()].definition;
         if let Some(imp) = defining_impl(module, binder) {
-            return Self::of_callable(&imp.generic_names, &function.definition, None);
+            return Self::of_callable(&imp.generic_names, &function.definition, None, env);
         }
         let names = GenericNames::of_definition(outer);
         if binder != id {
-            return Self::of_callable(&names, &function.definition, None);
+            return Self::of_callable(&names, &function.definition, None, env);
         }
         let own = Own::outermost(&outer.ty_scheme.constraints);
-        let mut scope = Self::of_callable(&names, outer, Some(own));
+        let mut scope = Self::of_callable(&names, outer, Some(own), env);
         let spans = function.spans.as_ref();
         let written = spans.and_then(|spans| spans.where_clause.as_ref());
         scope.written_where = written.map(|written| (written, (&written.requirements[..]).into()));
         scope
     }
 
-    /// The scope of the impl `imp`: its generics, and its requirements, which are those of the
-    /// key `blanket` by which the solver selects it. A concrete impl, which has no such key, has
-    /// no generics, and so no requirements.
-    pub(crate) fn of_impl(imp: &'a TraitImpl, blanket: Option<&'a BlanketTraitImplSubKey>) -> Self {
+    /// The scope, read in `env`, of the impl `imp`: its generics, and its requirements, which are
+    /// those of the key `blanket` by which the solver selects it. A concrete impl, which has no
+    /// such key, has no generics, and so no requirements.
+    pub(crate) fn of_impl(
+        imp: &'a TraitImpl,
+        blanket: Option<&'a BlanketTraitImplSubKey>,
+        env: &ModuleEnv<'a>,
+    ) -> Self {
         let (ty_vars, eff_vars) = impl_vars(blanket);
         let requirements = blanket.map_or(&[][..], |key| &key.constraints);
-        let mut scope = Self::of_binder(&imp.generic_names, &ty_vars, &eff_vars, requirements);
+        let names = &imp.generic_names;
+        let mut scope = Self::of_binder(names, &ty_vars, &eff_vars, requirements, env);
         // The impl is given to its methods, so its clause may write it. That gives the impl
         // nothing: what its trait asks of its parameters is still required of them.
         let written = imp.header.as_ref();
@@ -284,21 +307,23 @@ impl<'a> GenericScope<'a> {
         names: &GenericNames,
         definition: &'a CallableDefinition,
         own: Option<Own<'a>>,
+        env: &ModuleEnv<'a>,
     ) -> Self {
         let scheme = &definition.ty_scheme;
         let eff_vars = scheme.eff_quantifiers.iter().copied().collect_vec();
-        Self::new(names, &scheme.ty_quantifiers, &eff_vars, own)
+        Self::new(names, &scheme.ty_quantifiers, &eff_vars, own, env)
     }
 
-    /// The scope of what sees the generics named `names` and quantifies `ty_vars` and `eff_vars`,
-    /// of which it owns `own`.
+    /// The scope, read in `env`, of what sees the generics named `names` and quantifies `ty_vars`
+    /// and `eff_vars`, of which it owns `own`.
     fn new(
         names: &GenericNames,
         ty_vars: &[TypeVar],
         eff_vars: &[EffectVar],
         own: Option<Own<'a>>,
+        env: &ModuleEnv<'a>,
     ) -> Self {
-        let ty_var_names = names.ty_var_names(ty_vars.iter().copied());
+        let ty_var_names = names.ty_var_names(ty_vars.iter().copied(), env);
         let eff_var_names = names.eff_var_names(eff_vars.iter().copied());
         let ((own_tys, written_ty_count), (own_effs, written_eff_count), own_requirements) =
             match own {
@@ -310,6 +335,7 @@ impl<'a> GenericScope<'a> {
                 None => Default::default(),
             };
         Self {
+            env: *env,
             ty_var_names,
             eff_var_names,
             named_tys: names.tys.iter().map(|(_, var)| *var).collect(),
@@ -353,12 +379,9 @@ impl<'a> GenericScope<'a> {
         named.iter().all(Option::is_some) && named.iter().all_unique()
     }
 
-    /// An environment that shows types with these names.
-    pub(crate) fn type_display_env<'s, 'm>(
-        &'s self,
-        env: &'s ModuleEnv<'m>,
-    ) -> TypeDisplayEnv<'s, 'm> {
-        TypeDisplayEnv::new(env, &self.ty_var_names).with_eff_var_names(&self.eff_var_names)
+    /// An environment that shows types with these names, where they are read.
+    pub(crate) fn type_display_env(&self) -> TypeDisplayEnv<'_, 'a> {
+        TypeDisplayEnv::new(&self.env, &self.ty_var_names).with_eff_var_names(&self.eff_var_names)
     }
 
     /// The list of its own generics as a source declares them, none if it has none.

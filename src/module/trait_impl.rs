@@ -1613,9 +1613,9 @@ pub fn format_impl_header_by_key(
         input_tys: key.input_tys(),
         output_tys: &imp.output_tys,
         output_effs: &imp.output_effs,
-        scope: GenericScope::of_impl(imp, key.as_blanket().map(|key| &key.sub_key)),
+        scope: GenericScope::of_impl(imp, key.as_blanket().map(|key| &key.sub_key), env),
     };
-    header.fmt_with(f, env)
+    write!(f, "{header}")
 }
 
 /// An impl that the solver selects by a key.
@@ -1629,9 +1629,9 @@ pub(crate) struct SelectableImpl<'a> {
 }
 
 impl<'a> SelectableImpl<'a> {
-    /// The generics that the impl sees, and its requirements.
-    pub(crate) fn generic_scope(&self) -> GenericScope<'a> {
-        GenericScope::of_impl(self.imp, self.blanket)
+    /// The generics that the impl sees, and its requirements, read in `env`.
+    pub(crate) fn generic_scope(&self, env: &ModuleEnv<'a>) -> GenericScope<'a> {
+        GenericScope::of_impl(self.imp, self.blanket, env)
     }
 
     /// Writes the header of the impl.
@@ -1641,9 +1641,9 @@ impl<'a> SelectableImpl<'a> {
             input_tys: self.input_tys,
             output_tys: &self.imp.output_tys,
             output_effs: &self.imp.output_effs,
-            scope: self.generic_scope(),
+            scope: self.generic_scope(env),
         };
-        header.fmt_with(f, env)
+        write!(f, "{header}")
     }
 
     /// Writes the methods of the impl, in its generics: a method that the impl defines has none
@@ -1656,8 +1656,8 @@ impl<'a> SelectableImpl<'a> {
     ) -> fmt::Result {
         let imp = self.imp;
         let trait_def = env.trait_def(self.trait_id);
-        let scope = self.generic_scope();
-        let type_env = scope.type_display_env(env);
+        let scope = self.generic_scope(env);
+        let type_env = scope.type_display_env();
         // A concrete impl may share a method with others: a function generic over the parameters
         // of the trait, which the impl applies to its own.
         let shared = trait_def.param_subst_for(self.input_tys, &imp.output_tys, &imp.output_effs);
@@ -1691,8 +1691,8 @@ pub(crate) struct ImplHeader<'a> {
     pub(crate) scope: GenericScope<'a>,
 }
 
-impl FormatWith<ModuleEnv<'_>> for ImplHeader<'_> {
-    fn fmt_with(&self, f: &mut fmt::Formatter<'_>, env: &ModuleEnv<'_>) -> fmt::Result {
+impl fmt::Display for ImplHeader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             trait_id,
             input_tys,
@@ -1700,8 +1700,8 @@ impl FormatWith<ModuleEnv<'_>> for ImplHeader<'_> {
             output_effs,
             scope,
         } = self;
-        let trait_def = env.trait_def(*trait_id);
-        let type_env = scope.type_display_env(env);
+        let type_env = scope.type_display_env();
+        let trait_def = type_env.module_env.trait_def(*trait_id);
         write!(f, "impl")?;
         if let Some(generic_params) = scope.own_generic_param_list() {
             write!(f, "{generic_params}")?;
