@@ -879,16 +879,12 @@ pub(super) fn compilation_error_to_data(
                     "Implementation of trait `{trait_ref}` over types `{}` overlaps with existing impl `{existing_impl}`{}",
                     input_tys.join(", "),
                     overlap_effects_hint(*effects_ignored),
-                    existing_impl = existing_impl.display(trait_ref)
                 ),
             )];
             if let Some(existing_span) = existing_span {
                 diagnostics.push(error_data_from_location(
                     existing_span,
-                    format!(
-                        "Conflicting implementation: {}",
-                        existing_impl.display(trait_ref)
-                    ),
+                    format!("Conflicting implementation: {existing_impl}"),
                 ));
             }
             diagnostics

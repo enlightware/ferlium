@@ -750,8 +750,8 @@ fn annotations_of_the_members_of_a_subscript_are_given_once() {
 }
 
 /// A written type gets a hint, whatever its spelling, only if inference fills it with more than it
-/// says: if it is written with a `_` or a `&?`, if a generic is not filled with a variable of its
-/// own in the whole function, or if an effect that it leaves unwritten is not none.
+/// says: if it is written with a `_` or a `&?`, if a generic is filled with something else than
+/// itself, or if an effect that it leaves unwritten is not none.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn annotations_do_not_repeat_a_written_type() {
@@ -806,7 +806,7 @@ fn annotations_do_not_repeat_a_written_type() {
         // A generic of an impl that the alias of its header discards comes before the others.
         (
             "type Phantom<T> = int; struct P<A, B>(A, B) trait C<Self> { fn m(a: Self) -> Self; } impl<T, U> C for P<Phantom<T>, [U]> { fn m(a: P<Phantom<T>, [U]>) -> P<Phantom<T>, [U]> { let y: [U] = a.1; P(a.0, y) } }",
-            "(a: P<Phantom<T>, [U]>) -> P<Phantom<T>, [U]> where [A]: Value { let y: [U] = a.1;",
+            "impl<T, U> C for P<Phantom<T>, [U]> where [U]: Value { fn m(a: P<Phantom<T>, [U]>) -> P<Phantom<T>, [U]> { let y: [U] = a.1;",
         ),
         // A generic of an impl without generic parameters, which the body may specialize.
         (
@@ -815,25 +815,26 @@ fn annotations_do_not_repeat_a_written_type() {
         ),
         (
             "struct P<A, B>(A, B) trait C<Self> { fn m(a: Self) -> Self; } impl C for P<T, U> { fn m(a: P<T, U>) -> P<T, U> { P(a.0, a.1) } }",
-            "(a: P<T, U>) -> P<T, U> where A: Value, B: Value { P(a.0, a.1) }",
+            "impl C for P<T, U> where T: Value, U: Value { fn m(a: P<T, U>) -> P<T, U> { P(a.0, a.1) }",
         ),
-        // Two such generics that the body merges, wherever they are written in the function.
+        // Two such generics that the body merges: the second is then the first, wherever it is
+        // written in the function.
         (
             "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: [T] = b; y } }",
-            "(a: [T] ⇨ [A], b: [U] ⇨ [A]) -> [T] ⇨ [A] where [A]: Value { let y: [T] ⇨ [A] = b; y }",
+            "(a: [T], b: [U] ⇨ [T]) -> [T] { let y: [T] = b; y }",
         ),
         (
             "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: (_, [T]) = (0, b); a } }",
-            "(a: [T] ⇨ [A], b: [U] ⇨ [A]) -> [T] ⇨ [A] where [A]: Value { let y: (_, [T]) ⇨ (int, [A]) = (0, b); a }",
+            "(a: [T], b: [U] ⇨ [T]) -> [T] { let y: (_, [T]) ⇨ (int, [T]) = (0, b); a }",
         ),
         (
             "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b: [U]) -> [T] { let y: (_, [T]) = (0, a); a } }",
-            "(a: [T], b: [U]) -> [T] where [A]: Value { let y: (_, [T]) ⇨ (int, [A]) = (0, a); a }",
+            "(a: [T], b: [U]) -> [T] { let y: (_, [T]) ⇨ (int, [T]) = (0, a); a }",
         ),
         // Also in a lambda, in which the generics of its function are in scope.
         (
             "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b) -> [T] { let g = || { let h = || { let y: [U] = a; () }; h() }; g(); a } }",
-            "(a: [T] ⇨ [A], b: [A]) -> [T] ⇨ [A] where [A]: Value { let g: () -> () = || -> () where [A]: Value { let h: () -> () = || -> () where [A]: Value { let y: [U] ⇨ [A] = a; () }; h() }; g(); a }",
+            "(a: [T], b: [T]) -> [T] { let g: () -> () = || -> () { let h: () -> () = || -> () { let y: [U] ⇨ [T] = a; () }; h() }; g(); a }",
         ),
         // A local whose initializer diverges holds no value, so it fills nothing.
         (
@@ -969,6 +970,135 @@ fn annotations_do_not_repeat_a_written_where_clause() {
         assert!(compiler.compile(src).is_none(), "{src}");
         assert_eq!(annotated_ide_source(&mut compiler, src), expected);
     }
+}
+
+/// A lambda has no generics nor requirements of its own: it shows those of its function by their
+/// names, and repeats none.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_of_a_lambda_show_no_generics_nor_requirements() {
+    for (src, expected) in [
+        (
+            "fn f<T>(x: T) -> T where T: Num { let h = |y| y * x; h(x) }",
+            "fn f<T>(x: T) -> T where T: Num ⇨ where T: Num + Value { let h: (T) -> T = |y: T| -> T y * x; h(x) }",
+        ),
+        (
+            "fn f(a) { let g = |x| { let h = |y| y; h(x) }; g(a) }",
+            "fn f<A>(a: A) -> A where A: Value { let g: (A) -> A = |x: A| -> A { let h: (A) -> A = |y: A| -> A y; h(x) }; g(a) }",
+        ),
+    ] {
+        let mut compiler = compile_source(src);
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
+}
+
+/// A method has no generics nor requirements of its own: it shows those of its impl by their
+/// names, declared or not, and so do its lambdas. The header of the impl shows what inference
+/// adds to them, as a function does: the generics that it does not write, and its requirements
+/// where they tell more than its `where` clause states or implies, or where it has a hole.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn annotations_of_an_impl_show_its_generics_and_requirements_on_its_header() {
+    let c = "trait C<Self> { fn m(a: Self) -> Self; fn n(a: Self) -> Self; }";
+    let src_out = "trait Src<Self |-> Out> { fn get(x: Self) -> Out; }";
+    let child = "trait Parent<Self> { fn p(a: Self) -> int; } trait Child<Self>: Parent<Self> { fn c(a: Self) -> int; }";
+    for (prelude, src, expected) in [
+        // Declared generics, a call to another method, and a lambda.
+        (
+            c,
+            "impl<T> C for [T] { fn m(a: [T]) { let g = || a; g() } fn n(a) { m(a) } }",
+            "impl<T> C for [T] where [T]: Value { fn m(a: [T]) -> [T] { let g: () -> [T] = || -> [T] a; g() } fn n(a: [T]) -> [T] { m(a) } }",
+        ),
+        // Generics that the header names without declaring them.
+        (
+            c,
+            "impl C for [T] { fn m(a) { a } fn n(a: [T]) -> [T] { a } }",
+            "impl C for [T] where [T]: Value { fn m(a: [T]) -> [T] { a } fn n(a: [T]) -> [T] { a } }",
+        ),
+        // Generics keep their names whatever the order in which the header uses them.
+        (
+            "struct P<A, B>(A, B) trait K<Self> { fn k(a: Self) -> Self; }",
+            "impl<X, Y> K for P<Y, X> where X: Num { fn k(a) { a } }",
+            "impl<X, Y> K for P<Y, X> where X: Num ⇨ where Y: Value, X: Num + Value { fn k(a: P<Y, X>) -> P<Y, X> { a } }",
+        ),
+        // A written clause that states all is not repeated.
+        (
+            c,
+            "impl<T> C for [T] where [T]: Value { fn m(a) { a } fn n(a) { a } }",
+            "impl<T> C for [T] where [T]: Value { fn m(a: [T]) -> [T] { a } fn n(a: [T]) -> [T] { a } }",
+        ),
+        (
+            c,
+            "impl<T> C for [T] where nothing { fn m(a) { a } fn n(a) { a } }",
+            "impl<T> C for [T] where nothing ⇨ where T: Value { fn m(a: [T]) -> [T] { a } fn n(a: [T]) -> [T] { a } }",
+        ),
+        // A hole asks for what is inferred, with the generics that inference adds.
+        (
+            src_out,
+            "trait D<Self> { fn d(a: Self) -> int; } struct W<T>(T) impl<T> D for W<T> where T: Src<Out = _>, .. { fn d(a) { get(a.0); 0 } }",
+            "trait D<Self> { fn d(a: Self) -> int; } struct W<T>(T) impl<T, B> D for W<T> where T: Src<Out = _>, .. ⇨ where T: Src <Out = B>, T: Value, B: Value { fn d(a: W<T>) -> int { get(a.0); 0 } }",
+        ),
+        // A header that declares no generics gets them all if inference adds some.
+        (
+            src_out,
+            "trait D<Self> { fn d(a: Self) -> int; } struct W<T>(T) impl D for W<T> { fn d(a) { get(a.0); 0 } }",
+            "trait D<Self> { fn d(a: Self) -> int; } struct W<T>(T) impl<T, B> D for W<T> where T: Src <Out = B>, T: Value, B: Value { fn d(a: W<T>) -> int { get(a.0); 0 } }",
+        ),
+        // Not if inference merges two that it names: no list declares them as the header uses
+        // them.
+        (
+            src_out,
+            "trait D<Self> { fn d(a: Self) -> int; } struct P<X, Y>(X, Y) impl D for P<T, U> { fn d(a) { let b = [a.0, a.1]; get(a.0); 0 } }",
+            "trait D<Self> { fn d(a: Self) -> int; } struct P<X, Y>(X, Y) impl D for P<T, U> where T: Src <Out = B>, T: Value, B: Value, [T]: Value { fn d(a: P<T, T>) -> int { let b: [T] = [a.0, a.1]; get(a.0); 0 } }",
+        ),
+        // The impl itself, written in its clause, does not give what its trait asks.
+        (
+            child,
+            "impl<T> Child for [T] where [T]: Child, .. { fn c(a) { p(a) } }",
+            "impl<T> Child for [T] where [T]: Child, .. ⇨ where [T]: Parent { fn c(a: [T]) -> int { p(a) } }",
+        ),
+        (
+            child,
+            "impl<T> Child for [T] where [T]: Parent { fn c(a) { p(a) } }",
+            "impl<T> Child for [T] where [T]: Parent { fn c(a: [T]) -> int { p(a) } }",
+        ),
+        // The hints end the header, before what follows it.
+        (
+            c,
+            "impl C for [T] // an impl\n{ fn m(a) { a } fn n(a) { a } }",
+            "impl C for [T] where [T]: Value // an impl\n{ fn m(a: [T]) -> [T] { a } fn n(a: [T]) -> [T] { a } }",
+        ),
+        // A concrete impl has none.
+        (
+            c,
+            "impl C for int { fn m(a) { a + 1 } fn n(a) { m(a) } }",
+            "impl C for int { fn m(a: int) -> int { a + 1 } fn n(a: int) -> int { m(a) } }",
+        ),
+    ] {
+        let src = format!("{prelude} {src}");
+        let mut compiler = compile_source(&src);
+        assert_eq!(
+            annotated_ide_source(&mut compiler, &src),
+            format!("{prelude} {expected}")
+        );
+    }
+}
+
+/// The light annotations of an impl hide what they hide of a function.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn light_annotations_of_an_impl_header_hide_what_they_hide_of_a_function() {
+    let src =
+        "trait C<Self> { fn m(a: Self) -> Self; } impl<T> C for [T] where T: Num { fn m(a) { a } }";
+    let mut compiler = compile_source(src);
+    assert_eq!(
+        annotated_ide_source(&mut compiler, src),
+        "trait C<Self> { fn m(a: Self) -> Self; } impl<T> C for [T] where T: Num ⇨ where T: Num + Value { fn m(a: [T]) -> [T] { a } }"
+    );
+    assert_eq!(
+        light_annotated_ide_source(&mut compiler, src),
+        "trait C<Self> { fn m(a: Self) -> Self; } impl<T> C for [T] where T: Num { fn m(a: [T]) -> [T] { a } }"
+    );
 }
 
 /// What the light annotations hide is not more than a written `where` clause tells.

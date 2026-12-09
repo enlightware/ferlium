@@ -149,7 +149,7 @@ impl fmt::Display for DictionaryName<'_> {
         ) {
             (Some(key), Some(imp)) => {
                 write!(f, "{path}::")?;
-                format_impl_header_by_key(f, &key, imp, env).map(|_| ())
+                format_impl_header_by_key(f, &key, imp, env)
             }
             _ => write!(f, "{path}::<anonymous #{}>", id.impl_id),
         }

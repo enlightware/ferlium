@@ -11,6 +11,7 @@
 pub mod debug_info;
 pub mod function;
 mod generated_projection;
+mod generic_scope;
 pub mod id;
 pub mod module_env;
 pub mod path;
@@ -29,6 +30,8 @@ use derive_new::new;
 use enum_as_inner::EnumAsInner;
 pub use function::*;
 pub(crate) use generated_projection::*;
+pub use generic_scope::GenericNames;
+pub(crate) use generic_scope::GenericScope;
 use itertools::Itertools;
 pub use module_env::*;
 pub use path::*;
@@ -67,8 +70,8 @@ use crate::{
         r#type::{
             ArgumentId, BareNativeType, CallResultConvention, FnArgType, LocalTypeAliasId,
             NativeType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
-            SubscriptType, Type, TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeDisplayEnv,
-            TypeKind, TypeVar,
+            SubscriptType, Type, TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeKind,
+            TypeVar,
         },
         type_like::TypeLike,
         type_scheme::{PubTypeConstraint, TypeScheme, extra_parameters_from_constraints},
@@ -1351,12 +1354,17 @@ impl Module {
 
     /// Iterate over all named local functions in this module, returning their name and data.
     pub fn iter_named_functions(&self) -> impl Iterator<Item = (Ustr, &ModuleFunction)> {
+        self.iter_named_function_ids()
+            .map(|(name, id)| (name, &self.functions[id.as_index()]))
+    }
+
+    /// Iterate over all named local functions in this module, returning their name and id.
+    pub fn iter_named_function_ids(&self) -> impl Iterator<Item = (Ustr, LocalFunctionId)> {
         self.def_table.iter().filter_map(|(def, name_opt)| {
             let name = (*name_opt)?;
-            def.kind.as_function().map(|function_id| {
-                let function = &self.functions[function_id.as_index()];
-                (name, function)
-            })
+            def.kind
+                .as_function()
+                .map(|function_id| (name, *function_id))
         })
     }
 
@@ -2862,21 +2870,13 @@ impl Module {
                     }
                 }
                 write_identifier(f, alias.name.as_str())?;
-                let mut ty_var_names = FxHashMap::default();
-                if !alias.generic_params.is_empty() {
-                    write!(f, "<")?;
-                    for (index, (name, _)) in alias.generic_params.iter().enumerate() {
-                        if index > 0 {
-                            write!(f, ", ")?;
-                        }
-                        write_identifier(f, name.as_str())?;
-                        ty_var_names.insert(TypeVar::new(index as u32), *name);
-                    }
-                    write!(f, ">")?;
-                } else if alias.ty_var_count > 0 {
-                    fmt_ordered_quantifiers(f, alias.ty_var_count)?;
+                let names = GenericNames::declared(&alias.generic_params, &[]);
+                let ty_vars = (0..alias.ty_var_count).map(TypeVar::new).collect_vec();
+                let scope = GenericScope::of_binder(&names, &ty_vars, &[], &[]);
+                if let Some(generic_params) = scope.own_generic_param_list() {
+                    write!(f, "{generic_params}")?;
                 }
-                let type_env = TypeDisplayEnv::new(&env, &ty_var_names);
+                let type_env = scope.type_display_env(&env);
                 writeln!(f, ": {}", alias.ty.data().format_with(&type_env))?;
             }
             writeln!(f, "\n")?;
@@ -2952,13 +2952,15 @@ impl Module {
                 })
                 .count();
             writeln!(f, "Non-trait impl functions ({}):\n", named_count)?;
-            for (i, (name, function)) in self.iter_named_functions().enumerate() {
+            for (i, (name, id)) in self.iter_named_function_ids().enumerate() {
                 if !self.should_show_named_function(name, show_all_functions, show_private_items) {
                     continue;
                 }
+                let function = &self.functions[id.as_index()];
+                let scope = GenericScope::of_function(self, id);
                 function
                     .definition
-                    .fmt_with_name_and_module_env(f, name, "", &env)?;
+                    .fmt_with_name_and_scope(f, name, "", &scope, &env)?;
                 writeln!(f, " (#{i})")?;
                 if show_details {
                     function.fmt_code(f, &env)?;
@@ -3058,17 +3060,6 @@ impl FormatWith<ShowModuleWithOptions<'_>> for Module {
             options.show_private_items,
         )
     }
-}
-
-pub(crate) fn fmt_ordered_quantifiers(f: &mut fmt::Formatter<'_>, count: u32) -> fmt::Result {
-    write!(f, "<")?;
-    for i in 0..count {
-        if i > 0 {
-            write!(f, ", ")?;
-        }
-        write!(f, "{}", TypeVar::new(i))?;
-    }
-    write!(f, ">")
 }
 
 #[cfg(test)]

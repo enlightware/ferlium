@@ -12,7 +12,7 @@ use crate::{
     internal_compilation_error,
     module::{
         BlanketTraitImplSubKey, CandidateSearch, ConcreteTraitImplKey, FunctionId,
-        GeneratedImplSource, ImplGenericNames, LocalImplId, Module, ModuleEnv, ModuleId,
+        GeneratedImplSource, GenericNames, LocalImplId, Module, ModuleEnv, ModuleId,
         TraitDictionary, TraitId, TraitImpl, TraitImplId, id::Id, named_modules_in_environment,
     },
     std::core_traits_names::{REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
@@ -1184,7 +1184,8 @@ impl<'a> TraitSolver<'a> {
                         dictionary_ty: Type::tuple([]),
                         public: false,
                         source_span: None,
-                        generic_names: ImplGenericNames::default(),
+                        generic_names: GenericNames::default(),
+                        header: None,
                     };
                     self.impls.add_concrete_struct(key, imp)
                 };

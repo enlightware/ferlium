@@ -72,8 +72,8 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ConcreteTraitImplKey, ImplGenericNames, LocalFunctionId, LocalImplId, LocalSubscriptId,
-        Module, ModuleEnv, ModuleFunction, ModuleId, Path as ModulePath,
+        ConcreteTraitImplKey, GenericNames, ImplHeaderSpans, LocalFunctionId, LocalImplId,
+        LocalSubscriptId, Module, ModuleEnv, ModuleFunction, ModuleId, Path as ModulePath,
         PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction, ProjectionKey,
         SubscriptMemberFunctionKind, TraitImpl, UModuleFunction, Visibility, YieldProvenance,
         build_capturing_dictionary_value, build_dictionary_value, check_public_signatures,
@@ -1087,7 +1087,7 @@ fn emit_module_contents(
                 0,
                 0,
                 &[],
-                &ImplGenericNames::default(),
+                &GenericNames::default(),
                 imp.span,
             )?;
             // Pre-allocate placeholder functions for each trait method.
@@ -1400,6 +1400,7 @@ impl ModuleEmission<'_> {
             span: imp.span,
             stub_data: concrete_impl_stubs.get(&imp_idx),
             generic_type_params: imp.generic_params.type_params(),
+            implicit_type_params: &imp.implicit_type_params,
             generic_effect_param_names: imp
                 .generic_params
                 .effect_params()
@@ -1409,6 +1410,7 @@ impl ModuleEmission<'_> {
             for_trait: imp.for_trait.as_ref(),
             impl_constraints: &imp.where_clause,
             impl_where_kind: imp.where_kind,
+            impl_where_span: imp.where_span,
             writes_associated_consts: !imp.associated_consts.is_empty(),
         };
         let recursive_function_names = imp
@@ -1421,7 +1423,7 @@ impl ModuleEmission<'_> {
                     .map(|index| imp.functions[index.as_index()].name.0)
             })
             .collect::<FxHashSet<_>>();
-        let emit_output = emit_impl_methods(
+        let mut emit_output = emit_impl_methods(
             output,
             solver_arena,
             functions,
@@ -1432,6 +1434,14 @@ impl ModuleEmission<'_> {
             capabilities,
             warnings,
         )?;
+        let spans = |params: &[UstrSpan]| params.iter().map(|(_, span)| *span).collect();
+        let header = ImplHeaderSpans {
+            keyword: imp.keyword_span,
+            type_params: spans(imp.generic_params.type_params()),
+            effect_params: spans(imp.generic_params.effect_params()),
+            where_clause: emit_output.written_where.take(),
+            span: imp.header_span,
+        };
 
         // Register the implementation if no stub was present.
         let is_concrete = emit_output.ty_var_count == 0 && emit_output.eff_var_count == 0;
@@ -1466,6 +1476,7 @@ impl ModuleEmission<'_> {
                 new_dictionary_ty.map(&mut EffectErasingMapper),
                 impl_data.dictionary_ty.map(&mut EffectErasingMapper)
             );
+            impl_data.generic_names = emit_output.generic_names;
             let requirements = emit_output.method_requirements;
             let (captures, mut mappings) =
                 dictionary_capture_plan(trait_id, &emit_output.input_tys, &requirements);
@@ -1557,6 +1568,7 @@ impl ModuleEmission<'_> {
                 others,
             )
         };
+        Rc::make_mut(&mut output.impls.data)[local_impl_id.as_index()].header = Some(header);
         let module_env = ModuleEnv::new(output, others);
         let header = output
             .impls

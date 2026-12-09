@@ -18,12 +18,12 @@ use crate::{
     ast::{Attribute, MetaItem, UstrSpan},
     compiler::error::SourceFailureKind,
     eval::{EvalCtx, EvalResult, PlaceResult, RuntimeError, ValOrMut},
-    format::{FormatWith, escape_identifier, format_generic_param_list, write_identifier},
+    format::{FormatWith, write_identifier},
     hir::{
         self, ENodeId, UNodeArena, UNodeId,
         value::{LiteralNativeValue, LiteralValue, Value, ValueRef},
     },
-    module::{ELocalDecl, ModuleEnv, ProjectionIndex, ULocalDecl, id::Id},
+    module::{ELocalDecl, GenericScope, ModuleEnv, ProjectionIndex, ULocalDecl, id::Id},
     std::{
         math::{Float, RawFloat},
         string::StaticStr,
@@ -36,27 +36,11 @@ use crate::{
         type_like::TypeLike,
         type_mapper::TypeMapper,
         type_scheme::{PubTypeConstraint, TypeScheme},
+        type_scheme_display::{TypeSchemeConstraintRenderMode, format_requirements_with_mode},
         type_visitor::TypeInnerVisitor,
         typing_env::HeldValue,
     },
 };
-
-pub(crate) struct FunctionDisplayContext<'a, 'm> {
-    module_env: &'a ModuleEnv<'m>,
-    generic_effect_params: &'a [UstrSpan],
-}
-
-impl<'a, 'm> FunctionDisplayContext<'a, 'm> {
-    pub(crate) fn new(
-        module_env: &'a ModuleEnv<'m>,
-        generic_effect_params: &'a [UstrSpan],
-    ) -> Self {
-        Self {
-            module_env,
-            generic_effect_params,
-        }
-    }
-}
 
 /// The definition of a function, to be used in modules, traits and IDEs.
 #[derive(Debug, Clone)]
@@ -293,23 +277,14 @@ impl CallableDefinition {
         locals
     }
 
-    pub fn fmt_with_name_and_module_env(
+    /// Formats this definition as `fn name`, its generics named as `scope` names them.
+    pub(crate) fn fmt_with_name_and_scope(
         &self,
         f: &mut fmt::Formatter,
         name: Ustr,
         prefix: &str,
+        scope: &GenericScope<'_>,
         env: &ModuleEnv<'_>,
-    ) -> fmt::Result {
-        let context = FunctionDisplayContext::new(env, &self.generic_effect_params);
-        self.fmt_with_name_and_display_context(f, name, prefix, &context)
-    }
-
-    pub(crate) fn fmt_with_name_and_display_context(
-        &self,
-        f: &mut fmt::Formatter,
-        name: Ustr,
-        prefix: &str,
-        context: &FunctionDisplayContext<'_, '_>,
     ) -> fmt::Result {
         if let Some(doc) = &self.doc {
             for line in doc.split("\n") {
@@ -318,54 +293,27 @@ impl CallableDefinition {
         }
         write!(f, "{prefix}fn ")?;
         write_identifier(f, name.as_str())?;
-        let ty_var_names = self
-            .ty_scheme
-            .display_ty_var_names_with_source_params(&self.generic_params);
-        let eff_var_names = self
-            .ty_scheme
-            .display_eff_var_names_with_source_params(context.generic_effect_params);
-        let type_quantifiers = self
-            .ty_scheme
-            .display_ty_quantifiers_with_source_params(&self.generic_params)
-            .into_iter()
-            .map(|q| {
-                ty_var_names
-                    .get(&q)
-                    .map_or_else(|| format!("{q}"), |name| escape_identifier(name.as_str()))
-            })
-            .collect::<Vec<_>>();
-        let effect_quantifiers = self
-            .ty_scheme
-            .display_eff_quantifiers_with_source_params(context.generic_effect_params)
-            .into_iter()
-            .map(|q| {
-                eff_var_names
-                    .get(&q)
-                    .map_or_else(|| format!("{q}"), |name| escape_identifier(name.as_str()))
-            })
-            .collect::<Vec<_>>();
-        if let Some(generic_params) =
-            format_generic_param_list(&type_quantifiers, &effect_quantifiers)
-        {
+        if let Some(generic_params) = scope.own_generic_param_list() {
             write!(f, "{generic_params}")?;
         }
-        let type_env = self
-            .ty_scheme
-            .type_display_env(context.module_env, &ty_var_names)
-            .with_eff_var_names(&eff_var_names);
+        let type_env = scope.type_display_env(env);
         fmt_call_impl_type_with_arg_names(
             &CallImplType::new(self.ty_scheme.ty.clone(), self.result_convention),
             &self.arg_names,
             f,
             &type_env,
         )?;
-        if !self.ty_scheme.is_just_type_and_effects() {
+        let requirements = scope.own_requirements();
+        if !requirements.is_empty() {
             write!(f, " ")?;
-            self.ty_scheme
-                .format_constraints_with_type_env(f, &type_env)
-        } else {
-            Ok(())
+            format_requirements_with_mode(
+                f,
+                requirements,
+                &type_env,
+                TypeSchemeConstraintRenderMode::Full,
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -386,13 +334,6 @@ impl TypeLike for CallableDefinition {
             doc: self.doc.clone(),
             attributes: self.attributes.clone(),
         }
-    }
-}
-
-impl FormatWith<ModuleEnv<'_>> for (&CallableDefinition, Ustr) {
-    fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
-        self.0.fmt_with_name_and_module_env(f, self.1, "", env)?;
-        Ok(())
     }
 }
 

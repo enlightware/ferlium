@@ -34,7 +34,10 @@ use crate::{
     },
     graph::{self, find_strongly_connected_components, topological_sort_sccs},
     hir::value::LiteralValue,
-    module::{LocalDecl, ModuleEnv, QualifiedNameEnv, SubscriptMemberKind, TypeDefId, id::Id},
+    module::{
+        GenericNames, LocalDecl, ModuleEnv, QualifiedNameEnv, SubscriptMemberKind, TypeDefId,
+        id::Id,
+    },
     std::array::array_type_def,
     sync::SyncPhantomData,
     types::{
@@ -2284,12 +2287,9 @@ impl TypeDef {
         if let Some(generic_params) = format_generic_param_list(&type_params, &effect_params) {
             write!(f, "{generic_params}")?;
         }
-        let ty_var_names = self
-            .shape
-            .display_ty_var_names_with_source_params(&self.generic_params);
-        let eff_var_names = self
-            .shape
-            .display_eff_var_names_with_source_params(&self.generic_effect_params);
+        let names = GenericNames::declared(&self.generic_params, &self.generic_effect_params);
+        let ty_var_names = names.ty_var_names(self.shape.ty_quantifiers.iter().copied());
+        let eff_var_names = names.eff_var_names(self.shape.eff_quantifiers.iter().copied());
         let type_env = self
             .shape
             .type_display_env(env, &ty_var_names)

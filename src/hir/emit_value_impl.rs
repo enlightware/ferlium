@@ -21,7 +21,7 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        DictionaryEntryRequirements, ImplGenericNames, LocalFunctionId, Module, ModuleEnv,
+        DictionaryEntryRequirements, GenericNames, LocalFunctionId, Module, ModuleEnv,
         PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction, QualifiedNameEnv,
         TraitId, TypeDefId, Visibility, id::Id,
     },
@@ -569,7 +569,7 @@ pub(super) fn emit_auto_value_impls(
             ty_var_count,
             eff_var_count,
             &constraints,
-            &ImplGenericNames::default(),
+            &GenericNames::default(),
             type_def_span,
         )?;
 
@@ -747,7 +747,8 @@ pub(super) fn emit_auto_value_impls(
                 constraints,
                 method_requirements: entry_requirements,
                 functions: function_ids,
-                generic_names: ImplGenericNames::default(),
+                generic_names: GenericNames::default(),
+                written_where: None,
             },
             associated_const_values,
             associated_const_getters,

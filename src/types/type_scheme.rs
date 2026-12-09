@@ -14,14 +14,12 @@ use ustr::Ustr;
 
 use crate::{
     FxHashMap, FxHashSet, Location,
-    ast::UstrSpan,
     compiler::error::InternalCompilationError,
-    format::{type_variable_index_to_string_latin, type_variable_subscript},
     hir::{
         FnInstData, NodeArena,
         dictionary::{DictionaryReq, ExtraParameters, instantiate_dictionary_requirements},
     },
-    module::{ModuleEnv, TraitId},
+    module::{GenericNames, ModuleEnv, TraitId},
     parser::location::InstantiableLocation,
     std::{
         STD_MODULE_ID,
@@ -971,104 +969,9 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         }
     }
 
+    /// A name for each type variable of the scheme, which no source names.
     pub(crate) fn display_ty_var_names(&self) -> FxHashMap<TypeVar, Ustr> {
-        self.display_ty_var_names_with_source_params(&[])
-    }
-
-    pub(crate) fn display_ty_var_names_with_source_params(
-        &self,
-        source_generic_params: &[UstrSpan],
-    ) -> FxHashMap<TypeVar, Ustr> {
-        let mut names = FxHashMap::default();
-        let mut used = FxHashSet::default();
-        for (index, (name, _)) in source_generic_params.iter().enumerate() {
-            let ty_var = TypeVar::new(index as u32);
-            used.insert(*name);
-            if self.ty_quantifiers.contains(&ty_var) {
-                names.insert(ty_var, *name);
-            }
-        }
-        for quantifier in self.ty_quantifiers.iter().sorted() {
-            if names.contains_key(quantifier) {
-                continue;
-            }
-            let mut index = quantifier.name();
-            loop {
-                let candidate = Ustr::from(&type_variable_index_to_string_latin(index));
-                if !used.contains(&candidate) {
-                    names.insert(*quantifier, candidate);
-                    used.insert(candidate);
-                    break;
-                }
-                index += 1;
-            }
-        }
-        names
-    }
-
-    pub(crate) fn display_ty_quantifiers_with_source_params(
-        &self,
-        source_generic_params: &[UstrSpan],
-    ) -> Vec<TypeVar> {
-        (0..source_generic_params.len())
-            .map(|index| TypeVar::new(index as u32))
-            .filter(|ty_var| self.ty_quantifiers.contains(ty_var))
-            .chain(
-                self.ty_quantifiers
-                    .iter()
-                    .copied()
-                    .sorted()
-                    .filter(|ty_var| ty_var.name() as usize >= source_generic_params.len()),
-            )
-            .unique()
-            .collect()
-    }
-
-    pub(crate) fn display_eff_var_names_with_source_params(
-        &self,
-        source_generic_params: &[UstrSpan],
-    ) -> FxHashMap<EffectVar, Ustr> {
-        let mut names = FxHashMap::default();
-        let mut used = FxHashSet::default();
-        for (index, (name, _)) in source_generic_params.iter().enumerate() {
-            let eff_var = EffectVar::new(index as u32);
-            used.insert(*name);
-            names.insert(eff_var, *name);
-        }
-        for quantifier in self.eff_quantifiers.iter().sorted() {
-            if names.contains_key(quantifier) {
-                continue;
-            }
-            let mut index = quantifier.name();
-            loop {
-                let candidate = Ustr::from(&format!("e{}", type_variable_subscript(index)));
-                if !used.contains(&candidate) {
-                    names.insert(*quantifier, candidate);
-                    used.insert(candidate);
-                    break;
-                }
-                index += 1;
-            }
-        }
-        names
-    }
-
-    pub(crate) fn display_eff_quantifiers_with_source_params(
-        &self,
-        source_generic_params: &[UstrSpan],
-    ) -> Vec<EffectVar> {
-        (0..source_generic_params.len())
-            .map(|index| EffectVar::new(index as u32))
-            .filter(|eff_var| self.eff_quantifiers.contains(eff_var))
-            .chain(
-                self.eff_quantifiers
-                    .iter()
-                    .copied()
-                    .sorted()
-                    .filter(|eff_var| eff_var.name() as usize >= source_generic_params.len()),
-            )
-            .unique()
-            .collect()
+        GenericNames::default().ty_var_names(self.ty_quantifiers.iter().copied())
     }
 
     pub(crate) fn type_display_env<'a, 'm>(

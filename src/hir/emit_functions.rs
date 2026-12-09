@@ -45,9 +45,9 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        DictionaryEntryRequirements, FunctionId, GENERATED_LAMBDA_PREFIX, ImplGenericNames,
-        LocalDecl, LocalDeclId, LocalFunctionId, LocalSubscriptId, Module, ModuleCheckpoint,
-        ModuleEnv, ModuleFunction, ModuleFunctionSpans, PendingFunctionBody, PendingModuleFunction,
+        DictionaryEntryRequirements, FunctionId, GENERATED_LAMBDA_PREFIX, GenericNames, LocalDecl,
+        LocalDeclId, LocalFunctionId, LocalSubscriptId, Module, ModuleCheckpoint, ModuleEnv,
+        ModuleFunction, ModuleFunctionSpans, PendingFunctionBody, PendingModuleFunction,
         ProjectionKey, QualifiedNameEnv, SubscriptId, SubscriptMemberFunctionKind,
         SubscriptMemberKind, SubscriptSignature, TraitId, Visibility, WrittenWhereClause,
         YieldProvenance, id::Id,
@@ -92,10 +92,14 @@ pub(super) struct EmitTraitCtx<'a> {
     pub(super) span: Location,
     pub(super) stub_data: Option<&'a ImplStubData>,
     pub(super) generic_type_params: &'a [ast::UstrSpan],
+    /// The type generics that the header names without declaring them.
+    pub(super) implicit_type_params: &'a [Ustr],
     pub(super) generic_effect_param_names: Vec<Ustr>,
     pub(super) for_trait: Option<&'a ast::DTraitImplFor>,
     pub(super) impl_constraints: &'a [PubTypeConstraint],
     pub(super) impl_where_kind: WhereClauseKind,
+    /// Where the `where` clause of the header is written, if one is.
+    pub(super) impl_where_span: Option<Location>,
     /// Whether the impl writes its associated constants. Otherwise those of a `Value` impl are
     /// generated from the layout of its type, and read what that layout reads.
     pub(super) writes_associated_consts: bool,
@@ -111,7 +115,9 @@ pub(crate) struct EmitTraitOutput {
     pub(crate) constraints: Vec<PubTypeConstraint>,
     pub(crate) functions: Vec<LocalFunctionId>,
     pub(crate) method_requirements: Vec<DictionaryEntryRequirements>,
-    pub(crate) generic_names: ImplGenericNames,
+    pub(crate) generic_names: GenericNames,
+    /// The `where` clause that the header writes, if any.
+    pub(crate) written_where: Option<WrittenWhereClause>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2342,19 +2348,11 @@ fn function_spans(function: &ast::DModuleFunction) -> ModuleFunctionSpans {
         where_clause: function.where_span.map(|span| WrittenWhereClause {
             span,
             requirements: function.where_clause.clone(),
-            // A hole is a variable above the written generics.
-            has_hole: function.where_clause.iter().any(|requirement| {
-                let type_count = function.generic_params.type_params().len();
-                let effect_count = function.generic_params.effect_params().len();
-                let inner_ty_vars = requirement.inner_ty_vars();
-                let inner_effect_vars = requirement.inner_effect_vars();
-                inner_ty_vars
-                    .iter()
-                    .any(|var| var.name() as usize >= type_count)
-                    || inner_effect_vars
-                        .iter()
-                        .any(|var| var.name() as usize >= effect_count)
-            }),
+            has_hole: WrittenWhereClause::has_hole_in(
+                &function.where_clause,
+                function.generic_params.type_params().len(),
+                function.generic_params.effect_params().len(),
+            ),
         }),
         enclosing: None,
         span: function.span,
@@ -2554,6 +2552,14 @@ struct ImplHead {
     trait_output: EmitTraitOutput,
 }
 
+/// The requirements that the header of the impl writes, which are numbered as its own are.
+fn written_requirements(trait_output: &mut EmitTraitOutput) -> &mut [PubTypeConstraint] {
+    match &mut trait_output.written_where {
+        Some(written) => &mut written.requirements,
+        None => &mut [],
+    }
+}
+
 /// Starts the inference of the methods of a trait implementation from its header: variables for
 /// the inputs and the outputs of the trait, made the same as what the header writes, and the
 /// requirements of the trait and of the header. The implementation is given to its methods.
@@ -2748,6 +2754,17 @@ fn declare_trait_impl(
         .iter()
         .map(|constraint| constraint.map(&mut AnnotationTypeMapper::new(ty_inf, Some(&subst))))
         .collect::<Vec<_>>();
+    // The requirements follow inference to the numbering of the impl; a hole is told in that of
+    // the source.
+    let written_where = trait_ctx.impl_where_span.map(|span| WrittenWhereClause {
+        span,
+        requirements: written.clone(),
+        has_hole: WrittenWhereClause::has_hole_in(
+            trait_ctx.impl_constraints,
+            trait_ctx.generic_type_params.len() + trait_ctx.implicit_type_params.len(),
+            trait_ctx.generic_effect_param_names.len(),
+        ),
+    });
     let complete_clause = match trait_ctx.impl_where_kind {
         WhereClauseKind::Partial => {
             for constraint in written {
@@ -2796,7 +2813,8 @@ fn declare_trait_impl(
         constraints: vec![],
         functions: vec![],
         method_requirements: vec![],
-        generic_names: ImplGenericNames::default(),
+        generic_names: GenericNames::default(),
+        written_where,
     };
     Ok(ImplHead {
         impl_annotation_subst,
@@ -4025,6 +4043,9 @@ where
     ty_inf.substitute_in_effect_types_in_place(&mut trait_output.output_effs);
 
     trait_output.evidence_plan.substitute(&mut ty_inf)?;
+    for requirement in written_requirements(&mut trait_output) {
+        *requirement = ty_inf.substitute_in_constraint(requirement)?;
+    }
     // Take final substituted constraints.
     ty_inf.normalize_remaining_constraints()?;
     let all_constraints = ty_inf.take_constraints();
@@ -4131,6 +4152,7 @@ where
         trait_output.evidence_plan.instantiate_in_place(&mut mapper);
         instantiate_types_in_place(&mut trait_output.input_tys, &mut mapper);
         instantiate_types_in_place(&mut trait_output.output_tys, &mut mapper);
+        instantiate_types_in_place(written_requirements(&mut trait_output), &mut mapper);
         for id in local_fns.iter() {
             for function_id in function_and_associated_lambdas(id, &associated_lambdas) {
                 let descr = &mut output.functions[function_id.as_index()];
@@ -4176,21 +4198,19 @@ where
         trait_ctx.span,
     );
 
-    // The written name of each impl variable, at the position normalization gives it.
+    // The generics that the header names, each with the variable that normalization makes of it.
     if let Some((ty_subst, eff_subst)) = &impl_annotation_subst {
-        for (index, (name, _)) in trait_ctx.generic_type_params.iter().enumerate() {
+        let declared = trait_ctx.generic_type_params.iter().map(|(name, _)| name);
+        let named = declared.chain(trait_ctx.implicit_type_params);
+        for (index, name) in named.enumerate() {
             let position = ty_subst
                 .get(&TypeVar::new(index as u32))
                 .map(|root| ty_inf.substitute_in_type(*root))
                 .transpose()?
                 .and_then(|root| root.data().as_variable().copied())
                 .and_then(|var| quantifiers.iter().position(|quantifier| *quantifier == var));
-            if let Some(position) = position {
-                trait_output
-                    .generic_names
-                    .tys
-                    .insert(TypeVar::new(position as u32), *name);
-            }
+            let var = position.map(|position| TypeVar::new(position as u32));
+            trait_output.generic_names.tys.push((*name, var));
         }
         for (index, name) in trait_ctx.generic_effect_param_names.iter().enumerate() {
             let position = eff_subst
@@ -4201,12 +4221,8 @@ where
                         .iter()
                         .position(|quantifier| *quantifier == var)
                 });
-            if let Some(position) = position {
-                trait_output
-                    .generic_names
-                    .effs
-                    .insert(EffectVar::new(position as u32), *name);
-            }
+            let var = position.map(|position| EffectVar::new(position as u32));
+            trait_output.generic_names.effs.push((*name, var));
         }
     }
 
@@ -4224,6 +4240,7 @@ where
         *eff = mapper.map_effect_type(eff);
     }
     instantiate_types_in_place(&mut trait_output.constraints, &mut mapper);
+    instantiate_types_in_place(written_requirements(&mut trait_output), &mut mapper);
     trait_output.evidence_plan.instantiate_in_place(&mut mapper);
     for (method_index, id) in local_fns.iter().enumerate() {
         let uses_self = methods_use_self[method_index];
@@ -5150,9 +5167,6 @@ where
                             constraints.iter(),
                         );
                 }
-                descr.definition.generic_params = function.generic_params.type_params().to_vec();
-                descr.definition.generic_effect_params =
-                    function.generic_params.effect_params().to_vec();
                 pending_functions
                     .get_mut(&function_id)
                     .expect("expected pending function body")
@@ -5478,12 +5492,14 @@ where
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
             let descr = &mut output.functions[function_id.as_index()];
             let mut mapper = BitmapInstantiationMapper::new(&subst);
-            assert_eq!(
-                written_effects.len(),
-                descr.definition.generic_effect_params.len(),
-                "each written effect generic has its variable"
-            );
-            descr.definition.generic_effect_params = retained_effect_params.clone();
+            if function_id == *id {
+                assert_eq!(
+                    written_effects.len(),
+                    descr.definition.generic_effect_params.len(),
+                    "each written effect generic has its variable"
+                );
+                descr.definition.generic_effect_params = retained_effect_params.clone();
+            }
             if let Some(written) = descr
                 .spans
                 .as_mut()

@@ -591,11 +591,11 @@ fn user_defined_traits_store_outputs_constraints_and_effects() {
 
     let rendered = module.format_with(&session.session().modules()).to_string();
     assert!(
-        rendered.contains("trait Project <Self = A ↦ Output = B>"),
+        rendered.contains("trait Project <Self ↦ Output>"),
         "expected rendered trait header in module output, got:\n{rendered}"
     );
     assert!(
-        rendered.contains("fn project_via_trait<A, B>(value: A) -> B ! fallible"),
+        rendered.contains("fn project_via_trait(value: Self) -> Output ! fallible"),
         "expected rendered trait method signature in module output, got:\n{rendered}"
     );
 }

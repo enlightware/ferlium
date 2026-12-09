@@ -7,14 +7,15 @@ use ustr::ustr;
 
 use super::{
     SnapshotError, SnapshotLiteral, SnapshotTypeGraphBuilder, SnapshotTypeId,
-    hir::SnapshotDictionaryReq, mir::SnapshotStaticEvidence, semantic::SnapshotConstraint,
+    function::SnapshotWrittenWhereClause, hir::SnapshotDictionaryReq, mir::SnapshotStaticEvidence,
+    semantic::SnapshotConstraint,
 };
 use crate::{
     Location,
     module::{
         BlanketTraitImplSubKey, ConcreteTraitImplKey, DictionaryCaptureIndex,
-        DictionaryEntryEvidence, ImplGenericNames, LocalFunctionId, LocalImplId, ModuleId,
-        ParentAccessor, TraitId, TraitImpl, TraitImpls, build_dictionary_value, id::Id,
+        DictionaryEntryEvidence, GenericNames, ImplHeaderSpans, LocalFunctionId, LocalImplId,
+        ModuleId, ParentAccessor, TraitId, TraitImpl, TraitImpls, build_dictionary_value, id::Id,
     },
     types::{
         effects::{EffType, Effect, EffectVar},
@@ -62,9 +63,20 @@ struct SnapshotTraitImpl {
     dictionary_ty: SnapshotTypeId,
     public: bool,
     source_span: Option<Location>,
-    /// The written names of the impl's type and effect variables, sorted by variable.
-    ty_var_names: Vec<(TypeVar, String)>,
-    eff_var_names: Vec<(EffectVar, String)>,
+    /// The generics that the source of the impl names, each with its variable.
+    ty_names: Vec<(String, Option<TypeVar>)>,
+    eff_names: Vec<(String, Option<EffectVar>)>,
+    header: Option<SnapshotImplHeaderSpans>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotImplHeaderSpans {
+    keyword: Location,
+    type_params: Vec<Location>,
+    effect_params: Vec<Location>,
+    where_clause: Option<SnapshotWrittenWhereClause>,
+    span: Location,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -200,18 +212,34 @@ impl SnapshotTraitImpl {
             dictionary_ty: graph.capture(value.dictionary_ty)?,
             public: value.public,
             source_span: value.source_span,
-            ty_var_names: value
+            ty_names: value
                 .generic_names
                 .tys
                 .iter()
-                .map(|(var, name)| (*var, name.to_string()))
+                .map(|(name, var)| (name.to_string(), *var))
                 .collect(),
-            eff_var_names: value
+            eff_names: value
                 .generic_names
                 .effs
                 .iter()
-                .map(|(var, name)| (*var, name.to_string()))
+                .map(|(name, var)| (name.to_string(), *var))
                 .collect(),
+            header: value
+                .header
+                .as_ref()
+                .map(|header| {
+                    let where_clause = header.where_clause.as_ref();
+                    Ok::<_, SnapshotError>(SnapshotImplHeaderSpans {
+                        keyword: header.keyword,
+                        type_params: header.type_params.clone(),
+                        effect_params: header.effect_params.clone(),
+                        where_clause: where_clause
+                            .map(|clause| SnapshotWrittenWhereClause::capture(clause, graph))
+                            .transpose()?,
+                        span: header.span,
+                    })
+                })
+                .transpose()?,
         })
     }
 
@@ -261,18 +289,34 @@ impl SnapshotTraitImpl {
             dictionary_ty: live_type(types, self.dictionary_ty)?,
             public: self.public,
             source_span: self.source_span,
-            generic_names: ImplGenericNames {
+            generic_names: GenericNames {
                 tys: self
-                    .ty_var_names
+                    .ty_names
                     .iter()
-                    .map(|(var, name)| (*var, ustr(name)))
+                    .map(|(name, var)| (ustr(name), *var))
                     .collect(),
                 effs: self
-                    .eff_var_names
+                    .eff_names
                     .iter()
-                    .map(|(var, name)| (*var, ustr(name)))
+                    .map(|(name, var)| (ustr(name), *var))
                     .collect(),
             },
+            header: self
+                .header
+                .as_ref()
+                .map(|header| {
+                    let where_clause = header.where_clause.as_ref();
+                    Ok::<_, SnapshotError>(ImplHeaderSpans {
+                        keyword: header.keyword,
+                        type_params: header.type_params.clone(),
+                        effect_params: header.effect_params.clone(),
+                        where_clause: where_clause
+                            .map(|clause| clause.materialize(types))
+                            .transpose()?,
+                        span: header.span,
+                    })
+                })
+                .transpose()?,
         })
     }
 }

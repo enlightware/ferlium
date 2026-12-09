@@ -1844,8 +1844,8 @@ fn an_unwritten_output_effect_is_what_the_methods_perform() {
         "# },
     );
     for header in [
-        "impl<A> Iterator for <Self = Countdown<A> |-> Item = int ! NextEffect = fallible>",
-        "impl<A> Iterator for <Self = Wrap<A> |-> Item = int ! NextEffect = e₀> where A: Iterator <Item = int ! NextEffect = e₀>",
+        "impl<T> Iterator for <Self = Countdown<T> |-> Item = int ! NextEffect = fallible>",
+        "impl<I ! e₀> Iterator for <Self = Wrap<I> |-> Item = int ! NextEffect = e₀> where I: Iterator <Item = int ! NextEffect = e₀>",
     ] {
         assert!(
             rendered.contains(header),
@@ -1926,13 +1926,13 @@ fn compiled_impl_headers_use_source_syntax() {
     );
     assert!(
         rendered.contains(
-            "impl<A, B, C> Iterator for <Self = MapIterator<A, B, C> |-> Item = C ! NextEffect = e₀>"
+            "impl<I, T, O ! e₀> Iterator for <Self = MapIterator<I, T, O> |-> Item = O ! NextEffect = e₀>"
         ),
         "expected explicit output impl header, got:\n{rendered}"
     );
     assert!(
         rendered.contains(
-            "impl<A, B, C> Iterator for <Self = TransformIter<A, B, C> |-> Item = C ! NextEffect = e₀>"
+            "impl<I, T, O ! e₀> Iterator for <Self = TransformIter<I, T, O> |-> Item = O ! NextEffect = e₀>"
         ) && rendered.contains("struct PureIterHolder<I, T> where I: Iterator <Item = T ! NextEffect = ()>"),
         "expected impl where clause in module formatting, got:\n{rendered}"
     );
@@ -1947,11 +1947,42 @@ fn compiled_impl_headers_use_source_syntax() {
         "expected type definition effect generic syntax to be preserved, got:\n{rendered}"
     );
     assert!(
-        rendered.contains(
-            "fn run<A ! InputEffect>(value: A, callback: () -> () ! InputEffect) -> () ! OutputEffect"
-        ),
+        rendered
+            .contains("fn run(value: Self, callback: () -> () ! InputEffect) -> () ! OutputEffect"),
         "expected trait method display to use associated effect names, got:\n{rendered}"
     );
+}
+
+/// An impl shows a method that it shares with others, a function generic over what each applies
+/// it to, at its own types; the function keeps its generics.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn compiled_impls_show_a_shared_method_at_their_own_types() {
+    let mut session = TestSession::new();
+    let rendered = format_compiled_module(
+        &mut session,
+        indoc! { r#"
+            fn inc(x: int) -> int { x + 1 }
+            fn neg(x: float) -> float { 0.0 - x }
+            fn both() -> int {
+                let a = [inc];
+                let b = a;
+                let c = [neg];
+                let d = c;
+                (b[0])(1)
+            }
+        "# },
+    );
+    for expected in [
+        "fn eq(left: (int) -> int, right: (int) -> int) -> bool",
+        "fn eq(left: (float) -> float, right: (float) -> float) -> bool",
+        "fn $_ferlium_function_value_eq<A>(left: A, right: A) -> bool",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "expected {expected}, got:\n{rendered}"
+        );
+    }
 }
 
 #[test]

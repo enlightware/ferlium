@@ -33,9 +33,44 @@ struct SnapshotFunctionSpans {
     args: Vec<(Location, Option<(Location, SnapshotWrittenType)>)>,
     args_span: Location,
     ret_ty: Option<(Location, SnapshotWrittenType)>,
-    where_clause: Option<(Location, Vec<SnapshotConstraint>, bool)>,
+    where_clause: Option<SnapshotWrittenWhereClause>,
     enclosing: Option<LocalFunctionId>,
     span: Location,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SnapshotWrittenWhereClause {
+    span: Location,
+    requirements: Vec<SnapshotConstraint>,
+    has_hole: bool,
+}
+
+impl SnapshotWrittenWhereClause {
+    pub(super) fn capture(
+        value: &WrittenWhereClause,
+        graph: &mut SnapshotTypeGraphBuilder<'_>,
+    ) -> Result<Self, SnapshotError> {
+        let requirements = value.requirements.iter();
+        Ok(Self {
+            span: value.span,
+            requirements: requirements
+                .map(|requirement| SnapshotConstraint::capture(requirement, graph))
+                .collect::<Result<_, _>>()?,
+            has_hole: value.has_hole,
+        })
+    }
+
+    pub(super) fn materialize(&self, types: &[Type]) -> Result<WrittenWhereClause, SnapshotError> {
+        let requirements = self.requirements.iter();
+        Ok(WrittenWhereClause {
+            span: self.span,
+            requirements: requirements
+                .map(|requirement| requirement.materialize(types))
+                .collect::<Result<_, _>>()?,
+            has_hole: self.has_hole,
+        })
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -222,17 +257,9 @@ impl SnapshotFunctionSpans {
         value: &ModuleFunctionSpans,
         graph: &mut SnapshotTypeGraphBuilder<'_>,
     ) -> Result<Self, SnapshotError> {
-        let where_clause = value
-            .where_clause
-            .as_ref()
-            .map(|clause| {
-                let requirements = clause
-                    .requirements
-                    .iter()
-                    .map(|requirement| SnapshotConstraint::capture(requirement, graph))
-                    .collect::<Result<_, _>>()?;
-                Ok::<_, SnapshotError>((clause.span, requirements, clause.has_hole))
-            })
+        let where_clause = value.where_clause.as_ref();
+        let where_clause = where_clause
+            .map(|clause| SnapshotWrittenWhereClause::capture(clause, graph))
             .transpose()?;
         let args = value
             .args
@@ -262,19 +289,9 @@ impl SnapshotFunctionSpans {
     }
 
     fn materialize(&self, types: &[Type]) -> Result<ModuleFunctionSpans, SnapshotError> {
-        let where_clause = self
-            .where_clause
-            .as_ref()
-            .map(|(span, requirements, has_hole)| {
-                Ok::<_, SnapshotError>(WrittenWhereClause {
-                    span: *span,
-                    has_hole: *has_hole,
-                    requirements: requirements
-                        .iter()
-                        .map(|requirement| requirement.materialize(types))
-                        .collect::<Result<_, _>>()?,
-                })
-            })
+        let where_clause = self.where_clause.as_ref();
+        let where_clause = where_clause
+            .map(|clause| clause.materialize(types))
             .transpose()?;
         let args = self
             .args

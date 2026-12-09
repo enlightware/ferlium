@@ -13,11 +13,11 @@ use crate::{
     execution::{DEFAULT_INTERACTIVE_FUEL_LIMIT, ExecutionTarget, ReferenceInterpreterLimits},
     format::FormatWith,
     hir::value::{NativeValue, Value},
-    module::{LocalFunctionId, ModuleId, Uses},
+    module::{GenericScope, LocalFunctionId, ModuleId, Uses, id::Id},
     run_fn_native,
     types::{
         r#type::{Type, tuple_type},
-        type_scheme_display::TypeSchemeConstraintRenderMode,
+        type_scheme_display::{TypeSchemeConstraintRenderMode, display_requirements_with_mode},
     },
 };
 #[cfg(target_arch = "wasm32")]
@@ -26,6 +26,7 @@ use crate::{
     wasm::{WasmLimits, run_boxed_entry},
 };
 use regex::Regex;
+use ustr::ustr;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
@@ -181,23 +182,28 @@ impl Compiler {
         let module = self
             .session
             .expect_compiled_module(self.user_module.module_id);
-        if let Some(func) = module
-            .lookup_function(name, self.session.raw_modules())
+        let found = module
+            .get_member(name, self.session.raw_modules(), &|name, module| {
+                Some((module, module.get_local_function_id(ustr(name))?))
+            })
             .ok()
-            .flatten()
-        {
+            .flatten();
+        if let Some((_, (owner, id))) = found {
             let module_env = ModuleEnv::new(module, self.session.raw_modules());
-            let ty_scheme = &func.definition.ty_scheme;
-            let ty_var_names =
-                ty_scheme.display_ty_var_names_with_source_params(&func.definition.generic_params);
-            let type_env = ty_scheme.type_display_env(&module_env, &ty_var_names);
+            let scope = GenericScope::of_function(owner, id);
+            let type_env = scope.type_display_env(&module_env);
+            let ty_scheme = &owner.functions[id.as_index()].definition.ty_scheme;
             let mut signature = ty_scheme.ty.format_with(&type_env).to_string();
-            if !ty_scheme.constraints.is_empty() {
+            let requirements = scope.own_requirements();
+            if !requirements.is_empty() {
                 signature.push(' ');
                 signature.push_str(
-                    &ty_scheme
-                        .display_constraints_with_type_env(&type_env)
-                        .to_string(),
+                    &display_requirements_with_mode(
+                        requirements,
+                        &type_env,
+                        TypeSchemeConstraintRenderMode::Full,
+                    )
+                    .to_string(),
                 );
             }
             Some(signature)

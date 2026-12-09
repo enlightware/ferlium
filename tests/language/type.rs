@@ -837,15 +837,36 @@ fn overlapping_trait_impls_are_shown_with_their_written_generics() {
     "# });
     match err.into_inner() {
         CompilationErrorImpl::OverlappingTraitImpls {
-            trait_ref,
             input_tys,
             existing_impl,
             ..
         } => {
             assert_eq!(input_tys, ["Self = P<(V, Cb<! Y>), V>"]);
             assert_eq!(
-                existing_impl.display(&trait_ref).to_string(),
-                "impl<T, U ! X> Tr for P<(T, Cb<! X>), U> where T: Num"
+                existing_impl.to_string(),
+                "impl<U, T ! X> Tr for P<(T, Cb<! X>), U> where T: Num"
+            );
+        }
+        other => panic!("expected OverlappingTraitImpls, got {other:?}"),
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn overlapping_trait_impls_are_shown_with_what_inference_adds() {
+    // The existing impl is shown as the listing of its module shows it: with the generics, the
+    // outputs and the requirements that inference adds to its header.
+    let mut session = TestSession::new();
+    let err = session.fail_compilation(indoc! { r#"
+        struct Wrap<I>(I)
+        impl<I> Iterator for Wrap<I> { fn next(it) { next(it.0) } }
+        impl<J> Iterator for Wrap<J> { fn next(it) { next(it.0) } }
+    "# });
+    match err.into_inner() {
+        CompilationErrorImpl::OverlappingTraitImpls { existing_impl, .. } => {
+            assert_eq!(
+                existing_impl.to_string(),
+                "impl<I, B ! e₀> Iterator for <Self = Wrap<I> |-> Item = B ! NextEffect = e₀> where I: Iterator <Item = B ! NextEffect = e₀>, I: Value"
             );
         }
         other => panic!("expected OverlappingTraitImpls, got {other:?}"),

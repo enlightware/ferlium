@@ -107,6 +107,9 @@ pub trait Phase: Sized {
     type WhereClause: Debug + Clone + for<'a> FormatWith<ModuleEnv<'a>>;
     type TraitInModule: Debug + Clone + VisitExpr<Self>;
     type FunctionSccs: Debug + Clone;
+    /// Of an impl: once desugared, the type generics that a header without generic parameters
+    /// names, in the order of their numbers.
+    type ImplicitTypeParams: Debug + Clone;
     type TypeAliasInModule: Debug + Clone + for<'a> FormatWith<ModuleEnv<'a>>;
     type TypeDefInModule: Debug + Clone;
 }
@@ -134,6 +137,7 @@ impl Phase for Parsed {
     type WhereClause = TypeConstraint<Self>;
     type TraitInModule = TraitDefinition;
     type FunctionSccs = ();
+    type ImplicitTypeParams = ();
     type TypeAliasInModule = TypeAlias;
     type TypeDefInModule = TypeDef<Self>;
 }
@@ -153,6 +157,7 @@ impl Phase for Desugared {
     type WhereClause = PubTypeConstraint;
     type TraitInModule = Never;
     type FunctionSccs = Vec<FunctionScc>;
+    type ImplicitTypeParams = Vec<Ustr>;
     type TypeAliasInModule = Never;
     type TypeDefInModule = Never;
 }

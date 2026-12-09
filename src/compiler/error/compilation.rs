@@ -16,10 +16,10 @@ use crate::{
     FxHashMap,
     ast::{self, PatternType, PropertyAccess},
     containers::iterable_to_string,
-    format::{FormatWith, write_with_separator, write_with_separator_and_format_fn},
+    format::FormatWith,
     module::{
-        ImplGenericNames, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId, TypeDefId, id::Id,
-        path::Path,
+        GenericNames, GenericScope, ImplHeader, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId,
+        TypeDefId, id::Id, path::Path,
     },
     parser::location::{Location, SourceTable},
     types::{
@@ -988,82 +988,25 @@ pub trait Scope: Sized {
 pub struct InternalTraitImplHeader {
     pub input_tys: Vec<Type>,
     pub output_tys: Vec<Type>,
+    pub output_effs: Vec<EffType>,
     pub ty_var_count: u32,
+    pub eff_var_count: u32,
     pub constraints: Vec<PubTypeConstraint>,
-    pub generic_names: ImplGenericNames,
+    pub generic_names: GenericNames,
     pub module_id: Option<ModuleId>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExternalTraitImplHeader {
-    pub input_bindings: Vec<(String, String)>,
-    pub output_bindings: Vec<(String, String)>,
-    /// The names of the impl's type variables, in order.
-    pub ty_var_names: Vec<String>,
-    /// The written names of the impl's effect variables, in order.
-    pub eff_var_names: Vec<String>,
-    pub constraints: Vec<String>,
+    /// The header, as the listing of a module shows it.
+    pub header: String,
     pub module_name: Option<String>,
 }
 
-pub struct DisplayTraitImplHeader<'a> {
-    trait_name: &'a str,
-    header: &'a ExternalTraitImplHeader,
-}
-
-impl ExternalTraitImplHeader {
-    pub fn display<'a>(&'a self, trait_name: &'a str) -> DisplayTraitImplHeader<'a> {
-        DisplayTraitImplHeader {
-            trait_name,
-            header: self,
-        }
-    }
-}
-
-impl Display for DisplayTraitImplHeader<'_> {
+impl Display for ExternalTraitImplHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let header = self.header;
-        write!(f, "impl")?;
-        if !header.ty_var_names.is_empty() || !header.eff_var_names.is_empty() {
-            write!(f, "<")?;
-            write_with_separator(header.ty_var_names.iter(), ", ", f)?;
-            if !header.eff_var_names.is_empty() {
-                let separator = if header.ty_var_names.is_empty() {
-                    "! "
-                } else {
-                    " ! "
-                };
-                write!(f, "{separator}")?;
-                write_with_separator(header.eff_var_names.iter(), ", ", f)?;
-            }
-            write!(f, ">")?;
-        }
-        if header.input_bindings.len() == 1 && header.output_bindings.is_empty() {
-            write!(f, " {} for {}", self.trait_name, header.input_bindings[0].1)?;
-        } else {
-            write!(f, " {} for <", self.trait_name)?;
-            write_with_separator_and_format_fn(
-                header.input_bindings.iter(),
-                ", ",
-                |(name, ty), f| write!(f, "{name} = {ty}"),
-                f,
-            )?;
-            if !header.output_bindings.is_empty() {
-                write!(f, " |-> ")?;
-                write_with_separator_and_format_fn(
-                    header.output_bindings.iter(),
-                    ", ",
-                    |(name, ty), f| write!(f, "{name} = {ty}"),
-                    f,
-                )?;
-            }
-            write!(f, ">")?;
-        }
-        if !header.constraints.is_empty() {
-            write!(f, " where ")?;
-            write_with_separator(header.constraints.iter(), ", ", f)?;
-        }
-        if let Some(module_name) = &header.module_name {
+        write!(f, "{}", self.header)?;
+        if let Some(module_name) = &self.module_name {
             write!(f, " in module {module_name}")?;
         }
         Ok(())
@@ -1572,7 +1515,7 @@ pub enum CompilationErrorImpl<S: Scope> {
         trait_ref: S::TraitName,
         input_tys: Vec<S::Type>,
         /// The names the new impl gives to its variables.
-        generic_names: ImplGenericNames,
+        generic_names: GenericNames,
         impl_span: Location,
         existing_impl: S::TraitImplHeader,
         existing_span: Option<Location>,
@@ -1860,38 +1803,20 @@ fn external_trait_impl_header_from_internal(
     trait_ref: TraitId,
     env: &ModuleEnv<'_>,
 ) -> ExternalTraitImplHeader {
-    let trait_def = env.trait_def(trait_ref);
-    // The impl's variables keep the names its source gives them.
-    let ty_var_names = header.generic_names.ty_var_names(header.ty_var_count);
-    let eff_var_names = header.generic_names.eff_var_names();
-    let type_env = TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
+    let ty_vars = (0..header.ty_var_count).map(TypeVar::new);
+    let ty_vars = ty_vars.collect::<Vec<_>>();
+    let eff_vars = (0..header.eff_var_count).map(EffectVar::new);
+    let eff_vars = eff_vars.collect::<Vec<_>>();
+    let names = &header.generic_names;
+    let rendered = ImplHeader {
+        trait_id: trait_ref,
+        input_tys: &header.input_tys,
+        output_tys: &header.output_tys,
+        output_effs: &header.output_effs,
+        scope: GenericScope::of_binder(names, &ty_vars, &eff_vars, &header.constraints),
+    };
     ExternalTraitImplHeader {
-        input_bindings: header
-            .input_tys
-            .iter()
-            .zip(trait_def.input_type_names.iter())
-            .map(|(ty, name)| (name.to_string(), ty.format_with(&type_env).to_string()))
-            .collect(),
-        output_bindings: header
-            .output_tys
-            .iter()
-            .zip(trait_def.output_type_names.iter())
-            .map(|(ty, name)| (name.to_string(), ty.format_with(&type_env).to_string()))
-            .collect(),
-        ty_var_names: (0..header.ty_var_count)
-            .map(|index| ty_var_names[&TypeVar::new(index)].to_string())
-            .collect(),
-        eff_var_names: header
-            .generic_names
-            .effs
-            .values()
-            .map(ToString::to_string)
-            .collect(),
-        constraints: header
-            .constraints
-            .iter()
-            .map(|constraint| constraint.format_with(&type_env).to_string())
-            .collect(),
+        header: rendered.format_with(env).to_string(),
         module_name: header
             .module_id
             .and_then(|module_id| env.modules.get_name(module_id).map(ToString::to_string)),
@@ -2746,7 +2671,7 @@ impl FormatWith<SourceTable> for CompilationError {
                     "Implementation of trait `{}` over types `{}` overlaps with existing impl `{}` in {}{}",
                     trait_ref,
                     input_tys.join(", "),
-                    existing_impl.display(trait_ref),
+                    existing_impl,
                     fmt_span(impl_span),
                     overlap_effects_hint(*effects_ignored)
                 )
@@ -3630,14 +3555,10 @@ impl CompilationError {
             } => compilation_error!(OverlappingTraitImpls {
                 trait_ref: env.trait_name(trait_ref).to_string(),
                 input_tys: {
-                    let ty_var_count = input_tys
-                        .iter()
-                        .flat_map(|ty| ty.inner_ty_vars())
-                        .map(|var| var.name() + 1)
-                        .max()
-                        .unwrap_or(0);
-                    let ty_var_names = generic_names.ty_var_names(ty_var_count);
-                    let eff_var_names = generic_names.eff_var_names();
+                    let ty_vars = input_tys.iter().flat_map(|ty| ty.inner_ty_vars());
+                    let ty_var_names = generic_names.ty_var_names(ty_vars);
+                    let eff_vars = input_tys.iter().flat_map(|ty| ty.inner_effect_vars());
+                    let eff_var_names = generic_names.eff_var_names(eff_vars);
                     let type_env =
                         TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
                     input_tys

@@ -12,20 +12,20 @@ use crate::{
     format::{FormatWith, format_generic_param_list},
     hir::{ENode, ENodeArena, ENodeId, NodeKind},
     module::{
-        ELocalDecl as LocalDecl, Module, ModuleEnv, ModuleFunction, SubscriptMemberKind,
-        WrittenType, WrittenWhereClause, id::Id,
+        ELocalDecl as LocalDecl, GenericScope, LocalFunctionId, Module, ModuleEnv,
+        SubscriptMemberKind, WrittenType, id::Id,
     },
     types::{
         effects::{EffType, EffectVar},
         r#type::{
-            FnType, SubscriptArgType, Type, TypeDisplayEnv, TypeFormatEnv, TypeKind, TypeVar,
+            SubscriptArgType, Type, TypeDisplayEnv, TypeFormatEnv, TypeKind, TypeVar,
             display_effect_binding_value_with_env,
         },
-        type_scheme::TypeScheme,
-        type_scheme_display::{TypeSchemeConstraintRenderMode, tells_more_than},
+        type_scheme_display::{
+            TypeSchemeConstraintRenderMode, display_requirements_with_mode, tells_more_than,
+        },
     },
 };
-use ustr::Ustr;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
@@ -65,7 +65,6 @@ pub(super) fn display_annotations(
     let mut annotations = vec![];
 
     let members = subscript_member_functions(module);
-    let written_types = WrittenTypes::of_module(module);
 
     // Function and expression bodies.
     let mut bodies = Vec::new();
@@ -78,30 +77,19 @@ pub(super) fn display_annotations(
             continue;
         }
         if let Some(script_fn) = function.code.as_script() {
-            let ty_var_names = function
-                .definition
-                .ty_scheme
-                .display_ty_var_names_with_source_params(&function.definition.generic_params);
-            let eff_var_names = function
-                .definition
-                .ty_scheme
-                .display_eff_var_names_with_source_params(
-                    &function.definition.generic_effect_params,
-                );
-            let hidden_effect_vars =
-                light_hidden_effect_vars(&function.definition.ty_scheme, constraint_mode);
+            let id = LocalFunctionId::from_index(index);
+            let generic_scope = GenericScope::of_function(module, id);
+            let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
             let type_env = annotation_type_display_env(
-                &function.definition.ty_scheme,
+                &generic_scope,
                 &env,
-                &ty_var_names,
-                &eff_var_names,
                 constraint_mode,
                 &hidden_effect_vars,
             );
             let mut hints = Vec::new();
             let scope = BodyScope {
                 locals: &function.locals,
-                written_types: &written_types[&generic_scope(index, function)],
+                generics: &generic_scope,
                 env: &type_env,
             };
             variable_type_annotations(
@@ -129,21 +117,14 @@ pub(super) fn display_annotations(
         let script = function.code.as_script().unwrap();
         let root = &module.hir_arena[script.entry_node_id];
         let ty_scheme = &function.definition.ty_scheme;
-        let ty_var_names = ty_scheme.display_ty_var_names_with_source_params(&[]);
-        let eff_var_names = ty_scheme.display_eff_var_names_with_source_params(&[]);
-        let hidden_effect_vars = light_hidden_effect_vars(ty_scheme, constraint_mode);
-        let type_env = annotation_type_display_env(
-            ty_scheme,
-            &env,
-            &ty_var_names,
-            &eff_var_names,
-            constraint_mode,
-            &hidden_effect_vars,
-        );
+        let generic_scope = GenericScope::of_function(module, *expr);
+        let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
+        let type_env =
+            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
         if root.span.source_id == source_id {
             let scope = BodyScope {
                 locals: &function.locals,
-                written_types: &written_types[&expr.as_index()],
+                generics: &generic_scope,
                 env: &type_env,
             };
             variable_type_annotations(
@@ -184,57 +165,27 @@ pub(super) fn display_annotations(
         }
         let mut hints = Vec::new();
         let member = members.get(&index);
-        let written_types = &written_types[&generic_scope(index, function)];
-        let ty_scheme = &function.definition.ty_scheme;
-        let ty_var_names =
-            ty_scheme.display_ty_var_names_with_source_params(&function.definition.generic_params);
-        let eff_var_names = ty_scheme
-            .display_eff_var_names_with_source_params(&function.definition.generic_effect_params);
-        let hidden_effect_vars = light_hidden_effect_vars(ty_scheme, constraint_mode);
-        let type_env = annotation_type_display_env(
-            ty_scheme,
-            &env,
-            &ty_var_names,
-            &eff_var_names,
-            constraint_mode,
-            &hidden_effect_vars,
+        let id = LocalFunctionId::from_index(index);
+        let generic_scope = GenericScope::of_function(module, id);
+        let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
+        let type_env =
+            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
+        let definition = &function.definition;
+        let (inserted_type_quantifiers, inserted_effect_quantifiers) = quantifier_names(
+            &generic_scope,
+            generic_scope.inferred_ty_quantifiers(),
+            generic_scope.inferred_eff_quantifiers(),
+            &type_env,
         );
-        if !function.definition.ty_scheme.is_just_type() {
-            let source_type_param_count = function.definition.generic_params.len();
-            let source_effect_param_count = function.definition.generic_effect_params.len();
-            let inserted_type_quantifiers = ty_scheme
-                .display_ty_quantifiers_with_source_params(&function.definition.generic_params)
-                .into_iter()
-                .filter(|ty_var| ty_var.name() as usize >= source_type_param_count)
-                .map(|ty_var| {
-                    ty_var_names
-                        .get(&ty_var)
-                        .map_or_else(|| format!("{ty_var}"), ToString::to_string)
-                })
-                .collect::<Vec<_>>();
-            let inserted_effect_quantifiers = ty_scheme
-                .display_eff_quantifiers_with_source_params(
-                    &function.definition.generic_effect_params,
-                )
-                .into_iter()
-                .filter(|eff_var| eff_var.name() as usize >= source_effect_param_count)
-                .filter(|eff_var| !type_env.hides_effect_var(*eff_var))
-                .map(|eff_var| {
-                    eff_var_names
-                        .get(&eff_var)
-                        .map_or_else(|| format!("{eff_var}"), ToString::to_string)
-                })
-                .collect::<Vec<_>>();
-            add_generic_quantifier_annotations(
-                &mut hints,
-                src,
-                spans.name,
-                &function.definition.generic_params,
-                &function.definition.generic_effect_params,
-                &inserted_type_quantifiers,
-                &inserted_effect_quantifiers,
-            );
-        }
+        add_generic_quantifier_annotations(
+            &mut hints,
+            src,
+            spans.name,
+            &param_spans(&definition.generic_params),
+            &param_spans(&definition.generic_effect_params),
+            &inserted_type_quantifiers,
+            &inserted_effect_quantifiers,
+        );
         for (arg_index, ((name_span, ty_span), arg_ty)) in spans
             .args
             .iter()
@@ -246,7 +197,7 @@ pub(super) fn display_annotations(
             let access = member.is_some_and(|(_, args)| args[arg_index].is_access());
             match ty_span {
                 Some((ty_span, written)) => {
-                    if !written_types.tells_more(arg_ty.ty, written, &type_env) {
+                    if !tells_more(arg_ty.ty, written, &generic_scope, &type_env) {
                         continue;
                     }
                     let rendered = if access {
@@ -270,31 +221,13 @@ pub(super) fn display_annotations(
         let ret_ty = function.definition.ty_scheme.ty.ret;
         let rendered_ret = ret_ty.format_with(&type_env).to_string();
         let ret = match &spans.ret_ty {
-            Some((_, written)) => written_types
-                .tells_more(ret_ty, written, &type_env)
+            Some((_, written)) => tells_more(ret_ty, written, &generic_scope, &type_env)
                 .then(|| format!("⇨ {rendered_ret}")),
             None => Some(format!("-> {rendered_ret}")),
         };
         let effects = (!displayed_effect_set.is_empty()).then(|| format!("! {displayed_effects}"));
-        // Written constraints are not repeated: the inferred ones follow them only where they tell
-        // more, as an inferred type follows a written one. A hole asks for them.
-        let written = spans.where_clause.as_ref();
-        let tells_more = |written: &WrittenWhereClause| {
-            written.has_hole
-                || tells_more_than(
-                    &ty_scheme.constraints,
-                    &written.requirements,
-                    &env,
-                    constraint_mode,
-                )
-        };
-        let constraints = (!ty_scheme.is_just_type_and_effects() && written.is_none_or(tells_more))
-            .then(|| {
-                ty_scheme
-                    .display_constraints_with_mode(&type_env, constraint_mode)
-                    .to_string()
-            })
-            .filter(|constraints| !constraints.is_empty());
+        let written = generic_scope.written_where();
+        let constraints = requirements_hint(&generic_scope, &type_env, constraint_mode);
         signatures.push(FunctionHints {
             source: spans.args_span,
             member: member.map(|(kind, _)| *kind),
@@ -309,6 +242,68 @@ pub(super) fn display_annotations(
         });
     }
     merge_hints(signatures, src, &mut annotations);
+
+    // Impl headers: what inference adds to their generics and to their requirements.
+    for selectable in module.impls.selectable() {
+        let Some(header) = selectable.imp.header.as_ref() else {
+            continue;
+        };
+        if header.span.source_id != source_id {
+            continue;
+        }
+        let generic_scope = selectable.generic_scope();
+        let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
+        let type_env =
+            annotation_type_display_env(&generic_scope, &env, constraint_mode, &hidden_effect_vars);
+        let inferred = quantifier_names(
+            &generic_scope,
+            generic_scope.inferred_ty_quantifiers(),
+            generic_scope.inferred_eff_quantifiers(),
+            &type_env,
+        );
+        // A header that declares no generics names them where it uses them: the hint then
+        // declares them all, as the source would have to in order to declare the inferred ones.
+        // It declares none if inference fills or merges one that the header names: the source
+        // would have to change what its header names too, which no insertion does.
+        let declares = !header.type_params.is_empty() || !header.effect_params.is_empty();
+        let (inserted_type_quantifiers, inserted_effect_quantifiers) =
+            if declares || (inferred.0.is_empty() && inferred.1.is_empty()) {
+                inferred
+            } else if generic_scope.keeps_written_generics() {
+                quantifier_names(
+                    &generic_scope,
+                    generic_scope.own_ty_quantifiers(),
+                    generic_scope.own_eff_quantifiers(),
+                    &type_env,
+                )
+            } else {
+                Default::default()
+            };
+        add_generic_quantifier_annotations(
+            &mut annotations,
+            src,
+            header.keyword,
+            &header.type_params,
+            &header.effect_params,
+            &inserted_type_quantifiers,
+            &inserted_effect_quantifiers,
+        );
+        let constraints = requirements_hint(&generic_scope, &type_env, constraint_mode);
+        if let Some(constraints) = constraints {
+            match generic_scope.written_where() {
+                Some(written) => {
+                    let (pos, inferred) = (written.span.end_usize(), format!("⇨ {constraints}"));
+                    push_hint_after(&mut annotations, src, pos, &[inferred]);
+                }
+                None => push_hint_after(
+                    &mut annotations,
+                    src,
+                    header.span.end_usize(),
+                    &[constraints],
+                ),
+            }
+        }
+    }
     annotations.extend(expr_type);
 
     // FIXME: this need better behaviour to be useful.
@@ -497,17 +492,52 @@ fn merge_member_hints(group: &[FunctionHints], hints: Vec<String>) -> String {
     format!("{start}{}", labelled.join(" "))
 }
 
+/// The names that `scope` gives to the quantifiers `tys`, and to those of `effs` that `type_env`
+/// shows.
+fn quantifier_names(
+    scope: &GenericScope<'_>,
+    tys: &[TypeVar],
+    effs: &[EffectVar],
+    type_env: &TypeDisplayEnv<'_, '_>,
+) -> (Vec<String>, Vec<String>) {
+    let tys = tys.iter().map(|var| scope.ty_var_names()[var].to_string());
+    let effs = effs.iter().filter(|var| !type_env.hides_effect_var(**var));
+    let effs = effs.map(|var| scope.eff_var_names()[var].to_string());
+    (tys.collect(), effs.collect())
+}
+
+fn param_spans(params: &[ast::UstrSpan]) -> Vec<Location> {
+    params.iter().map(|(_, span)| *span).collect()
+}
+
+/// The hint that shows the requirements of `scope`, none if they tell no more than its written
+/// `where` clause. Written requirements are not repeated: the inferred ones follow them only
+/// where they tell more than the clause states or implies, as an inferred type follows a written
+/// one. A hole asks for them.
+fn requirements_hint(
+    scope: &GenericScope<'_>,
+    type_env: &TypeDisplayEnv<'_, '_>,
+    constraint_mode: TypeSchemeConstraintRenderMode,
+) -> Option<String> {
+    let requirements = scope.own_requirements();
+    let (stated, env) = (scope.stated_requirements(), type_env.module_env);
+    let tells_more = scope.written_where().is_none_or(|written| {
+        written.has_hole || tells_more_than(requirements, stated, env, constraint_mode)
+    });
+    (!requirements.is_empty() && tells_more)
+        .then(|| {
+            display_requirements_with_mode(requirements, type_env, constraint_mode).to_string()
+        })
+        .filter(|constraints| !constraints.is_empty())
+}
+
 fn annotation_type_display_env<'a, 'm>(
-    ty_scheme: &'a TypeScheme<FnType>,
+    scope: &'a GenericScope<'_>,
     env: &'a ModuleEnv<'m>,
-    ty_var_names: &'a FxHashMap<TypeVar, Ustr>,
-    eff_var_names: &'a FxHashMap<EffectVar, Ustr>,
     constraint_mode: TypeSchemeConstraintRenderMode,
     hidden_effect_vars: &'a FxHashSet<EffectVar>,
 ) -> TypeDisplayEnv<'a, 'm> {
-    let type_env = ty_scheme
-        .type_display_env(env, ty_var_names)
-        .with_eff_var_names(eff_var_names);
+    let type_env = scope.type_display_env(env);
     match constraint_mode {
         TypeSchemeConstraintRenderMode::Full => type_env,
         TypeSchemeConstraintRenderMode::Light => {
@@ -520,8 +550,8 @@ fn add_generic_quantifier_annotations(
     annotations: &mut Vec<(usize, String)>,
     src: &str,
     name_span: Location,
-    source_type_params: &[ast::UstrSpan],
-    source_effect_params: &[ast::UstrSpan],
+    source_type_params: &[Location],
+    source_effect_params: &[Location],
     inserted_type_quantifiers: &[String],
     inserted_effect_quantifiers: &[String],
 ) {
@@ -549,9 +579,9 @@ fn add_generic_quantifier_annotations(
             ));
         }
         if !inserted_effect_quantifiers.is_empty()
-            && let Some((_, last_source_effect_param_span)) = source_effect_params
+            && let Some(last_source_effect_param_span) = source_effect_params
                 .iter()
-                .max_by_key(|(_, span)| span.end_usize())
+                .max_by_key(|span| span.end_usize())
         {
             annotations.push((
                 last_source_effect_param_span.end_usize(),
@@ -562,17 +592,17 @@ fn add_generic_quantifier_annotations(
     }
 
     if !inserted_effect_quantifiers.is_empty() {
-        if let Some((_, last_source_effect_param_span)) = source_effect_params
+        if let Some(last_source_effect_param_span) = source_effect_params
             .iter()
-            .max_by_key(|(_, span)| span.end_usize())
+            .max_by_key(|span| span.end_usize())
         {
             annotations.push((
                 last_source_effect_param_span.end_usize(),
                 format!(", {}", inserted_effect_quantifiers.join(", ")),
             ));
-        } else if let Some((_, last_source_type_param_span)) = source_type_params
+        } else if let Some(last_source_type_param_span) = source_type_params
             .iter()
-            .max_by_key(|(_, span)| span.end_usize())
+            .max_by_key(|span| span.end_usize())
         {
             let mut suffix = String::from(" !");
             if !inserted_type_quantifiers.is_empty() {
@@ -586,9 +616,9 @@ fn add_generic_quantifier_annotations(
     }
 
     if !inserted_type_quantifiers.is_empty()
-        && let Some((_, last_source_type_param_span)) = source_type_params
+        && let Some(last_source_type_param_span) = source_type_params
             .iter()
-            .max_by_key(|(_, span)| span.end_usize())
+            .max_by_key(|span| span.end_usize())
     {
         annotations.push((
             last_source_type_param_span.end_usize(),
@@ -600,11 +630,11 @@ fn add_generic_quantifier_annotations(
 fn find_effect_generic_bang(
     src: &str,
     name_span: Location,
-    source_effect_params: &[ast::UstrSpan],
+    source_effect_params: &[Location],
 ) -> Option<usize> {
-    let (_, first_effect_param_span) = source_effect_params
+    let first_effect_param_span = source_effect_params
         .iter()
-        .min_by_key(|(_, span)| span.start_usize())?;
+        .min_by_key(|span| span.start_usize())?;
     let start = name_span.end_usize();
     let end = first_effect_param_span.start_usize();
     src.as_bytes()
@@ -614,128 +644,43 @@ fn find_effect_generic_bang(
         .map(|offset| start + offset)
 }
 
-/// The types written in the annotations of a function and of its lambdas, in which its generics
-/// are in scope: their arguments, results and locals, with how inference fills them.
-struct WrittenTypes {
-    /// The generics that are not filled by a variable of their own: the same everywhere they are
-    /// written, and filling no other generic. Being in scope over the whole function, a generic is
-    /// so whatever annotation is checked.
-    unowned_generics: FxHashSet<TypeVar>,
-}
-
-impl WrittenTypes {
-    /// Of each function of `module` with its lambdas, by the index of the function.
-    fn of_module(module: &Module) -> FxHashMap<usize, Self> {
-        let mut annotations = FxHashMap::<usize, Vec<_>>::default();
-        for (index, function) in module.iter_functions().enumerate() {
-            annotations
-                .entry(generic_scope(index, function))
-                .or_default()
-                .extend(written_annotations(function));
-        }
-        annotations
-            .into_iter()
-            .map(|(index, annotations)| (index, Self::new(annotations)))
-            .collect()
-    }
-
-    /// Of the written types `annotations`, each with what inference fills it with.
-    fn new<'a>(annotations: impl IntoIterator<Item = (&'a WrittenType, Type)>) -> Self {
-        let mut fillings = FxHashMap::<TypeVar, FxHashSet<Type>>::default();
-        for (written, inferred) in annotations {
-            let mut filling = Filling::new(written);
-            filling.fills(written.ty, inferred);
-            for (generic, filled) in filling.generics {
-                fillings.entry(generic).or_default().insert(filled);
-            }
-        }
-        let mut generics_filled = FxHashMap::<Type, usize>::default();
-        for filled in fillings.values().flatten() {
-            *generics_filled.entry(*filled).or_default() += 1;
-        }
-        let unowned_generics = fillings
-            .into_iter()
-            .filter(|(_, filled)| {
-                let mut filled = filled.iter();
-                let own = match (filled.next(), filled.next()) {
-                    (Some(filled), None) => {
-                        matches!(*filled.data(), TypeKind::Variable(_))
-                            && generics_filled[filled] == 1
-                    }
-                    _ => false,
-                };
-                !own
-            })
-            .map(|(generic, _)| generic)
-            .collect();
-        Self { unowned_generics }
-    }
-
-    /// Whether the hint after the type written for `local` tells more than it.
-    fn tells_more_of_local(
-        &self,
-        local: &LocalDecl,
-        written: &WrittenType,
-        env: &impl TypeFormatEnv,
-    ) -> bool {
-        match held_type(local) {
-            Some(ty) => self.tells_more(ty, written, env),
-            // A hole still asks for what is inferred.
-            None => written.has_hole,
-        }
-    }
-
-    /// Whether the hint after the type `written` tells more than it, `inferred` being how
-    /// inference fills it. A hole asks for what fills it. A generic tells what fills it if that is
-    /// a variable of its own, as a written generic is, though one of an impl without generic
-    /// parameters is not. An effect that a function type leaves unwritten reads as none, so the
-    /// hint tells it only where `env` shows it otherwise.
-    fn tells_more(&self, inferred: Type, written: &WrittenType, env: &impl TypeFormatEnv) -> bool {
-        if written.has_hole {
-            return true;
-        }
-        let mut filling = Filling::new(written);
-        !filling.fills(written.ty, inferred)
-            || filling
-                .generics
-                .iter()
-                .any(|(generic, _)| self.unowned_generics.contains(generic))
-            || filling
-                .unwritten_effects
-                .iter()
-                .any(|effects| !env.displayed_effects(effects).is_empty())
+/// Whether the hint after the type written for `local` tells more than it.
+fn tells_more_of_local(
+    local: &LocalDecl,
+    written: &WrittenType,
+    generics: &GenericScope<'_>,
+    env: &impl TypeFormatEnv,
+) -> bool {
+    match held_type(local) {
+        Some(ty) => tells_more(ty, written, generics, env),
+        // A hole still asks for what is inferred.
+        None => written.has_hole,
     }
 }
 
-/// The index of the function whose generics are in scope in the function at `index`: the one in
-/// whose body it is written if it is a lambda, else itself.
-fn generic_scope(index: usize, function: &ModuleFunction) -> usize {
-    function
-        .spans
-        .as_ref()
-        .and_then(|spans| spans.enclosing)
-        .map_or(index, |enclosing| enclosing.as_index())
-}
-
-/// The types written in the annotations of `function`, each with what inference fills it with.
-fn written_annotations(function: &ModuleFunction) -> impl Iterator<Item = (&WrittenType, Type)> {
-    let ty = &function.definition.ty_scheme.ty;
-    let signature = function.spans.iter().flat_map(|spans| {
-        let args = spans
-            .args
+/// Whether the hint after the type `written` tells more than it, `inferred` being how inference
+/// fills it. A hole asks for what fills it. A generic tells what fills it unless that is the
+/// generic itself, as `generics` tells. An effect that a function type leaves unwritten reads as
+/// none, so the hint tells it only where `env` shows it otherwise.
+fn tells_more(
+    inferred: Type,
+    written: &WrittenType,
+    generics: &GenericScope<'_>,
+    env: &impl TypeFormatEnv,
+) -> bool {
+    if written.has_hole {
+        return true;
+    }
+    let mut filling = Filling::new(written);
+    !filling.fills(written.ty, inferred)
+        || filling
+            .generics
             .iter()
-            .zip(&ty.args)
-            .filter_map(|((_, written), arg)| {
-                written.as_ref().map(|(_, written)| (written, arg.ty))
-            });
-        let ret = spans.ret_ty.iter().map(|(_, written)| (written, ty.ret));
-        args.chain(ret)
-    });
-    let locals = function.locals.iter().filter_map(|local| {
-        let (_, written) = local.ty_span.as_ref()?;
-        Some((written, held_type(local)?))
-    });
-    signature.chain(locals)
+            .any(|(generic, filled)| !generics.is_written_generic(*generic, *filled))
+        || filling
+            .unwritten_effects
+            .iter()
+            .any(|effects| !env.displayed_effects(effects).is_empty())
 }
 
 /// The type of the values that `local` holds, none if it holds none, as its initializer diverges:
@@ -878,23 +823,23 @@ fn zip_types(written: &[Type], inferred: &[Type]) -> Vec<(Type, Type)> {
         .collect()
 }
 
+/// The effect variables that light annotations hide: all those in `scope`.
 fn light_hidden_effect_vars(
-    ty_scheme: &TypeScheme<FnType>,
+    scope: &GenericScope<'_>,
     constraint_mode: TypeSchemeConstraintRenderMode,
 ) -> FxHashSet<EffectVar> {
-    if matches!(constraint_mode, TypeSchemeConstraintRenderMode::Full) {
-        return FxHashSet::default();
+    match constraint_mode {
+        TypeSchemeConstraintRenderMode::Full => FxHashSet::default(),
+        TypeSchemeConstraintRenderMode::Light => scope.eff_var_names().keys().copied().collect(),
     }
-
-    ty_scheme.eff_quantifiers.iter().copied().collect()
 }
 
 /// What the annotations in a body of a function are checked against.
 struct BodyScope<'a, Env> {
     /// The locals of the function.
     locals: &'a [LocalDecl],
-    /// The types written in the annotations of the function.
-    written_types: &'a WrittenTypes,
+    /// The generics that the function sees.
+    generics: &'a GenericScope<'a>,
     /// How types are shown.
     env: &'a Env,
 }
@@ -922,7 +867,7 @@ fn node_variable_type_annotations<Env>(
 {
     let BodyScope {
         locals,
-        written_types,
+        generics,
         env,
     } = scope;
     use NodeKind::*;
@@ -1020,7 +965,7 @@ fn node_variable_type_annotations<Env>(
                 // The type of the local, which what is written to it later can widen.
                 let value_ty = local.ty;
                 if let Some((ty_span, written)) = &local.ty_span {
-                    if written_types.tells_more_of_local(local, written, *env) {
+                    if tells_more_of_local(local, written, generics, *env) {
                         result.push((
                             ty_span.end_usize(),
                             format!(" ⇨ {}", value_ty.format_with(*env)),

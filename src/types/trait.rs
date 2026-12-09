@@ -14,17 +14,13 @@ use crate::{
     },
     define_id_type,
     format::{FormatWith, write_with_separator_and_format_fn},
-    hir::{
-        NodeArena,
-        dictionary::DictionaryReq,
-        function::{CallableDefinition, FunctionDisplayContext},
-    },
-    module::{FunctionId, ModuleEnv, TraitId, TraitImplId, id::Id},
+    hir::{NodeArena, dictionary::DictionaryReq, function::CallableDefinition},
+    module::{FunctionId, GenericNames, GenericScope, ModuleEnv, TraitId, TraitImplId, id::Id},
     types::{
         effect_polarity::trait_output_effect_polarities,
         effects::{EffType, EffectVar, EffectsInstSubst},
         trait_solver::TraitSolver,
-        r#type::{FnType, Type, TypeInstSubst, TypeKind, TypeVar},
+        r#type::{FnType, Type, TypeDisplayEnv, TypeInstSubst, TypeKind, TypeVar},
         type_inference::{substitution::InstSubst, unify::UnifiedTypeInference},
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
@@ -943,50 +939,32 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
         if self.impl_policy == TraitImplPolicy::Sealed {
             writeln!(f, "#[{SEALED_ATTRIBUTE}]")?;
         }
+        // The trait's variables are named as its definition writes them.
+        let names = GenericNames::of_trait(self);
+        let (ty_var_names, eff_var_names) = (names.ty_var_names([]), names.eff_var_names([]));
+        let type_env = TypeDisplayEnv::new(env, &ty_var_names).with_eff_var_names(&eff_var_names);
         write!(f, "trait {} <", self.name)?;
-        let input_ty_count = self.input_type_count();
         write_with_separator_and_format_fn(
-            0..input_ty_count,
+            &self.input_type_names,
             ", ",
-            |index, f| {
-                write!(
-                    f,
-                    "{} = {}",
-                    self.input_type_names[index as usize],
-                    TypeVar::new(index)
-                )
-            },
+            |name, f| write!(f, "{name}"),
             f,
         )?;
         if self.output_type_count() > 0 {
             write!(f, " ↦ ")?;
             write_with_separator_and_format_fn(
-                0..self.output_type_count(),
+                &self.output_type_names,
                 ", ",
-                |index, f| {
-                    write!(
-                        f,
-                        "{} = {}",
-                        self.output_type_names[index as usize],
-                        TypeVar::new(input_ty_count + index)
-                    )
-                },
+                |name, f| write!(f, "{name}"),
                 f,
             )?;
         }
         if self.output_effect_count() > 0 {
             write!(f, " ! ")?;
             write_with_separator_and_format_fn(
-                0..self.output_effect_count(),
+                &self.output_effect_names,
                 ", ",
-                |index, f| {
-                    write!(
-                        f,
-                        "{} = {}",
-                        self.output_effect_names[index as usize],
-                        EffectVar::new(index)
-                    )
-                },
+                |name, f| write!(f, "{name}"),
                 f,
             )?;
         }
@@ -999,7 +977,7 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
                     format_pub_type_constraint_with_style(
                         constraint,
                         f,
-                        env,
+                        &type_env,
                         TypeConstraintRenderStyle::ParentList,
                     )
                 },
@@ -1014,17 +992,10 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
             write!(f, "\nwhere")?;
             for constraint in &self.constraints {
                 write!(f, "\n    ")?;
-                constraint.fmt_with(f, env)?;
+                constraint.fmt_with(f, &type_env)?;
             }
             writeln!(f, "\n{{")?;
         }
-        let method_effect_params = self
-            .output_effect_names
-            .iter()
-            .copied()
-            .map(|name| (name, Location::new_synthesized()))
-            .collect::<Vec<_>>();
-        let method_display_context = FunctionDisplayContext::new(env, &method_effect_params);
         let mut first = true;
         for (index, (name, def)) in self.methods.iter().enumerate() {
             if first {
@@ -1032,7 +1003,8 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
             } else {
                 writeln!(f)?;
             }
-            def.fmt_with_name_and_display_context(f, *name, "    ", &method_display_context)?;
+            let scope = GenericScope::of_trait_method(self, def);
+            def.fmt_with_name_and_scope(f, *name, "    ", &scope, env)?;
             if self.default_methods[index].is_some() {
                 write!(f, " {{ … }}")?;
             } else {

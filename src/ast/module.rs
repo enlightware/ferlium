@@ -392,15 +392,24 @@ pub enum TraitImplItem {
 #[derive(Debug, Clone)]
 pub struct TraitImpl<P: Phase> {
     pub generic_params: GenericParams,
+    /// The type generics that the header names without declaring them, as it has no generic
+    /// parameters.
+    pub implicit_type_params: P::ImplicitTypeParams,
     pub trait_name: UstrSpan,
     /// Explicit trait inputs and outputs for the implementation header, if any.
     /// When `None`, they are fully inferred from the function signatures.
     pub for_trait: Option<TraitImplFor<P>>,
     pub where_clause: Vec<P::WhereClause>,
     pub where_kind: WhereClauseKind,
+    /// The span of the `where` clause, if one is written.
+    pub where_span: Option<Location>,
     pub associated_consts: Vec<TraitAssociatedConstImpl>,
     pub functions: Vec<ModuleFunction<P>>,
     pub function_sccs: P::FunctionSccs,
+    /// The `impl` keyword.
+    pub keyword_span: Location,
+    /// From `impl` to the end of the header, its `where` clause included.
+    pub header_span: Location,
     pub span: Location,
 }
 

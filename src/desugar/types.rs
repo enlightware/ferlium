@@ -1,6 +1,8 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
+use itertools::Itertools;
+
 use super::*;
 use crate::ast::DMutType;
 use crate::compiler::error::{
@@ -2273,17 +2275,27 @@ impl PTraitImpl {
             env,
             modules_used,
         )?;
+        let implicit_type_params = if self.generic_params.is_empty() {
+            let params = generic_ty_params.iter().sorted_by_key(|(_, var)| **var);
+            params.map(|(name, _)| *name).collect()
+        } else {
+            vec![]
+        };
         Ok((
             DTraitImpl {
                 span: self.span,
                 generic_params: self.generic_params,
+                implicit_type_params,
                 trait_name: self.trait_name,
                 for_trait,
                 where_clause,
                 where_kind: self.where_kind,
+                where_span: self.where_span,
                 associated_consts: self.associated_consts,
                 functions,
                 function_sccs,
+                keyword_span: self.keyword_span,
+                header_span: self.header_span,
             },
             module_nodes,
         ))

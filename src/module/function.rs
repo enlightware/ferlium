@@ -37,13 +37,14 @@ use crate::{
         },
     },
     internal_compilation_error,
-    module::{FunctionDebugInfo, ModuleEnv, ModuleId, id::Id},
+    module::{FunctionDebugInfo, GenericScope, ModuleEnv, ModuleId, id::Id},
     primitive::BufferPrimitive,
     types::{
         effects::EffectVar,
         mutability::MutType,
         trait_solver::EvidencePlan,
         r#type::{FnArgType, Type, TypeVar},
+        type_like::TypeLike,
         type_scheme::PubTypeConstraint,
         typing_env::HeldValue,
     },
@@ -116,10 +117,32 @@ pub struct ModuleFunctionSpans {
 #[derive(Debug, Clone)]
 pub struct WrittenWhereClause {
     pub span: Location,
-    /// The written requirements, numbered as the published signature once it is.
+    /// The written requirements, numbered as what is published once it is.
     pub requirements: Vec<PubTypeConstraint>,
     /// Whether a requirement has a hole, which asks for what is inferred.
     pub has_hole: bool,
+}
+
+impl WrittenWhereClause {
+    /// Whether one of `requirements` has a hole. They are numbered as their source, which
+    /// declares or names `type_count` type generics and `effect_count` effect generics: a hole is
+    /// a variable above them.
+    pub(crate) fn has_hole_in(
+        requirements: &[PubTypeConstraint],
+        type_count: usize,
+        effect_count: usize,
+    ) -> bool {
+        requirements.iter().any(|requirement| {
+            let inner_ty_vars = requirement.inner_ty_vars();
+            let inner_effect_vars = requirement.inner_effect_vars();
+            inner_ty_vars
+                .iter()
+                .any(|var| var.name() as usize >= type_count)
+                || inner_effect_vars
+                    .iter()
+                    .any(|var| var.name() as usize >= effect_count)
+        })
+    }
 }
 
 /// A type as written in an annotation, which inference fills: its holes, and the generics that are
@@ -957,12 +980,16 @@ impl ModuleFunction {
     }
 }
 
-impl FormatWith<ModuleEnv<'_>> for (&ModuleFunction, Ustr) {
+/// The function of this id in the current module, with this name.
+impl FormatWith<ModuleEnv<'_>> for (LocalFunctionId, Ustr) {
     fn fmt_with(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
-        self.0
+        let (id, name) = *self;
+        let function = &env.current.functions[id.as_index()];
+        let scope = GenericScope::of_function(env.current, id);
+        function
             .definition
-            .fmt_with_name_and_module_env(f, self.1, "", env)?;
+            .fmt_with_name_and_scope(f, name, "", &scope, env)?;
         writeln!(f)?;
-        self.0.fmt_code(f, env)
+        function.fmt_code(f, env)
     }
 }

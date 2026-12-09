@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, fmt, hash::Hash, mem, rc::Rc};
+use std::{fmt, hash::Hash, mem, rc::Rc};
 
 use derive_new::new;
 use enum_as_inner::EnumAsInner;
@@ -14,7 +14,7 @@ use crate::{
     FxHashMap,
     containers::b,
     define_id_type,
-    format::{FormatWith, type_variable_index_to_string_latin, write_with_separator_and_format_fn},
+    format::{FormatWith, write_with_separator_and_format_fn},
     hir::{
         ENodeArena, NodeArena,
         dictionary::{DictionaryReq, StaticEvidence},
@@ -23,9 +23,9 @@ use crate::{
         value::LiteralValue,
     },
     module::{
-        Def, DefKind, DefTable, LocalDecl, LocalFunctionId, ModuleEnv, ModuleFunction, ModuleId,
-        PendingImpls, PendingModuleFunction, QualifiedNameEnv, TraitId, Visibility,
-        fmt_ordered_quantifiers, id::Id, unique_generated_name,
+        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecl, LocalFunctionId, ModuleEnv,
+        ModuleFunction, ModuleId, PendingImpls, PendingModuleFunction, QualifiedNameEnv, TraitId,
+        Visibility, WrittenWhereClause, id::Id, unique_generated_name,
     },
     parser::location::Location,
     std::value::{
@@ -33,10 +33,13 @@ use crate::{
         is_value_trait_for_function_type,
     },
     types::{
-        effects::{EffType, EffectVar, format_effect_binding_value},
+        effects::{EffType, EffectVar},
         r#trait::{Trait, TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
         trait_solver::UniformDictionaryKey,
-        r#type::{FnType, Type, TypeKind, TypeVar, fmt_fn_type_with_arg_names},
+        r#type::{
+            FnType, Type, TypeKind, TypeVar, fmt_fn_type_with_arg_names,
+            format_effect_binding_value_with_env,
+        },
         type_inference::substitution::InstSubst,
         type_like::TypeLike,
         type_mapper::SimpleInstantiationMapper,
@@ -518,42 +521,19 @@ pub fn build_capturing_dictionary_value(
         .with_captures(capture_schema, entry_capture_mappings)
 }
 
-/// The written names of an impl's type and effect variables, for diagnostics. A variable that the
-/// source does not name, such as an output that a requirement determines, has none.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ImplGenericNames {
-    pub tys: BTreeMap<TypeVar, Ustr>,
-    pub effs: BTreeMap<EffectVar, Ustr>,
-}
-
-impl ImplGenericNames {
-    /// A name for each of the `count` type variables of the impl: its written one, or else the
-    /// first letter that names no other.
-    pub fn ty_var_names(&self, count: u32) -> FxHashMap<TypeVar, Ustr> {
-        let mut used = self.tys.values().copied().collect::<FxHashSet<_>>();
-        let mut names = self
-            .tys
-            .iter()
-            .map(|(var, name)| (*var, *name))
-            .collect::<FxHashMap<_, _>>();
-        for var in (0..count).map(TypeVar::new) {
-            if names.contains_key(&var) {
-                continue;
-            }
-            let name = (var.name()..)
-                .map(|index| Ustr::from(&type_variable_index_to_string_latin(index)))
-                .find(|name| !used.contains(name))
-                .expect("some letter is free");
-            used.insert(name);
-            names.insert(var, name);
-        }
-        names
-    }
-
-    /// The written name of each effect variable of the impl that has one.
-    pub fn eff_var_names(&self) -> FxHashMap<EffectVar, Ustr> {
-        self.effs.iter().map(|(var, name)| (*var, *name)).collect()
-    }
+/// Where the header of an impl writes what hints add to: its generics and its `where` clause.
+#[derive(Debug, Clone)]
+pub struct ImplHeaderSpans {
+    /// The `impl` keyword.
+    pub keyword: Location,
+    /// The type generics that it declares.
+    pub type_params: Vec<Location>,
+    /// The effect generics that it declares.
+    pub effect_params: Vec<Location>,
+    /// The `where` clause, if one is written.
+    pub where_clause: Option<WrittenWhereClause>,
+    /// From `impl` to the end of the header, its `where` clause included.
+    pub span: Location,
 }
 
 /// An implementation of a trait.
@@ -585,12 +565,24 @@ pub struct TraitImpl {
     pub public: bool,
     /// Location of the source implementation when it comes from Ferlium code.
     pub source_span: Option<Location>,
-    /// The names the source gives to the impl's variables.
+    /// The generics that the source of the impl names, as publication numbers them.
     #[new(default)]
-    pub generic_names: ImplGenericNames,
+    pub generic_names: GenericNames,
+    /// Where its header is written, if it comes from Ferlium code.
+    #[new(default)]
+    pub header: Option<ImplHeaderSpans>,
 }
 
 impl TraitImpl {
+    /// Whether `requirement` is the implementation itself: its trait, of its input types.
+    pub(crate) fn is_head(&self, requirement: &PubTypeConstraint) -> bool {
+        matches!(
+            requirement,
+            PubTypeConstraint::HaveTrait { trait_id, input_tys, .. }
+                if *trait_id == self.trait_id && *input_tys == self.input_tys
+        )
+    }
+
     /// The implementation's type parameters, in the order static evidence lists their arguments:
     /// the type variables of its dictionary type, on which its run-time behaviour can depend.
     pub(crate) fn ty_params(&self) -> Vec<TypeVar> {
@@ -1479,6 +1471,25 @@ impl TraitImpls {
         &self.data[id.as_index()]
     }
 
+    /// The impls that the solver selects by a key: the concrete ones, then the blanket ones.
+    pub(crate) fn selectable(&self) -> impl Iterator<Item = SelectableImpl<'_>> {
+        let concrete = self.concrete_key_to_id.iter();
+        let concrete = concrete.map(|(key, id)| (key.trait_id, &key.input_tys, None, *id));
+        let blanket = self.blanket_key_to_id.iter().flat_map(|(trait_id, impls)| {
+            let impls = impls.iter();
+            impls.map(|(key, id)| (*trait_id, &key.input_tys, Some(key), *id))
+        });
+        concrete
+            .chain(blanket)
+            .map(|(trait_id, input_tys, blanket, id)| SelectableImpl {
+                id,
+                trait_id,
+                input_tys,
+                blanket,
+                imp: self.get_impl_by_local_id(id),
+            })
+    }
+
     pub fn get_key_by_local_id(&self, id: LocalImplId) -> Option<TraitKey> {
         self.concrete_key_to_id
             .iter()
@@ -1519,41 +1530,17 @@ impl TraitImpls {
         env: &ModuleEnv<'_>,
         filter: impl Fn(TraitId, LocalImplId) -> DisplayFilter,
     ) -> fmt::Result {
-        for (key, id) in self.concrete_key_to_id.iter() {
-            let imp = self.get_impl_by_local_id(*id);
-            let level = filter(key.trait_id, *id);
+        for selectable in self.selectable() {
+            let level = filter(selectable.trait_id, selectable.id);
             if level == DisplayFilter::Hide {
                 continue;
             }
-            let subst =
-                format_concrete_impl_header(key, &imp.output_tys, &imp.output_effs, f, env)?;
-            write!(f, " (#{id})")?;
-            if level == DisplayFilter::MethodDefinitions {
-                format_impl_fns(key.trait_id, subst, imp, false, f, env)?;
-            } else if level == DisplayFilter::MethodCode {
-                format_impl_fns(key.trait_id, subst, imp, true, f, env)?;
+            selectable.format_header(f, env)?;
+            write!(f, " (#{})", selectable.id)?;
+            if level != DisplayFilter::ImplSignature {
+                selectable.format_methods(level == DisplayFilter::MethodCode, f, env)?;
             }
             writeln!(f)?;
-        }
-        for (trait_id, impls) in self.blanket_key_to_id.iter() {
-            for (sub_key, id) in impls {
-                let level = filter(*trait_id, *id);
-                if level == DisplayFilter::Hide {
-                    continue;
-                }
-                let imp = self.get_impl_by_local_id(*id);
-                let key = BlanketTraitImplKey::new(*trait_id, sub_key.clone());
-                format_blanket_impl_header(&key, &imp.output_tys, &imp.output_effs, f, env)?;
-                write!(f, " (#{id})")?;
-                // For blanket impls, the function types already use the correct type variables,
-                // so we don't need to apply any substitution.
-                if level == DisplayFilter::MethodDefinitions {
-                    format_impl_fns(key.trait_id, InstSubst::default(), imp, false, f, env)?;
-                } else if level == DisplayFilter::MethodCode {
-                    format_impl_fns(key.trait_id, InstSubst::default(), imp, true, f, env)?;
-                }
-                writeln!(f)?;
-            }
         }
         Ok(())
     }
@@ -1614,197 +1601,156 @@ where
     }
 }
 
-pub fn format_concrete_impl(
-    key: &ConcreteTraitImplKey,
-    imp: &TraitImpl,
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
-    let subst = format_concrete_impl_header(key, &imp.output_tys, &imp.output_effs, f, env)?;
-    format_impl_fns(key.trait_id, subst, imp, false, f, env)
-}
-
-pub fn format_blanket_impl(
-    key: &BlanketTraitImplKey,
-    imp: &TraitImpl,
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
-    format_blanket_impl_header(key, &imp.output_tys, &imp.output_effs, f, env)?;
-    // For blanket impls, the function types already use the correct type variables,
-    // so we don't need to apply any substitution.
-    format_impl_fns(key.trait_id, InstSubst::default(), imp, false, f, env)
-}
-
+/// Writes the header of the impl `imp`, which the solver selects by `key`.
 pub fn format_impl_header_by_key(
     f: &mut fmt::Formatter,
     key: &TraitKey,
     imp: &TraitImpl,
     env: &ModuleEnv,
-) -> Result<InstSubst, fmt::Error> {
-    use TraitKey::*;
-    match key {
-        Concrete(key) => {
-            format_concrete_impl_header(key, &imp.output_tys, &imp.output_effs, f, env)
+) -> fmt::Result {
+    let header = ImplHeader {
+        trait_id: key.trait_id(),
+        input_tys: key.input_tys(),
+        output_tys: &imp.output_tys,
+        output_effs: &imp.output_effs,
+        scope: GenericScope::of_impl(imp, key.as_blanket().map(|key| &key.sub_key)),
+    };
+    header.fmt_with(f, env)
+}
+
+/// An impl that the solver selects by a key.
+pub(crate) struct SelectableImpl<'a> {
+    pub(crate) id: LocalImplId,
+    pub(crate) trait_id: TraitId,
+    pub(crate) input_tys: &'a [Type],
+    /// Its key, if it is a blanket impl.
+    pub(crate) blanket: Option<&'a BlanketTraitImplSubKey>,
+    pub(crate) imp: &'a TraitImpl,
+}
+
+impl<'a> SelectableImpl<'a> {
+    /// The generics that the impl sees, and its requirements.
+    pub(crate) fn generic_scope(&self) -> GenericScope<'a> {
+        GenericScope::of_impl(self.imp, self.blanket)
+    }
+
+    /// Writes the header of the impl.
+    fn format_header(&self, f: &mut fmt::Formatter, env: &ModuleEnv<'_>) -> fmt::Result {
+        let header = ImplHeader {
+            trait_id: self.trait_id,
+            input_tys: self.input_tys,
+            output_tys: &self.imp.output_tys,
+            output_effs: &self.imp.output_effs,
+            scope: self.generic_scope(),
+        };
+        header.fmt_with(f, env)
+    }
+
+    /// Writes the methods of the impl, in its generics: a method that the impl defines has none
+    /// of its own, nor requirements.
+    fn format_methods(
+        &self,
+        show_code: bool,
+        f: &mut fmt::Formatter,
+        env: &ModuleEnv<'_>,
+    ) -> fmt::Result {
+        let imp = self.imp;
+        let trait_def = env.trait_def(self.trait_id);
+        let scope = self.generic_scope();
+        let type_env = scope.type_display_env(env);
+        // A concrete impl may share a method with others: a function generic over the parameters
+        // of the trait, which the impl applies to its own.
+        let shared = trait_def.param_subst_for(self.input_tys, &imp.output_tys, &imp.output_effs);
+        writeln!(f, " {{")?;
+        for ((name, _), id) in trait_def.methods.iter().zip(&imp.methods) {
+            let function = env.current.get_function_by_id(*id).unwrap();
+            let def = &function.definition;
+            let ty = match self.blanket {
+                Some(_) => def.ty_scheme.ty.clone(),
+                None => def.ty_scheme.ty.instantiate_simple(&shared),
+            };
+            write!(f, "    fn {name}")?;
+            fmt_fn_type_with_arg_names(&ty, &def.arg_names, f, &type_env)?;
+            writeln!(f, " (#{id})")?;
+            if show_code {
+                function.fmt_code_ind(f, env, 2, 1)?;
+            }
         }
-        Blanket(key) => format_blanket_impl_header(key, &imp.output_tys, &imp.output_effs, f, env),
+        writeln!(f, "}}")
     }
 }
 
-pub fn format_blanket_impl_header(
-    key: &BlanketTraitImplKey,
-    output_tys: &[Type],
-    output_effs: &[EffType],
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> Result<InstSubst, fmt::Error> {
-    let subst = format_impl_header_expanded(
-        key.trait_id,
-        key.sub_key.ty_var_count,
-        &key.sub_key.input_tys,
-        output_tys,
-        output_effs,
-        f,
-        env,
-    )?;
-    let constraints = &key.sub_key.constraints;
-    if !constraints.is_empty() {
-        write!(f, " where ")?;
-        format_constraints_consolidated(constraints, f, env)?;
-    }
-    Ok(subst)
+/// The header of an impl of the trait `trait_id` for `input_tys`, which gives the outputs
+/// `output_tys` and `output_effs`, shown with the generics and the requirements of `scope`, its
+/// own.
+pub(crate) struct ImplHeader<'a> {
+    pub(crate) trait_id: TraitId,
+    pub(crate) input_tys: &'a [Type],
+    pub(crate) output_tys: &'a [Type],
+    pub(crate) output_effs: &'a [EffType],
+    pub(crate) scope: GenericScope<'a>,
 }
 
-pub fn format_concrete_impl_header(
-    key: &ConcreteTraitImplKey,
-    output_tys: &[Type],
-    output_effs: &[EffType],
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> Result<InstSubst, fmt::Error> {
-    format_impl_header_expanded(
-        key.trait_id,
-        0,
-        &key.input_tys,
-        output_tys,
-        output_effs,
-        f,
-        env,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn format_impl_header_expanded(
-    trait_id: TraitId,
-    ty_var_count: u32,
-    input_tys: &[Type],
-    output_tys: &[Type],
-    output_effs: &[EffType],
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> Result<InstSubst, fmt::Error> {
-    let trait_def = env.trait_def(trait_id);
-    write!(f, "impl")?;
-    if ty_var_count > 0 {
-        fmt_ordered_quantifiers(f, ty_var_count)?;
-    }
-    if input_tys.len() == 1 && output_tys.is_empty() && output_effs.is_empty() {
-        write!(
-            f,
-            " {} for {}",
-            trait_def.name,
-            input_tys[0].format_with(env)
-        )?;
-    } else {
-        write!(f, " {} for <", trait_def.name)?;
-        write_with_separator_and_format_fn(
-            input_tys.iter().zip(trait_def.input_type_names.iter()),
-            ", ",
-            |(ty, name), f| write!(f, "{} = {}", name, ty.format_with(env)),
-            f,
-        )?;
-        if !output_tys.is_empty() {
-            write!(f, " |-> ")?;
+impl FormatWith<ModuleEnv<'_>> for ImplHeader<'_> {
+    fn fmt_with(&self, f: &mut fmt::Formatter<'_>, env: &ModuleEnv<'_>) -> fmt::Result {
+        let Self {
+            trait_id,
+            input_tys,
+            output_tys,
+            output_effs,
+            scope,
+        } = self;
+        let trait_def = env.trait_def(*trait_id);
+        let type_env = scope.type_display_env(env);
+        write!(f, "impl")?;
+        if let Some(generic_params) = scope.own_generic_param_list() {
+            write!(f, "{generic_params}")?;
+        }
+        if input_tys.len() == 1 && output_tys.is_empty() && output_effs.is_empty() {
+            write!(
+                f,
+                " {} for {}",
+                trait_def.name,
+                input_tys[0].format_with(&type_env)
+            )?;
+        } else {
+            write!(f, " {} for <", trait_def.name)?;
             write_with_separator_and_format_fn(
-                output_tys.iter().zip(trait_def.output_type_names.iter()),
+                input_tys.iter().zip(trait_def.input_type_names.iter()),
                 ", ",
-                |(ty, name), f| write!(f, "{} = {}", name, ty.format_with(env)),
+                |(ty, name), f| write!(f, "{} = {}", name, ty.format_with(&type_env)),
                 f,
             )?;
+            if !output_tys.is_empty() {
+                write!(f, " |-> ")?;
+                write_with_separator_and_format_fn(
+                    output_tys.iter().zip(trait_def.output_type_names.iter()),
+                    ", ",
+                    |(ty, name), f| write!(f, "{} = {}", name, ty.format_with(&type_env)),
+                    f,
+                )?;
+            }
+            if !output_effs.is_empty() {
+                write!(f, " ! ")?;
+                write_with_separator_and_format_fn(
+                    output_effs.iter().zip(trait_def.output_effect_names.iter()),
+                    ", ",
+                    |(eff, name), f| {
+                        write!(f, "{name} = ")?;
+                        format_effect_binding_value_with_env(eff, f, &type_env)
+                    },
+                    f,
+                )?;
+            }
+            write!(f, ">")?;
         }
-        if !output_effs.is_empty() {
-            write!(f, " ! ")?;
-            write_with_separator_and_format_fn(
-                output_effs.iter().zip(trait_def.output_effect_names.iter()),
-                ", ",
-                |(eff, name), f| {
-                    write!(f, "{name} = ")?;
-                    format_effect_binding_value(eff, f)
-                },
-                f,
-            )?;
+        let requirements = scope.own_requirements();
+        if !requirements.is_empty() {
+            write!(f, " where ")?;
+            format_constraints_consolidated(requirements, f, &type_env)?;
         }
-        write!(f, ">")?;
+        Ok(())
     }
-    let mut subst = InstSubst::default();
-    for (i, ty) in input_tys.iter().enumerate() {
-        subst.0.insert(TypeVar::new(i as u32), *ty);
-    }
-    for (i, ty) in output_tys.iter().enumerate() {
-        subst
-            .0
-            .insert(TypeVar::new(i as u32 + input_tys.len() as u32), *ty);
-    }
-    for (i, eff) in output_effs.iter().enumerate() {
-        subst.1.insert(EffectVar::new(i as u32), eff.clone());
-    }
-    Ok(subst)
-}
-
-fn format_impl_fns(
-    trait_id: TraitId,
-    subst: InstSubst,
-    imp: &TraitImpl,
-    show_code: bool,
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
-    let trait_def = env.trait_def(trait_id);
-    writeln!(f, " {{")?;
-    let impl_functions = imp.methods.iter().map(|&id| {
-        let function = env.current.get_function_by_id(id).unwrap();
-        (function, id)
-    });
-    for ((name, _), (function, id)) in trait_def.methods.iter().zip(impl_functions) {
-        format_impl_fn(*name, function, id, &subst, show_code, f, env)?;
-    }
-    writeln!(f, "}}")
-}
-
-fn format_impl_fn(
-    name: Ustr,
-    function: &ModuleFunction,
-    id: LocalFunctionId,
-    subst: &InstSubst,
-    show_code: bool,
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
-    let def = &function.definition;
-    let ty = def.ty_scheme.ty.instantiate_simple(subst);
-    write!(f, "    fn {name}")?;
-    fmt_fn_type_with_arg_names(&ty, &def.arg_names, f, env)?;
-    if def.ty_scheme.constraints.is_empty() {
-        writeln!(f, " (#{id})")?;
-    } else {
-        write!(f, " where ")?;
-        format_constraints_consolidated(&def.ty_scheme.constraints, f, env)?;
-        writeln!(f, " (#{id})")?;
-    }
-    if show_code {
-        function.fmt_code_ind(f, env, 2, 1)?;
-    }
-    Ok(())
 }
 
 /// Positional native registrations may omit trailing defaulted methods.

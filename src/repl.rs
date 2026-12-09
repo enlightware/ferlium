@@ -128,14 +128,14 @@ pub fn function_text(
                 format!("Function name {function} not found in module {module_name}.")
             })?,
     };
-    let function = module
+    module
         .get_function_by_id(fn_id)
         .ok_or_else(|| format!("Function id {fn_id} not found in module {module_name}."))?;
     let name = module
         .get_function_name_by_id(fn_id)
         .unwrap_or_else(|| ustr("<anonymous function>"));
     let env = session.modules().env_for(module);
-    Ok((function, name).format_with(&env).to_string())
+    Ok((fn_id, name).format_with(&env).to_string())
 }
 
 /// List the compiled submissions, using the same statistics in either frontend.

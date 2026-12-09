@@ -812,38 +812,42 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         env: &TypeDisplayEnv<'_, '_>,
         mode: TypeSchemeConstraintRenderMode,
     ) -> fmt::Result {
-        let constraints = match mode {
-            TypeSchemeConstraintRenderMode::Full => {
-                DisplayConstraints::new(shown_in_full(&self.constraints))
-            }
-            TypeSchemeConstraintRenderMode::Light => {
-                DisplayConstraints::new(shown_constraints(&self.constraints, env.module_env, mode))
-            }
-        };
-        if constraints.is_empty() {
-            return Ok(());
-        }
-        write!(f, "where ")?;
-        constraints.format(f, env)
+        format_requirements_with_mode(f, &self.constraints, env, mode)
     }
+}
 
-    pub(crate) fn display_constraints_with_type_env<'a, 'm>(
-        &'a self,
-        env: &'a TypeDisplayEnv<'a, 'm>,
-    ) -> DisplayConstraintsWithTypeEnv<'a, 'm, Ty> {
-        self.display_constraints_with_mode(env, TypeSchemeConstraintRenderMode::Full)
-    }
-
-    pub(crate) fn display_constraints_with_mode<'a, 'm>(
-        &'a self,
-        env: &'a TypeDisplayEnv<'a, 'm>,
-        mode: TypeSchemeConstraintRenderMode,
-    ) -> DisplayConstraintsWithTypeEnv<'a, 'm, Ty> {
-        DisplayConstraintsWithTypeEnv {
-            value: self,
-            env,
-            mode,
+/// Formats `requirements` as a `where` clause, nothing if `mode` shows none of them.
+pub(crate) fn format_requirements_with_mode(
+    f: &mut fmt::Formatter,
+    requirements: &[PubTypeConstraint],
+    env: &TypeDisplayEnv<'_, '_>,
+    mode: TypeSchemeConstraintRenderMode,
+) -> fmt::Result {
+    let constraints = match mode {
+        TypeSchemeConstraintRenderMode::Full => {
+            DisplayConstraints::new(shown_in_full(requirements))
         }
+        TypeSchemeConstraintRenderMode::Light => {
+            DisplayConstraints::new(shown_constraints(requirements, env.module_env, mode))
+        }
+    };
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    write!(f, "where ")?;
+    constraints.format(f, env)
+}
+
+/// Shows `requirements` as a `where` clause, nothing if `mode` shows none of them.
+pub(crate) fn display_requirements_with_mode<'a, 'm>(
+    requirements: &'a [PubTypeConstraint],
+    env: &'a TypeDisplayEnv<'a, 'm>,
+    mode: TypeSchemeConstraintRenderMode,
+) -> DisplayConstraintsWithTypeEnv<'a, 'm> {
+    DisplayConstraintsWithTypeEnv {
+        requirements,
+        env,
+        mode,
     }
 }
 
@@ -864,7 +868,7 @@ where
         if has_constraints {
             write!(f, " ")?;
             write!(f, "where ")?;
-            format_constraints_consolidated_with_env(&self.constraints, f, &type_env)?;
+            format_constraints_consolidated(&self.constraints, f, &type_env)?;
         }
         Ok(())
     }
@@ -986,15 +990,7 @@ where
     write!(f, ">")
 }
 
-pub(crate) fn format_constraints_consolidated(
-    constraints: &[PubTypeConstraint],
-    f: &mut fmt::Formatter,
-    env: &ModuleEnv<'_>,
-) -> fmt::Result {
-    format_constraints_consolidated_with_env(constraints, f, env)
-}
-
-fn format_constraints_consolidated_with_env<Env>(
+pub(crate) fn format_constraints_consolidated<Env>(
     constraints: &[PubTypeConstraint],
     f: &mut fmt::Formatter,
     env: &Env,
@@ -1006,16 +1002,15 @@ where
     DisplayConstraints::new(shown_in_full(constraints)).format(f, env)
 }
 
-pub(crate) struct DisplayConstraintsWithTypeEnv<'a, 'm, T: TypeLike> {
-    value: &'a TypeScheme<T>,
+pub(crate) struct DisplayConstraintsWithTypeEnv<'a, 'm> {
+    requirements: &'a [PubTypeConstraint],
     env: &'a TypeDisplayEnv<'a, 'm>,
     mode: TypeSchemeConstraintRenderMode,
 }
 
-impl<Ty: TypeLike> fmt::Display for DisplayConstraintsWithTypeEnv<'_, '_, Ty> {
+impl fmt::Display for DisplayConstraintsWithTypeEnv<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.value
-            .format_constraints_with_mode(f, self.env, self.mode)
+        format_requirements_with_mode(f, self.requirements, self.env, self.mode)
     }
 }
 

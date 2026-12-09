@@ -129,8 +129,9 @@ ParentConstraintList: Vec<TypeConstraint> = {
 }
 
 TraitImpl: TraitImpl = {
-    <l:@L> "impl" <generic_params:GenericParams?> <trait_name:Sp<UIdentifier>> <where_clause:RequirementClause?> "{" <items:TraitImplItem*> "}" <r:@R> => {
-        let where_clause = where_clause.unwrap_or((vec![], WhereClauseKind::Partial));
+    <l:@L> "impl" <kr:@R> <generic_params:GenericParams?> <trait_name:Sp<UIdentifier>> <hr:@R> <where_clause:Sp<RequirementClause>?> "{" <items:TraitImplItem*> "}" <r:@R> => {
+        let where_span = where_clause.as_ref().map(|clause| clause.1);
+        let where_clause = where_clause.map_or((vec![], WhereClauseKind::Partial), |clause| clause.0);
         let mut associated_consts = Vec::new();
         let mut functions = Vec::new();
         for item in items {
@@ -141,18 +142,23 @@ TraitImpl: TraitImpl = {
         }
         TraitImpl {
             generic_params: generic_params.unwrap_or_default(),
+            implicit_type_params: (),
             trait_name,
             for_trait: None,
             where_clause: where_clause.0,
             where_kind: where_clause.1,
+            where_span,
             associated_consts,
             functions,
             function_sccs: (),
+            keyword_span: span(l, kr, source_id),
+            header_span: span(l, where_span.map_or(hr, |span| span.end_usize()), source_id),
             span: span(l, r, source_id),
         }
     },
-    <l:@L> "impl" <generic_params:GenericParams?> <trait_name:Sp<UIdentifier>> "for" <for_trait:TraitImplForHeader> <where_clause:RequirementClause?> "{" <items:TraitImplItem*> "}" <r:@R> => {
-        let where_clause = where_clause.unwrap_or((vec![], WhereClauseKind::Partial));
+    <l:@L> "impl" <kr:@R> <generic_params:GenericParams?> <trait_name:Sp<UIdentifier>> "for" <for_trait:TraitImplForHeader> <hr:@R> <where_clause:Sp<RequirementClause>?> "{" <items:TraitImplItem*> "}" <r:@R> => {
+        let where_span = where_clause.as_ref().map(|clause| clause.1);
+        let where_clause = where_clause.map_or((vec![], WhereClauseKind::Partial), |clause| clause.0);
         let mut associated_consts = Vec::new();
         let mut functions = Vec::new();
         for item in items {
@@ -163,13 +169,17 @@ TraitImpl: TraitImpl = {
         }
         TraitImpl {
             generic_params: generic_params.unwrap_or_default(),
+            implicit_type_params: (),
             trait_name,
             for_trait: Some(for_trait),
             where_clause: where_clause.0,
             where_kind: where_clause.1,
+            where_span,
             associated_consts,
             functions,
             function_sccs: (),
+            keyword_span: span(l, kr, source_id),
+            header_span: span(l, where_span.map_or(hr, |span| span.end_usize()), source_id),
             span: span(l, r, source_id),
         }
     },

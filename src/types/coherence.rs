@@ -10,8 +10,8 @@ use crate::{
     compiler::error::{ImplEffectRestriction, InternalCompilationError, InternalTraitImplHeader},
     internal_compilation_error,
     module::{
-        BlanketTraitImplKey, BlanketTraitImplSubKey, ConcreteTraitImplKey, ImplGenericNames,
-        Module, ModuleEnv, ModuleId, TraitId, TraitImpl, TraitKey,
+        BlanketTraitImplKey, BlanketTraitImplSubKey, ConcreteTraitImplKey, GenericNames, Module,
+        ModuleEnv, ModuleId, TraitId, TraitImpl, TraitKey,
     },
     std::{
         STD_MODULE_ID,
@@ -295,7 +295,7 @@ pub(crate) fn check_trait_impl(
     ty_var_count: u32,
     eff_var_count: u32,
     constraints: &[PubTypeConstraint],
-    generic_names: &ImplGenericNames,
+    generic_names: &GenericNames,
     span: Location,
 ) -> Result<(), InternalCompilationError> {
     let env = ModuleEnv::new(current, others);
@@ -1104,15 +1104,19 @@ fn existing_impl_header(
         TraitKey::Concrete(key) => InternalTraitImplHeader {
             input_tys: key.input_tys.clone(),
             output_tys: imp.output_tys.clone(),
+            output_effs: imp.output_effs.clone(),
             ty_var_count: 0,
+            eff_var_count: 0,
             constraints: Vec::new(),
-            generic_names: ImplGenericNames::default(),
+            generic_names: GenericNames::default(),
             module_id,
         },
         TraitKey::Blanket(key) => InternalTraitImplHeader {
             input_tys: key.sub_key.input_tys.clone(),
             output_tys: imp.output_tys.clone(),
+            output_effs: imp.output_effs.clone(),
             ty_var_count: key.sub_key.ty_var_count,
+            eff_var_count: key.sub_key.eff_var_count,
             constraints: key.sub_key.constraints.clone(),
             generic_names: imp.generic_names.clone(),
             module_id,

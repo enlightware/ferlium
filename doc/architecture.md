@@ -54,7 +54,7 @@ lowering with native pointers and runtime wrappers.
   operations, terminators, values, verification, rewriting passes, and the MIR reference
   interpreter.
 - `emit_mir.rs`: final-HIR-to-MIR lowering.
-- `module/`: module identity, paths, imports, module environments, function metadata, trait impl metadata, and symbol lookup.
+- `module/`: module identity, paths, imports, module environments, function metadata, trait impl metadata, generic scopes, and symbol lookup.
 - `std/`: Rust-backed standard library modules and bundled Ferlium prelude source; API design decisions are in `doc/std.md`.
 - `ide/`: IDE-facing compiler wrapper, annotations, diagnostics, execution result shaping, signatures, and source index helpers.
 - Top-level helpers: small shared utilities such as `containers.rs`, `format.rs`, `graph.rs`, `assert.rs`, and `sync.rs`.

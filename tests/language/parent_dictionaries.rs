@@ -94,7 +94,7 @@ fn an_impl_reads_implied_requirements_from_its_prerequisites() {
         .format_with(&compiler_session.modules())
         .to_string();
     assert!(
-        rendered.contains("impl<A> Twice for W<A> where A: Real"),
+        rendered.contains("impl<T> Twice for W<T> where T: Real"),
         "the impl requires what it writes:\n{rendered}"
     );
     assert_val_eq!(
