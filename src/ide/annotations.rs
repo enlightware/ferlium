@@ -158,7 +158,8 @@ pub(super) fn display_annotations(
             Some(spans) => spans,
             None => continue,
         };
-        if spans.span.source_id != source_id {
+        // A lambda's head has no place for types: its type shows where it is held.
+        if spans.span.source_id != source_id || spans.is_lambda() {
             continue;
         }
         let mut hints = Vec::new();

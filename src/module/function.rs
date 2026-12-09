@@ -113,6 +113,13 @@ pub struct ModuleFunctionSpans {
     pub span: Location,
 }
 
+impl ModuleFunctionSpans {
+    /// Whether these are the spans of a lambda, which has no name, and whose head writes no type.
+    pub fn is_lambda(&self) -> bool {
+        self.name.is_synthesized()
+    }
+}
+
 /// A `where` clause as written.
 #[derive(Debug, Clone)]
 pub struct WrittenWhereClause {

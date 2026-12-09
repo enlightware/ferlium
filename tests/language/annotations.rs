@@ -383,12 +383,13 @@ fn ide_annotations_skip_synthesized_function_signature_spans() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn lambda_ide_annotations_do_not_show_internal_function_names() {
+    // A lambda's head has no place for types: its type shows where it is held.
     let src = "let f = |x| x + 1; f(1)";
     let mut compiler = compile_source(src);
     let annotated = annotated_ide_source(&mut compiler, src);
     assert!(
-        annotated.contains("|x: int| -> int x + 1"),
-        "expected lambda signature annotations, got: {annotated}"
+        annotated.contains("let f: (int) -> int = |x| x + 1"),
+        "expected the type of the lambda on its let, got: {annotated}"
     );
     assert!(
         !annotated.contains("<lambda>") && !annotated.contains("$lambda"),
@@ -868,7 +869,7 @@ fn annotations_of_the_members_of_a_subscript_are_given_once() {
         ),
         (
             "subscript head(xs: &access [int]) -> int { ref mut { let f = |x| x + 1; xs[f(-1)] } }",
-            "subscript head(xs: &access [int]) -> int ! fallible { ref mut { let f: (int) -> int = |x: int| -> int x + 1; xs[f(-1)] } }",
+            "subscript head(xs: &access [int]) -> int ! fallible { ref mut { let f: (int) -> int = |x| x + 1; xs[f(-1)] } }",
         ),
         (
             "subscript head(xs: &access _) -> int { ref mut { xs[0] } }",
@@ -942,7 +943,7 @@ fn annotations_do_not_repeat_a_written_type() {
         // An effect left unwritten that is none.
         (
             "fn f() -> int { let g: (int) -> int = |x| x + 1; g(1) }",
-            "fn f() -> int { let g: (int) -> int = |x: int| -> int x + 1; g(1) }",
+            "fn f() -> int { let g: (int) -> int = |x| x + 1; g(1) }",
         ),
         // Holes.
         (
@@ -993,7 +994,7 @@ fn annotations_do_not_repeat_a_written_type() {
         // Also in a lambda, in which the generics of its function are in scope.
         (
             "trait C<A, B> { fn m(a: A, b: B) -> A; } impl C for <[T], [U]> { fn m(a: [T], b) -> [T] { let g = || { let h = || { let y: [U] = a; () }; h() }; g(); a } }",
-            "(a: [T], b: [T]) -> [T] { let g: () -> () = || -> () { let h: () -> () = || -> () { let y: [U] ⇨ [T] = a; () }; h() }; g(); a }",
+            "(a: [T], b: [T]) -> [T] { let g: () -> () = || { let h: () -> () = || { let y: [U] ⇨ [T] = a; () }; h() }; g(); a }",
         ),
         // A local whose initializer diverges holds no value, so it fills nothing.
         (
@@ -1131,19 +1132,19 @@ fn annotations_do_not_repeat_a_written_where_clause() {
     }
 }
 
-/// A lambda has no generics nor requirements of its own: it shows those of its function by their
-/// names, and repeats none.
+/// A lambda has no generics nor requirements of its own, and its head no place for types: its type
+/// shows where it is held, with the generics of its function by their names.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn annotations_of_a_lambda_show_no_generics_nor_requirements() {
     for (src, expected) in [
         (
             "fn f<T>(x: T) -> T where T: Num { let h = |y| y * x; h(x) }",
-            "fn f<T>(x: T) -> T where T: Num ⇨ where T: Num + Value { let h: (T) -> T = |y: T| -> T y * x; h(x) }",
+            "fn f<T>(x: T) -> T where T: Num ⇨ where T: Num + Value { let h: (T) -> T = |y| y * x; h(x) }",
         ),
         (
             "fn f(a) { let g = |x| { let h = |y| y; h(x) }; g(a) }",
-            "fn f<A>(a: A) -> A where A: Value { let g: (A) -> A = |x: A| -> A { let h: (A) -> A = |y: A| -> A y; h(x) }; g(a) }",
+            "fn f<A>(a: A) -> A where A: Value { let g: (A) -> A = |x| { let h: (A) -> A = |y| y; h(x) }; g(a) }",
         ),
     ] {
         let mut compiler = compile_source(src);
@@ -1166,7 +1167,7 @@ fn annotations_of_an_impl_show_its_generics_and_requirements_on_its_header() {
         (
             c,
             "impl<T> C for [T] { fn m(a: [T]) { let g = || a; g() } fn n(a) { m(a) } }",
-            "impl<T> C for [T] where [T]: Value { fn m(a: [T]) -> [T] { let g: () -> [T] = || -> [T] a; g() } fn n(a: [T]) -> [T] { m(a) } }",
+            "impl<T> C for [T] where [T]: Value { fn m(a: [T]) -> [T] { let g: () -> [T] = || a; g() } fn n(a: [T]) -> [T] { m(a) } }",
         ),
         // Generics that the header names without declaring them.
         (
@@ -1334,15 +1335,15 @@ fn ide_annotations_hint_a_header_once_and_right_after_it() {
         // An argument that a lambda captures.
         (
             "fn m(a) { let g = || a; g() }",
-            "fn m<A>(a: A) -> A where A: Value { let g: () -> A = || -> A a; g() }",
+            "fn m<A>(a: A) -> A where A: Value { let g: () -> A = || a; g() }",
         ),
         (
             "fn m() { let mut x = 1; let g = || x; g() }",
-            "fn m<A>() -> A where A: Num + Value { let mut x: A = 1; let g: () -> A = || -> A x; g() }",
+            "fn m<A>() -> A where A: Num + Value { let mut x: A = 1; let g: () -> A = || x; g() }",
         ),
         (
             "fn f(xs: &mut [int]) -> int { let g = |i| { let j = xs[i]; i }; g(0) }",
-            "fn f(xs: &mut [int]) -> int ! fallible { let g: (int) -> int ! fallible = |i: int| -> int ! fallible { let j: int = xs[i]; i }; g(0) }",
+            "fn f(xs: &mut [int]) -> int ! fallible { let g: (int) -> int ! fallible = |i| { let j: int = xs[i]; i }; g(0) }",
         ),
         // A comment after the header.
         (
