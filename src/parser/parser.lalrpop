@@ -266,7 +266,9 @@ UseTree: UseTree = {
 }
 
 Function: ModuleFunction = {
-    <doc:DOC_COMMENT*> <attributes:(Attribute)*> <visibility:Visibility> <l:@L> "fn" <name:Sp<UIdentifier>> <generic_params:GenericParams?> <al:@L> "(" <args:ModuleFunctionArgs> ")" <ret:SpFnRet<"P">?> <ar:@R> <where_clause:Sp<RequirementClause>?> <body:Es<Block>> <r:@R> => {
+    <doc:DOC_COMMENT*> <attributes:(Attribute)*> <visibility:Visibility> <l:@L> "fn" <name:Sp<UIdentifier>> <generic_params:GenericParams?> <al:@L> "(" <args:ModuleFunctionArgs> ")" <pr:@R> <ret:SpFnRet<"P">?> <ar:@R> <where_clause:Sp<RequirementClause>?> <body:Es<Block>> <r:@R> => {
+        // After an empty optional, a location is that of the next token, past any comment.
+        let ar = if ret.is_some() { ar } else { pr };
         let where_span = where_clause.as_ref().map(|clause| clause.1);
         let where_clause = where_clause.map_or((vec![], WhereClauseKind::Partial), |clause| clause.0);
         ModuleFunction::new(
@@ -288,7 +290,9 @@ Function: ModuleFunction = {
 }
 
 SubscriptDefinition: SubscriptDefinition = {
-    <doc:DOC_COMMENT*> <visibility:Visibility> <l:@L> "subscript" <header:SubscriptHeader> <al:@L> "(" <args:SubscriptArgs> ")" <ret:SpFnRet<"P">?> <ar:@R> <where_clause:Sp<RequirementClause>?> "{" <members:SubscriptMember*> "}" <r:@R> => {
+    <doc:DOC_COMMENT*> <visibility:Visibility> <l:@L> "subscript" <header:SubscriptHeader> <al:@L> "(" <args:SubscriptArgs> ")" <pr:@R> <ret:SpFnRet<"P">?> <ar:@R> <where_clause:Sp<RequirementClause>?> "{" <members:SubscriptMember*> "}" <r:@R> => {
+        // After an empty optional, a location is that of the next token, past any comment.
+        let ar = if ret.is_some() { ar } else { pr };
         let where_span = where_clause.as_ref().map(|clause| clause.1);
         let where_clause = where_clause.map_or((vec![], WhereClauseKind::Partial), |clause| clause.0);
         SubscriptDefinition {
@@ -344,7 +348,9 @@ SubscriptMember: SubscriptMember<crate::ast::Parsed> = {
 }
 
 TraitMethod: TraitMethod = {
-    <doc:DOC_COMMENT*> <l:@L> "fn" <name:Sp<UIdentifier>> <al:@L> "(" <args:TraitMethodArgs> ")" <ret:SpFnRet<"">?> <effects:FnEffectsAnnotation?> <ar:@R> <body:TraitMethodBody> <r:@R> =>
+    <doc:DOC_COMMENT*> <l:@L> "fn" <name:Sp<UIdentifier>> <al:@L> "(" <args:TraitMethodArgs> ")" <pr:@R> <ret:SpFnRet<"">?> <effects:FnEffectsAnnotation?> <ar:@R> <body:TraitMethodBody> <r:@R> => {
+        // After an empty optional, a location is that of the next token, past any comment.
+        let ar = if ret.is_some() || effects.is_some() { ar } else { pr };
         TraitMethod {
             name,
             args,
@@ -354,7 +360,8 @@ TraitMethod: TraitMethod = {
             body,
             span: span(l, r, source_id),
             doc: parse_doc_comments(doc),
-        },
+        }
+    },
 }
 
 TraitMethodBody: Option<PExprId> = {

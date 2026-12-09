@@ -1324,3 +1324,33 @@ fn annotations_show_effects_beside_a_written_generic_return_type() {
         assert!(annotated.starts_with(expected), "{annotated}");
     }
 }
+
+/// A local that stands for an argument is hinted by the signature, and the hints of a header come
+/// right after it, before anything that follows it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ide_annotations_hint_a_header_once_and_right_after_it() {
+    for (src, expected) in [
+        // An argument that a lambda captures.
+        (
+            "fn m(a) { let g = || a; g() }",
+            "fn m<A>(a: A) -> A where A: Value { let g: () -> A = || -> A a; g() }",
+        ),
+        (
+            "fn m() { let mut x = 1; let g = || x; g() }",
+            "fn m<A>() -> A where A: Num + Value { let mut x: A = 1; let g: () -> A = || -> A x; g() }",
+        ),
+        (
+            "fn f(xs: &mut [int]) -> int { let g = |i| { let j = xs[i]; i }; g(0) }",
+            "fn f(xs: &mut [int]) -> int ! fallible { let g: (int) -> int ! fallible = |i: int| -> int ! fallible { let j: int = xs[i]; i }; g(0) }",
+        ),
+        // A comment after the header.
+        (
+            "fn f(a) // comment\n{ a }",
+            "fn f<A>(a: A) -> A where A: Value // comment\n{ a }",
+        ),
+    ] {
+        let mut compiler = compile_source(src);
+        assert_eq!(annotated_ide_source(&mut compiler, src), expected);
+    }
+}

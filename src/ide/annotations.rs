@@ -84,6 +84,7 @@ pub(super) fn display_annotations(
                 annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
             let mut hints = Vec::new();
             let scope = BodyScope {
+                source: spans.span,
                 locals: &function.locals,
                 generics: &generic_scope,
                 env: &type_env,
@@ -119,6 +120,7 @@ pub(super) fn display_annotations(
             annotation_type_display_env(&generic_scope, constraint_mode, &hidden_effect_vars);
         if root.span.source_id == source_id {
             let scope = BodyScope {
+                source: root.span,
                 locals: &function.locals,
                 generics: &generic_scope,
                 env: &type_env,
@@ -831,6 +833,9 @@ fn light_hidden_effect_vars(
 
 /// What the annotations in a body of a function are checked against.
 struct BodyScope<'a, Env> {
+    /// Where the function is written. It declares the locals whose names are there: a lambda's
+    /// copy of a variable that it captures is declared, and hinted, where the variable is.
+    source: Location,
     /// The locals of the function.
     locals: &'a [LocalDecl],
     /// The generics that the function sees.
@@ -861,6 +866,7 @@ fn node_variable_type_annotations<Env>(
     Type: FormatWith<Env>,
 {
     let BodyScope {
+        source,
         locals,
         generics,
         env,
@@ -956,7 +962,7 @@ fn node_variable_type_annotations<Env>(
             // Note: synthesized let nodes have empty name span, so we ignore these.
             let local = &locals[node.id.as_index()];
             let (name, name_span) = local.name;
-            if !name.starts_with("@") && !name_span.is_synthesized() {
+            if !name.starts_with("@") && !name_span.is_synthesized() && source.contains(name_span) {
                 // The type of the local, which what is written to it later can widen.
                 let value_ty = local.ty;
                 if let Some((ty_span, written)) = &local.ty_span {
