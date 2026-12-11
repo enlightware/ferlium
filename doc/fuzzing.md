@@ -60,6 +60,7 @@ Targets:
 - `effect_selection` (`make fuzz-effect-selection`) generates programs in which effects could reach impl selection.
 - `deep_types` (`make fuzz-deep-types`) generates programs that chain and double the shapes that make types deep or large, past the compiler's limits.
 - `argument_modes` (`make fuzz-argument-modes`) generates programs that pass places and values to functions and subscripts, used by name, held in locals, or received as parameters.
+- `contract_forms` (`make fuzz-contract-forms`) generates functions whose `where` clauses name traits with outputs, parent traits that imply requirements on them and implementations with prerequisites, with outputs written, left to infer or omitted.
 
 The raw byte target ignores invalid UTF-8 and inputs larger than 32 KiB.
 The grammar targets ignore invalid decision tapes, very large tapes, and generated source larger than 32 KiB.
@@ -106,3 +107,14 @@ Its artifacts are generator inputs: `decode_deep_types_program` prints the progr
 
 The argument modes target makes the same backend checks on each way of holding what a program calls, and checks that all the accepted ones behave alike.
 Its artifacts are generator inputs: `decode_argument_modes_program` prints the programs one generates, and `argument_modes_census` checks programs from pseudo-random inputs and counts those that run.
+
+The contract forms target compiles each program without running it, and compares whether it compiles and the signatures that its functions publish:
+
+- in several orders of the implementations and functions, of the prerequisites of an implementation, of the requirements that a parent trait implies and of those that a clause writes;
+- with each output that the source leaves to infer written instead, one at a time and all together, where inference gave them values that the source can write.
+
+Where a program is rejected, it checks that no two of these outputs are each inferred once the other is written.
+
+Signatures are compared up to the names of the generics that inference adds and the order of their requirements.
+Its artifacts are generator inputs: `decode_contract_forms_program` prints the program one generates, and `contract_forms_census` checks programs from pseudo-random inputs and prints every finding without stopping.
+Extend its vocabulary with the construct of each bug that it should have found.

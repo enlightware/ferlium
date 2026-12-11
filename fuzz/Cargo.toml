@@ -125,3 +125,24 @@ path = "src/bin/argument_modes_census.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "contract_forms"
+path = "fuzz_targets/contract_forms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_contract_forms_program"
+path = "src/bin/decode_contract_forms_program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contract_forms_census"
+path = "src/bin/contract_forms_census.rs"
+test = false
+doc = false
+bench = false

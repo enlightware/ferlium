@@ -145,10 +145,14 @@ fuzz-deep-types:
 fuzz-argument-modes:
 	$(call fuzz_run,$(FUZZ_ENV),argument_modes,,$(FUZZ_NO_LEAK_CHECK) $(FUZZ_GENERATOR_FLAGS))
 
+fuzz-contract-forms:
+	$(call fuzz_run,$(FUZZ_ENV),contract_forms,,$(FUZZ_NO_LEAK_CHECK) $(FUZZ_GENERATOR_FLAGS))
+
 fuzz-optimization-leaks:
 	$(call fuzz_run,$(FUZZ_ENV_LEAKS),grammar_optimization_differential,$(GRAMMAR_SEEDS),)
 
-# `fuzz-argument-modes` is run on its own, as it still finds known open bugs.
+# `fuzz-argument-modes` and `fuzz-contract-forms` are run on their own, as they still find known
+# open bugs.
 fuzz: fuzz-ide fuzz-grammar fuzz-optimization fuzz-effect-soundness fuzz-effect-selection fuzz-deep-types
 
 fuzz-cmin-ide:
@@ -172,7 +176,10 @@ fuzz-cmin-deep-types:
 fuzz-cmin-argument-modes:
 	$(call fuzz_cmin,argument_modes)
 
-fuzz-cmin: fuzz-cmin-ide fuzz-cmin-grammar fuzz-cmin-optimization fuzz-cmin-effect-soundness fuzz-cmin-effect-selection fuzz-cmin-deep-types fuzz-cmin-argument-modes
+fuzz-cmin-contract-forms:
+	$(call fuzz_cmin,contract_forms)
+
+fuzz-cmin: fuzz-cmin-ide fuzz-cmin-grammar fuzz-cmin-optimization fuzz-cmin-effect-soundness fuzz-cmin-effect-selection fuzz-cmin-deep-types fuzz-cmin-argument-modes fuzz-cmin-contract-forms
 
 repl-hir:
 	RUST_BACKTRACE=1 cargo run --example ferlium -- --hir $(ARGS)
@@ -237,6 +244,7 @@ update-license-headers:
 .PHONY: fuzz-effect-selection
 .PHONY: fuzz-deep-types
 .PHONY: fuzz-argument-modes
+.PHONY: fuzz-contract-forms
 .PHONY: fuzz
 .PHONY: fuzz-cmin-ide
 .PHONY: fuzz-cmin-grammar
@@ -244,6 +252,7 @@ update-license-headers:
 .PHONY: fuzz-cmin-effect-selection
 .PHONY: fuzz-cmin-deep-types
 .PHONY: fuzz-cmin-argument-modes
+.PHONY: fuzz-cmin-contract-forms
 .PHONY: fuzz-cmin-optimization
 .PHONY: fuzz-cmin
 .PHONY: repl-hir

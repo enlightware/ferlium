@@ -9,6 +9,7 @@
 //! moves every grammar target at once.
 
 pub mod argument_modes;
+pub mod contract_forms;
 pub mod deep_types;
 pub mod effect_oracle;
 pub mod effect_selection;
