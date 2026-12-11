@@ -94,6 +94,7 @@ where
 
 `where nothing` lists no requirement: callers supply only the `Value` of generics and the requirements on the fields of types that the body uses.
 In a requirement, `_` stands for an output to infer, as in `S: Seq<Item = _, Iter = I>`.
+When the inputs of a requirement tell which implementation applies, its outputs are that implementation's: `_` takes them, and a generic written in the place of one is rejected.
 The same rules apply to the `where` clauses of `impl` blocks and subscripts.
 
 ## Nominal types

@@ -135,10 +135,43 @@ impl<'a> TraitSolver<'a> {
     ///
     /// This is used by trait improvement to probe whether a partially known
     /// trait application already has a unique matching impl.
-    fn improvement_candidates(
+    pub(super) fn improvement_candidates(
         &self,
         trait_id: TraitId,
         input_tys: &[Type],
+    ) -> Vec<TraitImprovementCandidate> {
+        self.candidates_with_heads(trait_id, |candidate_inputs| {
+            input_heads_may_match(candidate_inputs, input_tys)
+        })
+    }
+
+    /// Collect the visible impls of `trait_id` whose input types `heads` accepts.
+    pub(super) fn candidates_with_heads(
+        &self,
+        trait_id: TraitId,
+        heads: impl Fn(&[Type]) -> bool,
+    ) -> Vec<TraitImprovementCandidate> {
+        self.find_candidates_with_heads(trait_id, heads, usize::MAX)
+    }
+
+    /// Whether a visible implementation of `trait_id` has input heads that `heads` accepts.
+    pub(super) fn has_candidates_with_heads(
+        &self,
+        trait_id: TraitId,
+        heads: impl Fn(&[Type]) -> bool,
+    ) -> bool {
+        !self
+            .find_candidates_with_heads(trait_id, heads, 1)
+            .is_empty()
+    }
+
+    /// The visible implementations of `trait_id` whose input heads `heads` accepts, at most
+    /// `limit` of them.
+    fn find_candidates_with_heads(
+        &self,
+        trait_id: TraitId,
+        heads: impl Fn(&[Type]) -> bool,
+        limit: usize,
     ) -> Vec<TraitImprovementCandidate> {
         fn semantic_constraints(constraints: &[PubTypeConstraint]) -> Vec<PubTypeConstraint> {
             constraints
@@ -159,8 +192,7 @@ impl<'a> TraitSolver<'a> {
                 .collect()
         }
 
-        let compatible =
-            |candidate_inputs: &[Type]| input_heads_may_match(candidate_inputs, input_tys);
+        let compatible = heads;
         let mut candidates = Vec::new();
 
         for (key, id) in self.impls.concrete_key_to_id.iter() {
@@ -174,6 +206,9 @@ impl<'a> TraitSolver<'a> {
                     output_tys: imp.output_tys.clone(),
                     output_effs: imp.output_effs.clone(),
                 });
+                if candidates.len() >= limit {
+                    return candidates;
+                }
             }
         }
 
@@ -191,6 +226,9 @@ impl<'a> TraitSolver<'a> {
                     eff_var_count: sub_key.eff_var_count,
                     constraints: semantic_constraints(&sub_key.constraints),
                 });
+                if candidates.len() >= limit {
+                    return candidates;
+                }
             }
         }
 
@@ -208,6 +246,9 @@ impl<'a> TraitSolver<'a> {
                             output_tys: imp.output_tys.clone(),
                             output_effs: imp.output_effs.clone(),
                         });
+                        if candidates.len() >= limit {
+                            return candidates;
+                        }
                     }
                 }
             }
@@ -226,6 +267,9 @@ impl<'a> TraitSolver<'a> {
                             eff_var_count: sub_key.eff_var_count,
                             constraints: semantic_constraints(&sub_key.constraints),
                         });
+                        if candidates.len() >= limit {
+                            return candidates;
+                        }
                     }
                 }
             }

@@ -347,6 +347,7 @@ fn pending_impls_block_negative_answers_only() {
             index: ImplAstIndex::new(7),
             trait_id: default_trait,
             input_tys,
+            interface: None,
         }]));
         module.impls.pending = pending.clone();
         pending
@@ -422,6 +423,7 @@ fn pending_impls_block_negative_answers_only() {
         index: ImplAstIndex::new(7),
         trait_id: slice_trait,
         input_tys: None,
+        interface: None,
     }]));
     module.impls.pending = pending.clone();
     assert!(!improves(&mut module));

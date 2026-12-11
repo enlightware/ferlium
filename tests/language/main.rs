@@ -6,6 +6,7 @@
 mod harness;
 mod algorithm;
 mod annotations;
+mod applying_impls;
 mod attributes;
 mod bits;
 mod compilation_environment;

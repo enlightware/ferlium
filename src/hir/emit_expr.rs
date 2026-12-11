@@ -321,7 +321,7 @@ fn emit_expr_unsafe_inner(
         }
         ty_inf.finalize_type_bounds(&mut solver, expr_arena)?;
         ty_inf.resolve_defaults_to_fixed_point(&scope, &mut solver, expr_arena)?;
-        ty_inf.finalize_type_bounds(&mut solver, expr_arena)?;
+        ty_inf.finish_type_bounds(&mut solver, expr_arena)?;
         let generated = solver.finish().commit(
             &mut module.functions,
             &mut module.def_table,

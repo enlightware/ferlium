@@ -11,7 +11,9 @@ use ferlium::compiler::error::{
 };
 use indoc::indoc;
 
-use crate::harness::{TestSession, bool, expected_tuple, float, int, signature, string};
+use crate::harness::{
+    TestSession, bool, expect_generic_fixed_by_impl, expected_tuple, float, int, signature, string,
+};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -540,13 +542,13 @@ fn an_unused_implied_requirement_needs_no_implementation() {
     }
 }
 
-/// A parent that the dictionary of a written requirement holds is read from it, even where its
-/// types are known: it keeps the outputs that the clause gives it, so an implementation visible
-/// here does not specialize a written generic, whether the body uses the parent or not, and
-/// none need be visible at all.
+/// The outputs of a parent that the dictionary of a written requirement holds are those of the
+/// implementation that applies to it, if one does, whether the body uses the parent or not: a
+/// written generic in their place is an error, and an output left to inference takes them.
+/// With no implementation visible, the parent is read from the dictionary.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_held_parent_keeps_the_written_generics() {
+fn a_held_parent_takes_the_outputs_of_the_implementation_that_applies() {
     let has = indoc! { r#"
         pub trait Extract<Self |-> Out> { fn extract(x: Self) -> Out; }
         pub trait Has<Self |-> Item, Out> where Item: Extract<Out = Out> {
@@ -558,33 +560,42 @@ fn a_held_parent_keeps_the_written_generics() {
             fn value(x: S) -> (int, bool) { (0, false) }
         }
     "# };
-    let keep = indoc! { r#"
-        pub fn keep<T, U>(x: T, y: U) -> U where T: Has<Item = int, Out = U> {
-            y
-        }
-    "# };
-    let pick = indoc! { r#"
-        pub fn pick<T, U>(x: T) -> U where T: Has<Item = int, Out = U> {
-            let (i, o) = value(x);
-            extract(i)
-        }
-    "# };
+    let keep = |out: &str| {
+        format!(
+            "{has}pub fn keep<T, U>(x: T, y: U) -> U where T: Has<Item = int, Out = {out}> {{
+                y
+            }}\n"
+        )
+    };
+    let pick = |out: &str| {
+        format!(
+            "{has}pub fn pick<T, U>(x: T) -> U where T: Has<Item = int, Out = {out}> {{
+                let (i, o) = value(x);
+                extract(i)
+            }}\n"
+        )
+    };
+    expect_generic_fixed_by_impl(&keep("U"), "U", "bool");
+    expect_generic_fixed_by_impl(&pick("U"), "U", "bool");
+    let src = keep("_")
+        .replace("keep<T, U>", "keep<T>")
+        .replace("y: U) -> U", "y) -> _");
     assert_eq!(
-        signature(&mut TestSession::new(), &format!("{has}{keep}"), "keep"),
-        "fn keep<T, U>(x: T, y: U) -> U where T: Has <Item = int, Out = U>, U: Value"
+        signature(&mut TestSession::new(), &src, "keep"),
+        "fn keep<T, B>(x: T, y: B) -> B where T: Has <Item = int, Out = bool>, B: Value"
     );
     assert_val_eq!(
-        TestSession::new().run(&format!("{has}{keep}keep(S, true)")),
+        TestSession::new().run(&format!("{src}keep(S, true)")),
         bool(true)
     );
+    let src = pick("_")
+        .replace("pick<T, U>", "pick<T>")
+        .replace("-> U", "-> _");
     assert_eq!(
-        signature(&mut TestSession::new(), &format!("{has}{pick}"), "pick"),
-        "fn pick<T, U>(x: T) -> U where T: Has <Item = int, Out = U>, U: Value"
+        signature(&mut TestSession::new(), &src, "pick"),
+        "fn pick<T>(x: T) -> bool where T: Has <Item = int, Out = bool>"
     );
-    assert_val_eq!(
-        TestSession::new().run(&format!("{has}{pick}pick(S)")),
-        bool(true)
-    );
+    assert_val_eq!(TestSession::new().run(&format!("{src}pick(S)")), bool(true));
     // No implementation of `Marker` for `int` is visible: the dictionary of `HasItem` has one.
     let marked = indoc! { r#"
         pub trait Marker<Self> { fn mark(x: Self) -> int; }
@@ -599,15 +610,13 @@ fn a_held_parent_keeps_the_written_generics() {
     );
 }
 
-/// A call through an implied requirement that no dictionary holds is the caller's to supply
-/// when it mentions what the caller chooses; the definition answers it only when it does not.
-/// Here `Has` leaves `Extract`'s effect to its implementations, and the implementation for
-/// `W<int>` gives `bool`: a contract whose `Out` is `bool` lets the definition use it, one whose
-/// `Out` is the caller's `U` does not, whether the clause writes it or inference finds it, and
-/// whether the implementation gives `bool` itself or through what it requires.
+/// An implied requirement that an implementation applies to takes its outputs, as the
+/// implementation is the only one that can answer it: here the implementation for `W<int>`
+/// gives `bool`, whether itself or through what it requires. A written generic in their place is
+/// an error, unless the inputs of an implementation determine it.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn an_implied_requirement_that_mentions_the_contract_is_the_callers() {
+fn an_implied_requirement_takes_the_outputs_of_the_implementation_that_applies() {
     let has = indoc! { r#"
         pub struct W<T>(T)
         pub trait Extract<Self |-> Out ! E> { fn extract(x: Self) -> Out ! E; }
@@ -622,29 +631,23 @@ fn an_implied_requirement_that_mentions_the_contract_is_the_callers() {
             fn value(x: S) -> (W<int>, bool) { (W(1), false) }
         }
     "# };
-    let callers = "fn pick<T, U ! e₀>(x: T) -> U ! e₀ where T: Has <Item = W<int>, Out = U>, \
-                   U: Value, W<int>: Extract <Out = U ! E = e₀>";
-    for out in ["U", "_"] {
-        let src = format!(
-            "{has}pub fn pick<T, U>(x: T) -> U where T: Has<Item = W<int>, Out = {out}> {{
+    let pick = |generics: &str, out: &str, ret: &str| {
+        format!(
+            "{has}pub fn pick<{generics}>(x: T) -> {ret} where T: Has<Item = W<int>, Out = {out}> {{
                 let (i, o) = value(x);
                 extract(i)
             }}\n"
+        )
+    };
+    expect_generic_fixed_by_impl(&pick("T, U", "U", "U"), "U", "bool");
+    for (out, ret) in [("_", "_"), ("_", "bool"), ("bool", "_")] {
+        let src = pick("T", out, ret);
+        assert_eq!(
+            signature(&mut TestSession::new(), &src, "pick"),
+            "fn pick<T>(x: T) -> bool where T: Has <Item = W<int>, Out = bool>"
         );
-        assert_eq!(signature(&mut TestSession::new(), &src, "pick"), callers);
         assert_val_eq!(TestSession::new().run(&format!("{src}pick(S)")), bool(true));
     }
-    let src = format!(
-        "{has}pub fn pick<T>(x: T) -> bool where T: Has<Item = W<int>, Out = _> {{
-            let (i, o) = value(x);
-            extract(i)
-        }}\n"
-    );
-    assert_eq!(
-        signature(&mut TestSession::new(), &src, "pick"),
-        "fn pick<T>(x: T) -> bool where T: Has <Item = W<int>, Out = bool>"
-    );
-    assert_val_eq!(TestSession::new().run(&format!("{src}pick(S)")), bool(true));
     // An implementation that gets `bool` from what it requires is no different.
     let through_source = indoc! { r#"
         pub struct W<T>(T)
@@ -666,15 +669,9 @@ fn an_implied_requirement_that_mentions_the_contract_is_the_callers() {
             extract(i)
         }
     "# };
-    assert_eq!(
-        signature(&mut TestSession::new(), through_source, "pick"),
-        callers
-    );
-    assert_val_eq!(
-        TestSession::new().run(&format!("{through_source}pick(S)")),
-        bool(true)
-    );
-    // An implementation leaves it to its users likewise.
+    expect_generic_fixed_by_impl(through_source, "U", "bool");
+    // The inputs of an implementation determine a generic that only its outputs and
+    // requirements write: an implementation that applies fixes it.
     assert_val_eq!(
         TestSession::new().run(&format!(
             "{has}pub trait Get<Self |-> Out> {{ fn get(x: Self) -> Out; }}
@@ -691,12 +688,13 @@ fn an_implied_requirement_that_mentions_the_contract_is_the_callers() {
     );
 }
 
-/// An effect that the contract gives, nested in the output type of an implied requirement that
-/// no dictionary holds, makes the call the caller's too: the implementation for `int` would fix
-/// it to `fallible`. The function performs it, whether its clause writes it or not.
+/// An effect that the contract gives, nested in the output type of an implied requirement, is
+/// the one that the implementation that applies gives: the implementation for `int` fixes it to
+/// `fallible`. A written effect generic in its place is an error; an effect left to inference
+/// takes it, and the function performs it.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn an_effect_of_the_contract_in_an_implied_requirement_is_the_callers() {
+fn an_effect_of_an_implied_requirement_is_that_of_the_implementation_that_applies() {
     let has = indoc! { r#"
         pub trait Extract<Self |-> Out ! E> {
             fn extract(x: Self) -> Out ! E;
@@ -714,52 +712,28 @@ fn an_effect_of_the_contract_in_an_implied_requirement_is_the_callers() {
             fn perform(x: S) -> int { 1 }
         }
     "# };
-    for (generics, h, signature_of_pick) in [
-        (
-            "T ! H",
-            " ! H = H",
-            "fn pick<T ! H>(x: T) -> int ! H where T: Has <Item = int ! H = H>, \
-             int: Extract <Out = () -> int ! H ! E = H>",
-        ),
-        (
-            "T",
-            "",
-            "fn pick<T ! e₀>(x: T) -> int ! e₀ where T: Has <Item = int ! H = e₀>, \
-             int: Extract <Out = () -> int ! e₀ ! E = e₀>",
-        ),
-    ] {
-        let src = format!(
-            "{has}pub fn pick<{generics}>(x: T) -> int where T: Has<Item = int{h}> {{
-                let f = extract(value(x));
-                f()
-            }}\n"
-        );
-        assert_eq!(
-            signature(&mut TestSession::new(), &src, "pick"),
-            signature_of_pick
-        );
-        assert_val_eq!(TestSession::new().run(&format!("{src}pick(S(3))")), int(2));
-        // A source failure, not one escaping a call whose type says it cannot fail.
-        assert_eq!(
-            TestSession::new().fail_run(&format!("{src}pick(S(0))")),
-            SourceFailureKind::DivisionByZero
-        );
-    }
-    // The effect of `Extract` itself is the caller's implementation's too, even where nothing
-    // performs it: it is not taken to be none.
-    let src = format!(
+    TestSession::new().fail_compilation(&format!(
         "{has}pub fn pick<T ! H>(x: T) -> int where T: Has<Item = int ! H = H> {{
-            let n = value(x);
-            let g = || extract(n);
-            n
+            let f = extract(value(x));
+            f()
+        }}\n"
+    ));
+    let src = format!(
+        "{has}pub fn pick<T>(x: T) -> int where T: Has<Item = int> {{
+            let f = extract(value(x));
+            f()
         }}\n"
     );
     assert_eq!(
         signature(&mut TestSession::new(), &src, "pick"),
-        "fn pick<T ! H, e₁>(x: T) -> int where T: Has <Item = int ! H = H>, \
-         int: Extract <Out = () -> int ! H ! E = e₁>"
+        "fn pick<T>(x: T) -> int ! fallible where T: Has <Item = int ! H = fallible>"
     );
-    assert_val_eq!(TestSession::new().run(&format!("{src}pick(S(3))")), int(3));
+    assert_val_eq!(TestSession::new().run(&format!("{src}pick(S(3))")), int(2));
+    // A source failure, not one escaping a call whose type says it cannot fail.
+    assert_eq!(
+        TestSession::new().fail_run(&format!("{src}pick(S(0))")),
+        SourceFailureKind::DivisionByZero
+    );
 }
 
 #[test]

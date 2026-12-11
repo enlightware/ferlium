@@ -21,6 +21,7 @@
 //! an application that holds. Derivers are selected in the same way: one tells which impls its
 //! derivation needs, and builds it once these hold.
 
+mod applying;
 mod canonical;
 mod context_reduction;
 mod improvement;
@@ -31,6 +32,7 @@ mod solve;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use applying::Applying;
 pub(crate) use canonical::{
     alpha_canonicalize_dictionary_requirements, alpha_canonicalize_types,
     alpha_canonicalize_types_with_counts, alpha_canonicalize_types_with_instantiation,
@@ -493,6 +495,11 @@ impl<'a> TraitSolver<'a> {
         })
     }
 
+    /// Whether `trait_id` is the trait of the representation of a type.
+    pub(crate) fn is_repr_trait(&self, trait_id: TraitId) -> bool {
+        is_repr_trait(self.current_type_items, self.others, trait_id)
+    }
+
     /// As [`Self::repr_of_head`] for an application of `trait_id`, nothing if it is not `Repr`.
     pub(crate) fn repr_of_head_for(
         &self,
@@ -500,7 +507,7 @@ impl<'a> TraitSolver<'a> {
         input_tys: &[Type],
         access_span: Location,
     ) -> Result<Option<Type>, InternalCompilationError> {
-        if !is_repr_trait(self.current_type_items, self.others, trait_id) {
+        if !self.is_repr_trait(trait_id) {
             return Ok(None);
         }
         self.repr_of_head(input_tys[0], access_span)

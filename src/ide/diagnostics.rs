@@ -12,8 +12,10 @@ use crate::{
         CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, ImportKind,
         InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
         MutabilityMustBeContext, MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT,
-        PRIVATE_NAME_HINT, WhatIsNotAProductType, WhichProductTypeIsNot, effect_arguments_message,
-        format_output_effect_mismatches, impl_effect_restriction_message, overlap_effects_hint,
+        PRIVATE_NAME_HINT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
+        WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
+        format_output_effect_mismatches, generic_fixed_by_impl_message,
+        impl_effect_restriction_message, output_effect_not_chosen_message, overlap_effects_hint,
         undeclared_requirement_message,
     },
     module::id::Id,
@@ -428,6 +430,15 @@ pub(super) fn compilation_error_to_data(
             span,
             format!("Cannot publish private requirement `{requirement}`. Its evidence must be constructible for every input type from public requirements"),
         )],
+        GenericFixedByImpl {
+            generic,
+            fixed_to,
+            requirement,
+            span,
+        } => vec![error_data_from_location(
+            span,
+            generic_fixed_by_impl_message(generic, fixed_to, requirement),
+        )],
         UndeclaredRequirement {
             requirement,
             unnamed,
@@ -709,6 +720,31 @@ pub(super) fn compilation_error_to_data(
         CompilerLimitExceeded(error) => {
             vec![error_data_from_location(&error.span, error.to_string())]
         }
+        ApplyingImplUnknown {
+            trait_ref,
+            input_tys,
+            fn_span,
+        } => vec![error_data_from_location(
+            fn_span,
+            applying_impl_unknown_message(trait_ref, input_tys),
+        )],
+        OutputEffectNotChosen {
+            trait_ref,
+            input_tys,
+            effect,
+            could_be_input_tys,
+            written_by,
+            span,
+        } => vec![error_data_from_location(
+            span,
+            output_effect_not_chosen_message(
+                trait_ref,
+                input_tys,
+                effect,
+                could_be_input_tys,
+                written_by.as_ref(),
+            ),
+        )],
         TraitSolverRecursionLimitExceeded {
             trait_ref,
             input_tys,
@@ -832,7 +868,9 @@ pub(super) fn compilation_error_to_data(
             .map(|(span, _)| {
                 error_data_from_location(
                     span,
-                    "Cannot infer the types of this item, because it depends on an impl that depends on it".to_string(),
+                    format!(
+                        "Cannot infer the types of this item, because it depends on an impl that depends on it. {WRITE_IMPL_INTERFACE_ADVICE}"
+                    ),
                 )
             })
             .collect(),

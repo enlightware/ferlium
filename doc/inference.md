@@ -27,9 +27,12 @@ upper bound used for checking, so an approximation must not change what a progra
 
 So selection has two steps. It first finds the impl by structure, with all effects ignored, in the
 head and throughout prerequisites. Coherence uses the same view, so impls that differ only by
-effects overlap, and improvement does not let effects decide what gets inferred. The effects are
-then checked on that impl, and a mismatch is an error: never a reason to try another impl or to
-derive one.
+effects overlap. The effects are then checked on that impl, and a mismatch is an error: never a
+reason to try another impl or to derive one.
+
+A requirement of the code being inferred is not an impl: it supplies evidence only for equal
+inputs, effects included, as that is what its caller provides. So an effect in a requirement can
+change which outputs inference can establish, never which impl is selected.
 
 To keep this true by construction, each effect in an impl's inputs must be a variable of the impl,
 used once. An impl whose methods perform such an effect exposes it as an output effect of its trait.
@@ -52,6 +55,37 @@ on the order of the requests (within the recursion limit). A written `Value` imp
 decides how values are copied and dropped, removes the derived `Value` for every instantiation of
 its type.
 
+## Output ownership
+
+An impl applies to an application when the application is an instance of its head and its
+prerequisites hold for every instantiation of it, through impls or through the requirements of the
+code being inferred. A matching head is not enough: impls may share a head when their prerequisites
+are disjoint. The impl that applies gives the application its outputs, whether the application is a
+requirement of a body, a written requirement or one that it implies, and whoever supplies its
+evidence. It decides only if no other impl applies, or could once a type still to be inferred is
+known: what it decides then stays true. Whether another could is told from types alone and errs on
+the side of yes, which leaves the output as the code states it.
+
+So an output left to inference takes the impl's, and a written generic in its place is an error,
+also in a body that never uses the requirement. Two exceptions: a generic that the inputs of an
+impl's header determine takes what the impl that applies gives it; and a default method is checked
+once for every impl of its trait, so no impl decides the outputs of its trait or of its parents
+there.
+
+Finding the impl determines variables of that impl only: the code keeps every choice that its
+contract allows, of types and of effects. A prerequisite reads its inputs as the head and the other
+prerequisites give them, never as its own outputs would. An input may still be a variable of the
+impl: what provides the prerequisite is then what provides it whatever that variable is, and its
+output may determine the variable. If `A: Mark` gives `Tr<A, B>` for every `B`, with `Out = B`, the
+prerequisite `Tr<A, B |-> Out = int>` makes the impl's `B` an `int`. An impl with a variable that
+nothing determines does not apply. An effect of the impl is the application's if the head names it,
+else the least that its prerequisites give it.
+
+The answer does not depend on the order of prerequisites, of requirements or of items. A search
+that cannot tell is an error only if its answer could still change what is inferred. The evidence
+of the impl is then built and checked as any other: a failure there is an error, or a condition on
+the callers where a written effect generic takes part, never a reason to choose again.
+
 ## Impls not known yet
 
 As inputs select at most one impl, the input types of an impl must determine its output types,
@@ -64,12 +98,17 @@ these impls are disjoint. So the compiler draws no negative conclusion that an i
 could change.
 
 Within a module, impls and the functions they use may come in any order. An impl not inferred yet
-is pending, unless its header writes all its types. An item whose inference drew a negative
-conclusion that a pending impl could change is undone, and retried once another item is done, so
-each item is inferred as against the complete module. If no item can progress, the compiler
-reports that they depend on each other. A requirement whose only unknowns are written generics,
-and whose answer is unused, is kept for the caller without looking at impls, so a generic impl and
-a helper it uses may call each other.
+is pending, unless its header and `where` clause leave nothing to inference: it is then known
+before it is inferred. A generic that the inputs of the header do not name is left to inference,
+as an impl that applies to a requirement of the clause may give it a type. An item whose inference
+drew a conclusion that a pending impl could change, negative or about which impl
+[applies](#output-ownership), is undone, and retried once another item is done, so each item is
+inferred as against the complete module. Once no item can progress, an item stops waiting for the
+impls that need it: they are inferred after it, and an output that they would decide stays generic.
+If no wait can end that way, the compiler reports that the items depend on each other, and impls
+that need each other's interface then write it. A requirement whose only unknowns are written
+generics, and whose evidence is unused, is kept for the caller without selecting an impl, so a
+generic impl and a helper it uses may call each other.
 
 Across modules, another module may implement a trait for its own type, which may later replace a
 type variable. Coherence therefore treats a requirement on a type variable as satisfiable. Once a
@@ -179,6 +218,7 @@ The clauses of structs, enums and traits have no body to infer from, and are com
 
 The definition solves its other requirements by the reduction of [public requirements](#public-requirements), with the written requirements as leaves instead of the public names.
 A requirement whose trait and input types match a written one is left to the callers, as is `Value` of a type variable, which need not be written.
+Its outputs, and those of the written requirement, are those of the impl that [applies](#output-ownership) to it, if one does.
 Any other is reduced through the impls visible where the item is defined, and one that reaches no leaf is an error at its use.
 A written requirement without generics is checked at the definition and is not published.
 So the same body under a partial clause and under a complete one listing what inference would publish runs the same impls.
@@ -432,9 +472,13 @@ needs no runtime adapter (see [abi.md](abi.md)).
   Equal applications of a trait in one scope denote one implementation, so they share the output
   effects still being inferred. Two applications can become equal only when effects are final,
   as when a callback is passed on and the effect that its receiver has for it is found to be its
-  own: their output types are made equal then. Fixed output effects, such as those written in
-  `where` clauses, are bounds that this implementation must all fit: performed bounds intersect,
-  received ones unite, and the shared effect takes the result.
+  own: their output types are made equal then. Fixed output effects, such as those that `where`
+  clauses write or imply, are bounds that this implementation must all fit: performed bounds
+  intersect, received ones unite, and the shared effect takes the result. It takes it once no
+  other requirement of the function can still become the same application and change the
+  result, each output effect on its own. Inference does not choose one that still waits when
+  solving has nothing left to do: the source writes that effect, or the types that tell the two
+  requirements apart.
   Applications that differ only by effects have the same implementation, as effects do not
   select one, so their output types have the same structure, each with effects of its own: they
   are equal once their effects are removed. This holds in turn for the applications that take

@@ -1098,14 +1098,24 @@ impl UnifiedTypeInference {
         arena: &mut NodeArena,
     ) -> Result<(), InternalCompilationError> {
         loop {
+            // Solving may have made requirements known to hold the same application: they
+            // state its outputs together before anything reads them.
+            self.normalize_given_outputs(&|id| trait_solver.output_effect_polarities(id))?;
+            let contract_progress = self.improve_contract_by_impls(trait_solver)?;
             self.normalize_remaining_constraints()?;
             let constraints = self.remaining_ty_constraints.take();
             let old_remaining_constraints = constraints.iter().collect::<FxHashSet<_>>();
+            self.asked_in_pass = constraints
+                .iter()
+                .filter(|asked| matches!(asked, PubTypeConstraint::HaveTrait { output_effs, .. } if !output_effs.is_empty()))
+                .cloned()
+                .collect();
             // Defaulting reuses the main constraint aggregation path so late
             // projection and ADT constraints are canonicalized consistently.
-            let aggregation = self.aggregate_constraints_for_pass(constraints.iter(), &|id| {
-                trait_solver.output_effect_polarities(id)
-            })?;
+            let aggregation =
+                self.aggregate_constraints_for_pass(constraints.iter(), None, &|id| {
+                    trait_solver.output_effect_polarities(id)
+                })?;
             let constraint_refs = aggregation
                 .constraints
                 .iter()
@@ -1118,6 +1128,7 @@ impl UnifiedTypeInference {
                 arena,
             )?;
             self.remaining_ty_constraints.replace(remaining);
+            self.asked_in_pass.clear();
             // Normalize and deduplicate once against the pass's final bindings.
             self.normalize_remaining_constraints()?;
             let bounds_progress = self.release_write_backs()?
@@ -1128,7 +1139,10 @@ impl UnifiedTypeInference {
                 .remaining_ty_constraints
                 .iter()
                 .collect::<FxHashSet<_>>();
-            if !bounds_progress && new_remaining_constraints == old_remaining_constraints {
+            if !contract_progress
+                && !bounds_progress
+                && new_remaining_constraints == old_remaining_constraints
+            {
                 break;
             }
         }
@@ -1700,6 +1714,27 @@ impl UnifiedTypeInference {
                 // Else the last mode is known: what publication kept back for it is published.
             }
         }
+    }
+
+    /// Finalize the type bounds for the last time, see [`Self::finalize_type_bounds`], and end
+    /// the waits: of the requirements that may still become one of the contract, and of what
+    /// they may still state together. Once defaults are chosen and publication has nothing
+    /// left to do, they never will, so what waited is answered as anything else is. Every
+    /// inference ends with this, whatever it infers.
+    pub(crate) fn finish_type_bounds(
+        &mut self,
+        trait_solver: &mut TraitSolver<'_>,
+        arena: &mut NodeArena,
+    ) -> Result<(), InternalCompilationError> {
+        self.finalize_type_bounds(trait_solver, arena)?;
+        if self.waits_ended {
+            return Ok(());
+        }
+        self.waits_ended = true;
+        if !self.waited {
+            return Ok(());
+        }
+        self.finalize_type_bounds(trait_solver, arena)
     }
 
     /// Repeatedly default and re-solve remaining constraints within the given

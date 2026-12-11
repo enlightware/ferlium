@@ -28,6 +28,19 @@ pub(crate) enum EffectPolarity {
     Invariant,
 }
 
+impl EffectPolarity {
+    /// Two fixed bounds on one effect of this polarity as one, where they combine: an effect
+    /// that is performed fits both, so they intersect; one that is received includes both, so
+    /// they unite. Invariant ones must be equal instead.
+    pub(crate) fn combined_bounds(self, first: &EffType, second: &EffType) -> Option<EffType> {
+        match self {
+            EffectPolarity::Positive => Some(first.difference(&first.difference(second))),
+            EffectPolarity::Negative => Some(first.union(second)),
+            EffectPolarity::Invariant => None,
+        }
+    }
+}
+
 /// The positions in which effect variables occur, positive ones being performed and negative
 /// ones received; invariant occurrences count as both.
 #[derive(Default)]

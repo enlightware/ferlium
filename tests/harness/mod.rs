@@ -4,7 +4,7 @@
 use ferlium::{
     CompilationOutput, CompilerSession, ExecutionTarget, FxHashSet, Location, MirOptimization,
     SourceTable,
-    compiler::error::{CompilationError, SourceFailureKind},
+    compiler::error::{CompilationError, CompilationErrorImpl, SourceFailureKind},
     compiler::test_support::add_module_source,
     eval::{EvalResult, RuntimeError},
     format::FormatWith,
@@ -1876,6 +1876,22 @@ pub fn signature(session: &mut TestSession, src: &str, name: &str) -> String {
     match line.rfind(" (#") {
         Some(index) => line[..index].trim_end().to_string(),
         None => line.to_string(),
+    }
+}
+
+/// Expects `src` to fail with the error of a written generic that an implementation fixes,
+/// shown as `generic` and `fixed_to`.
+pub fn expect_generic_fixed_by_impl(src: &str, generic: &str, fixed_to: &str) {
+    match TestSession::new().fail_compilation(src).into_inner() {
+        CompilationErrorImpl::GenericFixedByImpl {
+            generic: found_generic,
+            fixed_to: found_fixed_to,
+            ..
+        } => {
+            assert_eq!(found_generic, generic);
+            assert_eq!(found_fixed_to, fixed_to);
+        }
+        other => panic!("expected GenericFixedByImpl, got {other:?}"),
     }
 }
 

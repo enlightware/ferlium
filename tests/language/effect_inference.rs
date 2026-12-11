@@ -4011,11 +4011,11 @@ fn an_effect_mismatch_does_not_hide_a_nested_output_type_mismatch() {
 struct Seed<T>(T)
 struct W<T>(T)
 trait Run<Self |-> ! E> { fn run(x: Self) -> int ! E; }
-impl<T> Run for <Self = Seed<T> |-> ! E = fallible> where nothing {
- fn run(x: Seed<T>) -> int { 2 }
+impl Run for <Self = int |-> ! E = fallible> where nothing {
+ fn run(x: int) -> int { assert(x > 0); 2 }
 }
 trait Get<Self |-> Item> { fn get(x: Self) -> Item; }
-impl<T> Get for <Self = Seed<T> |-> Item = int> where Seed<T>: Run<! E = ()> {
+impl<T> Get for <Self = Seed<T> |-> Item = int> where T: Run<! E = ()> {
  fn get(x: Seed<T>) -> int { 3 }
 }
 trait Pick<Self, Other> { fn pick(x: Self, y: Other) -> int; }

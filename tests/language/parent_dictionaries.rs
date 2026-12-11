@@ -8,6 +8,7 @@
 use test_log::test;
 
 use ferlium::{
+    compiler::error::CompilationErrorImpl,
     format::FormatWith,
     hir::{function::Function, native_functions::NativeFnR, value::NativeDisplay},
     module::{Module, Path},
@@ -354,36 +355,47 @@ fn output_effect_polarities_visit_each_trait_once() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn parent_lookup_keeps_requirements_that_differ_by_effects() {
     // `x` and `y` hold `Extract` of two `Cb` that differ by an effect, each with its own `Mark`
-    // slot: the lookup of `Mark` for `v` goes through `y`'s `Extract`.
-    let src = indoc! { r#"
-        pub struct Cb<T>(T)
-        pub trait Mark<Self> { fn mark(x: Self) -> int; }
-        impl Mark for bool { fn mark(x: bool) -> int { 42 } }
-        pub trait Extract<Self |-> Out> where Out: Mark { fn extract(x: Self) -> Out; }
-        pub trait Has<Self |-> Item, Out> where Item: Extract<Out = Out> {
-            fn item(x: Self) -> (Item, Out);
-        }
-        impl<! E> Extract for <Self = Cb<(() -> int ! E)> |-> Out = bool> {
-            fn extract(x: Cb<(() -> int ! E)>) -> bool { true }
-        }
-        struct One;
-        struct Two;
-        impl Has for <Self = One |-> Item = Cb<(() -> int ! ())>, Out = bool> {
-            fn item(x: One) -> (Cb<(() -> int ! ())>, bool) { (Cb(|| 1), false) }
-        }
-        impl Has for <Self = Two |-> Item = Cb<(() -> int ! fallible)>, Out = bool> {
-            fn item(x: Two) -> (Cb<(() -> int ! fallible)>, bool) { (Cb(|| idiv(1, 1)), false) }
-        }
-        pub fn pair<X, Y, U, V>(x: X, y: Y, u: U, v: V) -> (int, int)
-        where
-            X: Has<Item = Cb<(() -> int ! ())>, Out = U>,
-            Y: Has<Item = Cb<(() -> int ! fallible)>, Out = V>
-        {
-            (mark(u), mark(v))
-        }
-    "# };
+    // slot. The implementation of `Extract` applies to both and gives `bool`, so a generic in
+    // place of `Out` is an error, and `mark` of the outputs is that of `bool`.
+    let src = |ty: &str, out: &str| {
+        format!(
+            "pub struct Cb<T>(T)
+            pub trait Mark<Self> {{ fn mark(x: Self) -> int; }}
+            impl Mark for bool {{ fn mark(x: bool) -> int {{ 42 }} }}
+            pub trait Extract<Self |-> Out> where Out: Mark {{ fn extract(x: Self) -> Out; }}
+            pub trait Has<Self |-> Item, Out> where Item: Extract<Out = Out> {{
+                fn item(x: Self) -> (Item, Out);
+            }}
+            impl<! E> Extract for <Self = Cb<(() -> int ! E)> |-> Out = bool> {{
+                fn extract(x: Cb<(() -> int ! E)>) -> bool {{ true }}
+            }}
+            struct One;
+            struct Two;
+            impl Has for <Self = One |-> Item = Cb<(() -> int ! ())>, Out = bool> {{
+                fn item(x: One) -> (Cb<(() -> int ! ())>, bool) {{ (Cb(|| 1), false) }}
+            }}
+            impl Has for <Self = Two |-> Item = Cb<(() -> int ! fallible)>, Out = bool> {{
+                fn item(x: Two) -> (Cb<(() -> int ! fallible)>, bool) {{ (Cb(|| idiv(1, 1)), false) }}
+            }}
+            pub fn pair<X, Y>(x: X, y: Y, u: {ty}, v: {ty}) -> (int, int)
+            where
+                X: Has<Item = Cb<(() -> int ! ())>, Out = {out}>,
+                Y: Has<Item = Cb<(() -> int ! fallible)>, Out = {out}>
+            {{
+                (mark(u), mark(v))
+            }}
+            "
+        )
+    };
+    match TestSession::new()
+        .fail_compilation(&src("U", "U").replace("pair<X, Y>", "pair<X, Y, U>"))
+        .into_inner()
+    {
+        CompilationErrorImpl::GenericFixedByImpl { .. } => {}
+        other => panic!("expected GenericFixedByImpl, got {other:?}"),
+    }
     assert_val_eq!(
-        TestSession::new().run(&format!("{src}pair(One, Two, true, false)")),
+        TestSession::new().run(&format!("{}pair(One, Two, true, false)", src("bool", "_"))),
         expected_tuple([int(42), int(42)])
     );
 }
@@ -434,45 +446,6 @@ fn an_exact_parent_slot_wins_over_a_dictionary_equal_up_to_effects() {
             .trim_start()
             .starts_with(&format!("{source}: dict = dict_parent"))),
         "the fallible `extract` must be read from `y`'s `Has` dictionary:\n{body}"
-    );
-}
-
-#[test]
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_parent_slot_equal_up_to_effects_with_other_outputs_answers_nothing() {
-    // `x`'s `Has` holds `Extract` for a pure callback, whose output is `U`; `extract` on a
-    // fallible one is another application, whose output the implementation makes `bool`: it is
-    // answered by that implementation, not read from the slot.
-    let src = indoc! { r#"
-        pub struct Cb<T>(T)
-        pub trait Extract<Self |-> Out> { fn extract(x: Self) -> Out; }
-        pub trait Has<Self |-> Item, Out> where Item: Extract<Out = Out> {
-            fn item(x: Self) -> (Item, Out);
-        }
-        impl<! E> Extract for <Self = Cb<(() -> int ! E)> |-> Out = bool> {
-            fn extract(x: Cb<(() -> int ! E)>) -> bool { true }
-        }
-        struct One;
-        impl Has for <Self = One |-> Item = Cb<(() -> int ! ())>, Out = bool> {
-            fn item(x: One) -> (Cb<(() -> int ! ())>, bool) { (Cb(|| 1), false) }
-        }
-        pub fn pick<X, U>(x: X, cb: Cb<(() -> int ! fallible)>) -> bool
-        where
-            X: Has<Item = Cb<(() -> int ! ())>, Out = U>
-        {
-            extract(cb)
-        }
-    "# };
-    let mut session = TestSession::new();
-    assert_val_eq!(
-        session.run(&format!("{src}pick(One, Cb(|| idiv(1, 0)))")),
-        bool(true)
-    );
-    let mir = session.emit_mir(src);
-    let body = mir_function(&mir, "fn pick(");
-    assert!(
-        !body.contains("dict_parent"),
-        "`extract` must not read the slot of `x`'s `Has`:\n{body}"
     );
 }
 

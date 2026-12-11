@@ -512,7 +512,7 @@ pub fn chain(seq1, seq2) {
 
 // Iterator and Seq for string
 
-impl Iterator {
+impl Iterator for string_iterator {
 	fn next(s) {
 		string_iterator_next(s)
 	}

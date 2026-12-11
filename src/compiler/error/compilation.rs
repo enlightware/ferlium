@@ -137,6 +137,10 @@ pub const MUTABILITY_BY_DEFAULT_HINT: &str =
 /// argument by value is expected.
 pub const CALLABLE_ARGUMENT_HINT: &str = "if an unannotated parameter receives the callable, annotate that parameter to accept one that mutates its argument";
 
+/// What to tell when items cannot be inferred as they depend on each other through impls: what
+/// an impl writes for the others not to wait for its inference.
+pub const WRITE_IMPL_INTERFACE_ADVICE: &str = "Give each impl a header with all its types, such as `impl Trait for int`. If the impl has generic parameters, also give it a `where` clause that writes every type, without `_` or `..`, and write the type of a generic parameter that the input types of the header do not name. Or stop calling the function from the impl";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutabilityMustBeWhat {
     Mutable,
@@ -515,6 +519,50 @@ pub(crate) fn undeclared_requirement_message(
             "Requirement `{requirement}` is not among the written requirements, and cannot be solved here: write it in the `where` clause, or end the clause with `..` to infer it"
         )
     }
+}
+
+/// An output effect that inference does not choose, see
+/// [`CompilationErrorImpl::OutputEffectNotChosen`].
+pub(crate) fn output_effect_not_chosen_message(
+    trait_ref: &impl fmt::Display,
+    input_tys: &[String],
+    effect: &impl fmt::Display,
+    could_be_input_tys: &[String],
+    written_by: Option<&(impl fmt::Display, Vec<String>, impl fmt::Display)>,
+) -> String {
+    let (inputs, could_be) = (input_tys.join(", "), could_be_input_tys.join(", "));
+    match written_by {
+        Some((by_trait, by_inputs, by_effect)) => format!(
+            "Write the output effect `{by_effect}` of `{by_trait}` for `{}`: inference does not choose it, as `{trait_ref}` for `{inputs}` could still be the same requirement as for `{could_be}`, which bounds it differently",
+            by_inputs.join(", "),
+        ),
+        None => format!(
+            "Inference does not choose the output effect `{effect}` of `{trait_ref}` for `{inputs}`, as it could still be the same requirement as for `{could_be}`, which bounds it differently: write the types that tell them apart"
+        ),
+    }
+}
+
+/// An implementation that may apply or not, see [`CompilationErrorImpl::ApplyingImplUnknown`].
+pub(crate) fn applying_impl_unknown_message(
+    trait_ref: &impl fmt::Display,
+    input_tys: &[String],
+) -> String {
+    format!(
+        "Cannot tell whether an implementation of `{trait_ref}` applies to `{}`: an effect that its prerequisites read does not settle. Either they depend on one another: write those effects in the implementation's `where` clause. Or requirements of the functions being inferred state the output effect of one trait application differently: write the same effect in each",
+        input_tys.join(", ")
+    )
+}
+
+/// A written generic that an implementation fixes, see
+/// [`CompilationErrorImpl::GenericFixedByImpl`].
+pub(crate) fn generic_fixed_by_impl_message(
+    generic: &impl fmt::Display,
+    fixed_to: &impl fmt::Display,
+    requirement: &impl fmt::Display,
+) -> String {
+    format!(
+        "Generic `{generic}` can only be `{fixed_to}`: an implementation applies to `{requirement}` and gives `{fixed_to}` for it. Write `{fixed_to}` in place of `{generic}`"
+    )
 }
 
 /// When an implementation is private.
@@ -973,6 +1021,13 @@ impl UnsupportedSubscriptFeatureKind {
     }
 }
 
+/// An output effect of a trait requirement: the trait, its inputs and the effect.
+pub type RequirementEffect<S> = (
+    <S as Scope>::TraitName,
+    Vec<<S as Scope>::Type>,
+    <S as Scope>::OutputEffect,
+);
+
 /// A scope of error messages, either internal within the compiler, or external for users.
 pub trait Scope: Sized {
     type Type: Debug + Clone;
@@ -980,6 +1035,8 @@ pub trait Scope: Sized {
     type TypeDefId: Debug + Clone;
     type PubTypeConstraint: Debug + Clone;
     type TraitName: Debug + Clone;
+    /// An output effect of a trait: its index among them, and its name once resolved.
+    type OutputEffect: Debug + Clone;
     type TraitImplHeader: Debug + Clone;
     type ValidVariant: Debug + Clone;
     /// What names the variables of the error's types: the written names of an internal error,
@@ -1038,6 +1095,7 @@ impl Scope for Internal {
     type TypeDefId = TypeDefId;
     type PubTypeConstraint = PubTypeConstraint;
     type TraitName = TraitId;
+    type OutputEffect = usize;
     type TraitImplHeader = InternalTraitImplHeader;
     type ValidVariant = ();
     type WrittenNames = Option<WrittenNames>;
@@ -1053,6 +1111,7 @@ impl Scope for External {
     type TypeDefId = (String, Location);
     type PubTypeConstraint = String;
     type TraitName = String;
+    type OutputEffect = Ustr;
     type TraitImplHeader = ExternalTraitImplHeader;
     type ValidVariant = Vec<String>;
     type WrittenNames = ();
@@ -1329,6 +1388,15 @@ pub enum CompilationErrorImpl<S: Scope> {
         requirement: S::PubTypeConstraint,
         span: Location,
     },
+    /// A written generic that an implementation fixes: the implementation applies to a
+    /// requirement of the contract, whose output the generic is, and gives it a type, or another
+    /// generic.
+    GenericFixedByImpl {
+        generic: S::Type,
+        fixed_to: S::Type,
+        requirement: S::PubTypeConstraint,
+        span: Location,
+    },
     /// Under a complete `where` clause, a requirement of the body that the clause neither writes
     /// nor implies, and that the definition cannot solve itself.
     UndeclaredRequirement {
@@ -1456,6 +1524,27 @@ pub enum CompilationErrorImpl<S: Scope> {
         input_tys: Vec<S::Type>,
         fn_span: Location,
     },
+    /// Whether an implementation applies to a requirement cannot be told: the effects that
+    /// its prerequisites read depend on one another without settling, or the requirements of
+    /// the contract state one of them differently.
+    ApplyingImplUnknown {
+        trait_ref: S::TraitName,
+        input_tys: Vec<S::Type>,
+        fn_span: Location,
+    },
+    /// An output effect of `trait_ref` for `input_tys` that inference is to give still waits
+    /// when solving has nothing left to do: the requirement could still be the same as the one
+    /// for `could_be_input_tys`, which bounds the effect differently. `written_by` is the
+    /// requirement of the contract that leaves the effect to infer, with the effect of it:
+    /// none where the effect is of a use in the code.
+    OutputEffectNotChosen {
+        trait_ref: S::TraitName,
+        input_tys: Vec<S::Type>,
+        effect: S::OutputEffect,
+        could_be_input_tys: Vec<S::Type>,
+        written_by: Option<RequirementEffect<S>>,
+        span: Location,
+    },
     TraitSolverCycleDetected {
         trait_ref: S::TraitName,
         input_tys: Vec<S::Type>,
@@ -1512,7 +1601,7 @@ pub enum CompilationErrorImpl<S: Scope> {
         impl_span: Location,
     },
     /// Items whose inference waits for impls of the same module that are not finished, each
-    /// with the spans of the impls it waits for.
+    /// with the spans of the impls it waits for, see [`WRITE_IMPL_INTERFACE_ADVICE`].
     InferenceBlockedByPendingImpls {
         blocked: Vec<(Location, Vec<Location>)>,
     },
@@ -2178,6 +2267,17 @@ impl FormatWith<SourceTable> for CompilationError {
                 "Cannot publish private requirement `{requirement}` at {}. Its evidence must be constructible for every input type from public requirements",
                 fmt_span(span),
             ),
+            GenericFixedByImpl {
+                generic,
+                fixed_to,
+                requirement,
+                span,
+            } => write!(
+                f,
+                "{} {}",
+                generic_fixed_by_impl_message(generic, fixed_to, requirement),
+                fmt_span(span),
+            ),
             UndeclaredRequirement {
                 requirement,
                 unnamed,
@@ -2534,6 +2634,35 @@ impl FormatWith<SourceTable> for CompilationError {
                     fmt_span(fn_span)
                 )
             }
+            ApplyingImplUnknown {
+                trait_ref,
+                input_tys,
+                fn_span,
+            } => write!(
+                f,
+                "{} (at {})",
+                applying_impl_unknown_message(trait_ref, input_tys),
+                fmt_span(fn_span)
+            ),
+            OutputEffectNotChosen {
+                trait_ref,
+                input_tys,
+                effect,
+                could_be_input_tys,
+                written_by,
+                span,
+            } => write!(
+                f,
+                "{} (at {})",
+                output_effect_not_chosen_message(
+                    trait_ref,
+                    input_tys,
+                    effect,
+                    could_be_input_tys,
+                    written_by.as_ref()
+                ),
+                fmt_span(span)
+            ),
             TraitSolverCycleDetected {
                 trait_ref,
                 input_tys,
@@ -2649,13 +2778,14 @@ impl FormatWith<SourceTable> for CompilationError {
             InferenceBlockedByPendingImpls { blocked } => {
                 write!(
                     f,
-                    "Cannot infer the types of {}, because they depend on each other. Give the impl a header with all its types and no generic parameters, such as `impl Trait for int`, or stop calling this function from the impl",
+                    "Cannot infer the types of {}, because they depend on each other. {}",
                     blocked
                         .iter()
                         .flat_map(|(span, blockers)| once(span).chain(blockers))
                         .unique()
                         .map(fmt_span)
-                        .join(" and ")
+                        .join(" and "),
+                    WRITE_IMPL_INTERFACE_ADVICE
                 )
             }
             TraitImplNativeOnly {
@@ -3213,6 +3343,17 @@ impl CompilationError {
                     span,
                 })
             }
+            GenericFixedByImpl {
+                generic,
+                fixed_to,
+                requirement,
+                span,
+            } => compilation_error!(GenericFixedByImpl {
+                generic: generic.format_with(&display).to_string(),
+                fixed_to: fixed_to.format_with(&display).to_string(),
+                requirement: requirement.format_with(&display).to_string(),
+                span,
+            }),
             UndeclaredRequirement {
                 requirement, span, ..
             } => {
@@ -3442,6 +3583,48 @@ impl CompilationError {
                     .collect(),
                 fn_span,
             }),
+            ApplyingImplUnknown {
+                trait_ref,
+                input_tys,
+                fn_span,
+            } => compilation_error!(ApplyingImplUnknown {
+                trait_ref: env.written_trait_name(trait_ref).to_string(),
+                input_tys: input_tys
+                    .iter()
+                    .zip(env.trait_def(trait_ref).input_type_names.iter())
+                    .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
+                    .collect(),
+                fn_span,
+            }),
+            OutputEffectNotChosen {
+                trait_ref,
+                input_tys,
+                effect,
+                could_be_input_tys,
+                written_by,
+                span,
+            } => {
+                let named = |trait_ref, tys: Vec<Type>| {
+                    tys.iter()
+                        .zip(env.trait_def(trait_ref).input_type_names.iter())
+                        .map(|(ty, name)| format!("{name} = {}", ty.format_with(&display)))
+                        .collect::<Vec<_>>()
+                };
+                let effect_name =
+                    |trait_ref, effect: usize| env.trait_def(trait_ref).output_effect_names[effect];
+                compilation_error!(OutputEffectNotChosen {
+                    trait_ref: env.written_trait_name(trait_ref).to_string(),
+                    input_tys: named(trait_ref, input_tys),
+                    effect: effect_name(trait_ref, effect),
+                    could_be_input_tys: named(trait_ref, could_be_input_tys),
+                    written_by: written_by.map(|(by_trait, by_inputs, by_effect)| (
+                        env.written_trait_name(by_trait).to_string(),
+                        named(by_trait, by_inputs),
+                        effect_name(by_trait, by_effect),
+                    )),
+                    span,
+                })
+            }
             TraitSolverCycleDetected {
                 trait_ref,
                 input_tys,

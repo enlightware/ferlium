@@ -15,7 +15,11 @@ use std::{cell::RefCell, collections::BTreeSet, mem, rc::Rc};
 use crate::{
     ast::ImplAstIndex,
     module::TraitId,
-    types::r#type::{Type, TypeKind},
+    types::{
+        effects::EffType,
+        r#type::{Type, TypeKind},
+        type_scheme::PubTypeConstraint,
+    },
 };
 
 /// A same-module impl not emitted yet, described by what its source writes.
@@ -27,15 +31,39 @@ pub(crate) struct PendingImpl {
     /// The written input types, whose variables are the impl's generic parameters. `None` for an
     /// impl without a header, which may match any application of its trait.
     pub(crate) input_tys: Option<Vec<Type>>,
+    /// What the impl is known to be before it is inferred, if its source tells it all.
+    pub(crate) interface: Option<PendingInterface>,
+}
+
+/// What the header and the complete `where` clause of a generic impl tell before it is inferred:
+/// its head, its outputs and its prerequisites, in variables numbered from zero, its generic
+/// parameters first.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingInterface {
+    pub(crate) input_tys: Vec<Type>,
+    pub(crate) output_tys: Vec<Type>,
+    pub(crate) output_effs: Vec<EffType>,
+    pub(crate) constraints: Vec<PubTypeConstraint>,
+    pub(crate) ty_var_count: u32,
+    pub(crate) eff_var_count: u32,
+}
+
+/// How a pending impl's header may meet an application.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meeting {
+    /// Under any substitution of the variables of either.
+    Unify,
+    /// The application is an instance of the header: its variables stand for any type.
+    Instance,
 }
 
 impl PendingImpl {
-    fn may_match(&self, trait_id: TraitId, input_tys: &[Type]) -> bool {
+    fn may_match(&self, trait_id: TraitId, input_tys: &[Type], meeting: Meeting) -> bool {
         self.trait_id == trait_id
             && self
                 .input_tys
                 .as_ref()
-                .is_none_or(|header| all_may_match(header, input_tys, 0))
+                .is_none_or(|header| all_may_match(header, input_tys, 0, meeting))
     }
 }
 
@@ -43,16 +71,30 @@ impl PendingImpl {
 #[derive(Debug, Default)]
 pub(crate) struct PendingImpls {
     impls: Vec<PendingImpl>,
+    /// The pending impls that the item being inferred no longer waits for to decide an output
+    /// of its contract, as they cannot be inferred before it.
+    released_waits: BTreeSet<ImplAstIndex>,
     /// The indices of the pending impls that an answer depended on.
     blockers: RefCell<BTreeSet<ImplAstIndex>>,
+    /// The indices of the pending impls that may decide an output of the contract.
+    waits: RefCell<BTreeSet<ImplAstIndex>>,
 }
 
 impl PendingImpls {
     pub(crate) fn new(impls: Vec<PendingImpl>) -> Self {
         Self {
             impls,
+            released_waits: BTreeSet::new(),
             blockers: RefCell::default(),
+            waits: RefCell::default(),
         }
+    }
+
+    /// These pending impls, for an item that no longer waits for those of `released` to decide
+    /// an output of its contract.
+    pub(crate) fn releasing_waits(mut self, released: BTreeSet<ImplAstIndex>) -> Self {
+        self.released_waits = released;
+        self
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -65,12 +107,58 @@ impl PendingImpls {
     /// Call this where the visible impls would otherwise conclude that none, or a single one,
     /// applies.
     pub(crate) fn blocks(&self, trait_id: TraitId, input_tys: &[Type]) -> bool {
+        self.block(trait_id, input_tys, Meeting::Unify)
+    }
+
+    /// The pending impls that may apply to the application of `trait_id` at `input_tys`
+    /// whatever its variables are, the application being an instance of their header, and that
+    /// are not known before they are inferred: an answer about which impl applies rests on them.
+    pub(crate) fn instances_of(
+        &self,
+        trait_id: TraitId,
+        input_tys: &[Type],
+    ) -> impl Iterator<Item = ImplAstIndex> {
+        self.impls
+            .iter()
+            .filter(move |imp| {
+                // An impl whose interface is known is already a candidate.
+                imp.interface.is_none()
+                    && !self.released_waits.contains(&imp.index)
+                    && imp.may_match(trait_id, input_tys, Meeting::Instance)
+            })
+            .map(|imp| imp.index)
+    }
+
+    /// The pending impls that may apply to the application of `trait_id` at `input_tys` once
+    /// its variables are given, as [`Self::instances_of`] for the application as it is.
+    pub(crate) fn meeting(
+        &self,
+        trait_id: TraitId,
+        input_tys: &[Type],
+    ) -> impl Iterator<Item = ImplAstIndex> {
+        self.impls
+            .iter()
+            .filter(move |imp| {
+                imp.interface.is_none()
+                    && !self.released_waits.contains(&imp.index)
+                    && imp.may_match(trait_id, input_tys, Meeting::Unify)
+            })
+            .map(|imp| imp.index)
+    }
+
+    /// Make the item wait for the pending impls `impls`, which an answer rests on. Unlike a
+    /// blocker, a wait ends when the impls it is for cannot be inferred before the item.
+    pub(crate) fn wait_for(&self, impls: impl IntoIterator<Item = ImplAstIndex>) {
+        self.waits.borrow_mut().extend(impls);
+    }
+
+    fn block(&self, trait_id: TraitId, input_tys: &[Type], meeting: Meeting) -> bool {
         if self.impls.is_empty() {
             return false;
         }
         let mut blocked = false;
         for imp in &self.impls {
-            if imp.may_match(trait_id, input_tys) {
+            if imp.may_match(trait_id, input_tys, meeting) {
                 self.blockers.borrow_mut().insert(imp.index);
                 blocked = true;
             }
@@ -89,6 +177,19 @@ impl PendingImpls {
     /// The source indices of the pending impls that an answer depended on, in source order.
     pub(crate) fn blockers(&self) -> Vec<ImplAstIndex> {
         self.blockers.borrow().iter().copied().collect()
+    }
+
+    /// The interfaces of the pending impls of `trait_id` whose interface is known.
+    pub(crate) fn interfaces(&self, trait_id: TraitId) -> impl Iterator<Item = &PendingInterface> {
+        self.impls
+            .iter()
+            .filter(move |imp| imp.trait_id == trait_id)
+            .filter_map(|imp| imp.interface.as_ref())
+    }
+
+    /// The source indices of the pending impls that the item waits for, in source order.
+    pub(crate) fn waits(&self) -> Vec<ImplAstIndex> {
+        self.waits.borrow().iter().copied().collect()
     }
 }
 
@@ -141,33 +242,35 @@ impl Drop for CandidateSearch {
 /// Beyond this depth, types are assumed to match: recursive types unfold indefinitely.
 const MATCH_DEPTH_LIMIT: usize = 64;
 
-/// Whether some substitution of the type variables of `header` and `query` may make them the
-/// same type. Effects and mutability are not compared, and a variable occurring
-/// twice may stand for different types: the answer errs towards "may match".
-fn types_may_match(header: Type, query: Type, depth: usize) -> bool {
+/// Whether some substitution of the type variables of `header`, and of `query` unless they meet
+/// as an instance, may make them the same type. Effects and mutability are not compared, and a
+/// variable occurring twice may stand for different types: the answer errs towards "may match".
+fn types_may_match(header: Type, query: Type, depth: usize, meeting: Meeting) -> bool {
     if depth > MATCH_DEPTH_LIMIT {
         return true;
     }
     let depth = depth + 1;
     use TypeKind::*;
     match (&*header.data(), &*query.data()) {
-        (Variable(_), _) | (_, Variable(_)) => true,
+        (Variable(_), _) => true,
+        (_, Variable(_)) => meeting == Meeting::Unify,
         (Never, Never) => true,
         (Native(header), Native(query)) => {
             header.bare_ty == query.bare_ty
-                && all_may_match(&header.arguments, &query.arguments, depth)
+                && all_may_match(&header.arguments, &query.arguments, depth, meeting)
         }
         (Named(header), Named(query)) => {
-            header.def == query.def && all_may_match(&header.params, &query.params, depth)
+            header.def == query.def && all_may_match(&header.params, &query.params, depth, meeting)
         }
-        (Tuple(header), Tuple(query)) => all_may_match(header, query, depth),
+        (Tuple(header), Tuple(query)) => all_may_match(header, query, depth, meeting),
         (Record(header), Record(query)) | (Variant(header), Variant(query)) => {
             header.len() == query.len()
                 && header
                     .iter()
                     .zip(query)
                     .all(|((header_name, header), (query_name, query))| {
-                        header_name == query_name && types_may_match(*header, *query, depth)
+                        header_name == query_name
+                            && types_may_match(*header, *query, depth, meeting)
                     })
         }
         (Function(header), Function(query)) => {
@@ -176,20 +279,20 @@ fn types_may_match(header: Type, query: Type, depth: usize) -> bool {
                     .args
                     .iter()
                     .zip(&query.args)
-                    .all(|(header, query)| types_may_match(header.ty, query.ty, depth))
-                && types_may_match(header.ret, query.ret, depth)
+                    .all(|(header, query)| types_may_match(header.ty, query.ty, depth, meeting))
+                && types_may_match(header.ret, query.ret, depth, meeting)
         }
         (Subscript(_), Subscript(_)) => true,
         _ => false,
     }
 }
 
-fn all_may_match(headers: &[Type], queries: &[Type], depth: usize) -> bool {
+fn all_may_match(headers: &[Type], queries: &[Type], depth: usize, meeting: Meeting) -> bool {
     headers.len() == queries.len()
         && headers
             .iter()
             .zip(queries)
-            .all(|(header, query)| types_may_match(*header, *query, depth))
+            .all(|(header, query)| types_may_match(*header, *query, depth, meeting))
 }
 
 #[cfg(test)]
@@ -208,7 +311,7 @@ mod tests {
     #[test]
     fn headers_match_any_substitution_of_either_side() {
         let var = Type::variable_id;
-        let may_match = |header, query| types_may_match(header, query, 0);
+        let may_match = |header, query| types_may_match(header, query, 0, Meeting::Unify);
         assert!(may_match(var(0), int_type()));
         assert!(may_match(int_type(), var(0)));
         assert!(may_match(array_type(var(0)), array_type(int_type())));
@@ -248,11 +351,13 @@ mod tests {
                 index: ImplAstIndex::new(1),
                 trait_id: trait_id(0),
                 input_tys: Some(vec![int_type()]),
+                interface: None,
             },
             PendingImpl {
                 index: ImplAstIndex::new(3),
                 trait_id: trait_id(1),
                 input_tys: None,
+                interface: None,
             },
         ]);
         assert!(!pending.blocks(trait_id(0), &[bool_type()]));
@@ -275,16 +380,19 @@ mod tests {
                 index: ImplAstIndex::new(0),
                 trait_id: trait_id(0),
                 input_tys: None,
+                interface: None,
             },
             PendingImpl {
                 index: ImplAstIndex::new(1),
                 trait_id: trait_id(1),
                 input_tys: None,
+                interface: None,
             },
             PendingImpl {
                 index: ImplAstIndex::new(2),
                 trait_id: trait_id(2),
                 input_tys: None,
+                interface: None,
             },
         ]));
         pending.blocks(trait_id(0), &[int_type()]);
@@ -309,11 +417,13 @@ mod tests {
                 index: ImplAstIndex::new(0),
                 trait_id: trait_id(0),
                 input_tys: None,
+                interface: None,
             },
             PendingImpl {
                 index: ImplAstIndex::new(1),
                 trait_id: trait_id(1),
                 input_tys: None,
+                interface: None,
             },
         ]));
         {

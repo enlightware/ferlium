@@ -87,7 +87,7 @@ impl UnifiedTypeInference {
         substitute_type(ty, &mut NormalizeTypes(self)).map_err(too_large)
     }
 
-    pub(super) fn normalize_types(&mut self, tys: &[Type]) -> Result<Vec<Type>> {
+    pub(crate) fn normalize_types(&mut self, tys: &[Type]) -> Result<Vec<Type>> {
         substitute_types(tys, &mut NormalizeTypes(self)).map_err(too_large)
     }
 
@@ -126,6 +126,12 @@ impl UnifiedTypeInference {
 
     pub fn substitute_in_types(&mut self, tys: &[Type]) -> Result<Vec<Type>> {
         substitute_types(tys, &mut SubstituteTypes::new(self)).map_err(too_large)
+    }
+
+    /// `tys` with their type and mode variables as inference holds them, and their effects as
+    /// they are written.
+    pub(super) fn substitute_type_variables_in_types(&mut self, tys: &[Type]) -> Result<Vec<Type>> {
+        substitute_types(tys, &mut SubstituteTypeVariables(self)).map_err(too_large)
     }
 
     pub fn substitute_in_types_in_place(&mut self, tys: &mut [Type]) -> Result<()> {
@@ -588,6 +594,26 @@ impl TypeSubstituer for SubstituteTypes<'_> {
             effects.extend(&self.substitute_effect_var(var));
         }
         effects
+    }
+}
+
+/// Substitution of type and mode variables alone: effects stay as they are written.
+struct SubstituteTypeVariables<'a>(&'a mut UnifiedTypeInference);
+impl TypeSubstituer for SubstituteTypeVariables<'_> {
+    fn substitute_type(&mut self, ty: Type) -> Type {
+        self.0.substitute_type_lookup(ty)
+    }
+
+    fn substitute_mut_type(&mut self, mut_ty: MutType) -> MutType {
+        self.0.substitute_mut_lookup(mut_ty)
+    }
+
+    fn substitute_effect_type(&mut self, eff_ty: &EffType) -> EffType {
+        eff_ty.clone()
+    }
+
+    fn affects_type(&mut self, ty: Type) -> bool {
+        self.0.variables_affect_type(ty, |_, _| false)
     }
 }
 

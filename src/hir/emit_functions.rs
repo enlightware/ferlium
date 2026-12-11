@@ -684,11 +684,43 @@ fn with_undeclared_requirement_effects<'a>(
 
 /// Whether `a` and `b` are applications of one trait at the same inputs, which their outputs
 /// are then the same for.
-fn same_trait_application(a: &PubTypeConstraint, b: &PubTypeConstraint) -> bool {
+pub(super) fn same_trait_application(a: &PubTypeConstraint, b: &PubTypeConstraint) -> bool {
     matches!((a, b), (
         PubTypeConstraint::HaveTrait { trait_id: a_trait, input_tys: a_inputs, .. },
         PubTypeConstraint::HaveTrait { trait_id: b_trait, input_tys: b_inputs, .. },
     ) if a_trait == b_trait && a_inputs == b_inputs)
+}
+
+/// Whether `a` and `b` are the same application, see [`same_trait_application`], with output
+/// effects that they state differently.
+fn states_other_effects(a: &PubTypeConstraint, b: &PubTypeConstraint) -> bool {
+    same_trait_application(a, b)
+        && matches!((a, b), (
+            PubTypeConstraint::HaveTrait { output_effs: a_effs, .. },
+            PubTypeConstraint::HaveTrait { output_effs: b_effs, .. },
+        ) if a_effs != b_effs)
+}
+
+/// Adds the requirements that a partial clause writes to `ty_inf`, which publishes them. With
+/// those they imply, they are the contract, through which the prerequisites of an
+/// implementation hold.
+fn declare_partial_clause(
+    written: Vec<PubTypeConstraint>,
+    own_head: Option<&PubTypeConstraint>,
+    env: ModuleEnv<'_>,
+    ty_inf: &mut TypeInference,
+) {
+    let mut contract = Vec::new();
+    for requirement in &written {
+        if own_head.is_some_and(|head| same_trait_application(head, requirement)) {
+            continue;
+        }
+        push_with_implied(requirement.clone(), env, &mut contract, ty_inf);
+    }
+    ty_inf.add_published_contract(contract);
+    for constraint in written {
+        ty_inf.add_pub_constraint(constraint);
+    }
 }
 
 /// What a complete `where` clause gives to the inference of what it is of.
@@ -730,6 +762,7 @@ impl CompleteClause {
             .cloned()
             .collect::<Vec<_>>();
         let mut implied = Vec::new();
+        let mut stated_again = Vec::new();
         for requirement in &implying {
             let span = requirement.use_site();
             let mut implication = Vec::new();
@@ -753,6 +786,11 @@ impl CompleteClause {
                     for (output, same_output) in output_tys.iter().zip(same_output_tys) {
                         ty_inf.add_same_type_constraint(*output, *same_output, span);
                     }
+                    // Its output effects are stated with those of the other, as those of
+                    // two written requirements of one application are, whichever comes first.
+                    if states_other_effects(same, &constraint) {
+                        stated_again.push(constraint.instantiate_location_cloned(span));
+                    }
                     continue;
                 }
                 implied.push(constraint.instantiate_location_cloned(span));
@@ -767,6 +805,11 @@ impl CompleteClause {
             Vec::new()
         };
         let mut derived = Vec::new();
+        if !implied_as_givens {
+            // With those written, which state the outputs of their applications with them.
+            let contract = written.iter().chain(&implied).chain(&stated_again);
+            ty_inf.add_published_contract(contract.cloned());
+        }
         for constraint in implied.iter().cloned() {
             if !implied_as_givens {
                 ty_inf.add_pub_constraint(constraint);
@@ -781,7 +824,19 @@ impl CompleteClause {
                 derived.push(constraint);
             }
         }
-        ty_inf.add_derived_constraints(&written, derived);
+        // One stated again is known to hold as the other implied ones are.
+        for constraint in stated_again {
+            if implied_as_givens {
+                derived.push(constraint);
+            } else {
+                ty_inf.add_pub_constraint(constraint);
+            }
+        }
+        // Where the implied requirements are published, the published contract holds the
+        // written ones with them, for the function that they are of.
+        if implied_as_givens {
+            ty_inf.add_derived_constraints(&written, derived);
+        }
         let mut leaves = written;
         leaves.extend(implied);
         Self { leaves, held }
@@ -2439,6 +2494,9 @@ where
         // what this pass does to the module.
         ty_inf.ignore_effects();
         output.impls.ignores_effects = true;
+        // The functions use each other's types as they are here, so their generics are one:
+        // only its function tells which contract a requirement is of.
+        ty_inf.track_requirement_owners();
     }
     if matches!(mode, GroupMode::Settle { .. }) {
         ty_inf.track_requirement_owners();
@@ -2626,6 +2684,16 @@ fn declare_trait_impl(
         // Variables of a header without generic parameters are holes to infer.
         if !trait_ctx.generic_type_params.is_empty() {
             ty_inf.add_declared_generics(ty_subst.values().copied());
+            // A generic that the header does not write in its inputs is determined by them.
+            if let Some(for_trait) = trait_ctx.for_trait {
+                let in_inputs = collect_ty_vars(&for_trait.input_tys());
+                ty_inf.add_determined_generics(
+                    explicit_quantifiers
+                        .iter()
+                        .filter(|var| !in_inputs.contains(var))
+                        .filter_map(|var| ty_subst.get(var).copied()),
+                );
+            }
         }
         // The names that the header gives, declared or not, name types in all its methods.
         let declared = trait_ctx.generic_type_params.iter().map(|(name, _)| *name);
@@ -2799,9 +2867,18 @@ fn declare_trait_impl(
     });
     let complete_clause = match trait_ctx.impl_where_kind {
         WhereClauseKind::Partial => {
-            for constraint in written {
-                ty_inf.add_pub_constraint(constraint);
-            }
+            let own_head = explicit_trait_impl
+                .as_ref()
+                .map(|(explicit_input_tys, ..)| {
+                    PubTypeConstraint::new_have_trait(
+                        trait_ctx.trait_id,
+                        explicit_input_tys.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        trait_ctx.span,
+                    )
+                });
+            declare_partial_clause(written, own_head.as_ref(), *module_env, ty_inf);
             None
         }
         WhereClauseKind::Complete => {
@@ -2826,15 +2903,13 @@ fn declare_trait_impl(
             ))
         }
     };
-    let self_given = Some(
-        ty_inf.add_given_constraint(PubTypeConstraint::new_have_trait(
-            trait_ctx.trait_id,
-            input_tys.clone(),
-            output_tys.clone(),
-            output_effs.clone(),
-            trait_ctx.span,
-        )),
-    );
+    let self_given = Some(ty_inf.add_own_impl_given(PubTypeConstraint::new_have_trait(
+        trait_ctx.trait_id,
+        input_tys.clone(),
+        output_tys.clone(),
+        output_effs.clone(),
+        trait_ctx.span,
+    )));
     let trait_output = EmitTraitOutput {
         evidence_plan: Default::default(),
         input_tys,
@@ -3073,11 +3148,10 @@ where
             .map(|constraint| constraint.map(&mut AnnotationTypeMapper::new(ty_inf, Some(&subst))))
             .collect::<Vec<_>>();
         let declared_requirements = ty_inf.constraint_scope_start();
+        let declared_contracts = ty_inf.published_contract_scope_start();
         let complete = match where_kind {
             WhereClauseKind::Partial => {
-                for constraint in written {
-                    ty_inf.add_pub_constraint(constraint);
-                }
+                declare_partial_clause(written, None, ModuleEnv::new(output, others), ty_inf);
                 None
             }
             // The bodies of a subscript share the requirements of the first.
@@ -3096,6 +3170,7 @@ where
         if let GroupMode::Settle { slots, .. } = mode {
             // A declared requirement is of its function, as those that its body makes.
             ty_inf.own_constraints_since(declared_requirements, slots[unit]);
+            ty_inf.own_published_contracts_since(declared_contracts, slots[unit]);
         }
         let attrs = validate_function_attributes(
             attributes,
@@ -3194,13 +3269,28 @@ where
                         .or_insert_with(|| ty_inf.fresh_rigid_effect_var_ty(None));
                 }
                 ty_inf.add_declared_generics(scheme.ty_quantifiers.iter().map(|var| subst.0[var]));
+                // The inputs of the trait determine its other types, as those of an impl do.
+                let input_vars = match scheme.constraints.first() {
+                    Some(PubTypeConstraint::HaveTrait { input_tys, .. }) => {
+                        collect_ty_vars(input_tys)
+                    }
+                    _ => Vec::new(),
+                };
+                ty_inf.add_determined_generics(
+                    scheme
+                        .ty_quantifiers
+                        .iter()
+                        .filter(|var| !input_vars.contains(var))
+                        .map(|var| subst.0[var]),
+                );
                 Ok::<_, InternalCompilationError>(scheme.instantiate_simple(&subst))
             })
             .transpose()?;
         if let Some(declared) = &declared_signature {
             ty_inf.add_fn_subtype_constraint_without_effects(&fn_type, *span, &declared.ty, *span);
+            // The trait and the parents it requires: the default serves any implementation.
             for constraint in &declared.constraints {
-                ty_inf.add_given_constraint(constraint.clone());
+                ty_inf.add_own_impl_given(constraint.clone());
             }
         }
         declared_signatures.push(declared_signature);
@@ -3277,6 +3367,11 @@ where
             output.name_function_with_visibility(id, name.0, *visibility);
         }
         local_fns.push(id);
+        if matches!(mode, GroupMode::Discover) {
+            // As where the contracts are settled, see above: here the function is only known now.
+            ty_inf.own_constraints_since(declared_requirements, local_fns[unit]);
+            ty_inf.own_published_contracts_since(declared_contracts, local_fns[unit]);
+        }
         function_annotation_substs.push(annotation_subst);
         ty_inf.add_declared_generics(explicit_root_tys.iter().copied());
         function_explicit_root_tys.push(explicit_root_tys);
@@ -3877,7 +3972,7 @@ where
         let mut solver = trait_solver_from_module!(output, others);
         ty_inf.finalize_type_bounds(&mut solver, solver_arena)?;
         ty_inf.resolve_defaults_to_fixed_point(&scope, &mut solver, solver_arena)?;
-        ty_inf.finalize_type_bounds(&mut solver, solver_arena)?;
+        ty_inf.finish_type_bounds(&mut solver, solver_arena)?;
         let generated = solver.finish().commit(
             &mut output.functions,
             &mut output.def_table,
@@ -3929,23 +4024,25 @@ where
         minimize_body_effects(output, &[], head_effect_vars, ty_inf)?;
         ty_inf.finalize_effects()?;
 
-        // Body inference may not specialize written generics. Context reduction below may
-        // determine output-only variables from functional dependencies; its input roots
+        // Body inference may not specialize written generics. An implementation that applies
+        // to a requirement may fix one that the inputs determine, and context reduction below
+        // may determine output-only variables from functional dependencies; the input roots
         // remain rigid throughout.
         let impl_ctx = &trait_ctx;
-        let resolved_roots = (0..impl_ctx.generic_type_params.len())
-            .map(|index| {
-                let ty = impl_annotation_subst
-                    .as_ref()
-                    .and_then(|(subst, _)| subst.get(&TypeVar::new(index as u32)))
-                    .expect("a written impl generic has a type variable");
-                ty_inf.substitute_in_type(*ty)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        distinct_written_type_vars(impl_ctx.generic_type_params, resolved_roots, || {
-            GenericParamsOwner::TraitImpl {
-                trait_name: impl_ctx.trait_def.name,
+        let mut params = Vec::new();
+        let mut resolved_roots = Vec::new();
+        for (index, param) in impl_ctx.generic_type_params.iter().enumerate() {
+            let ty = *impl_annotation_subst
+                .as_ref()
+                .and_then(|(subst, _)| subst.get(&TypeVar::new(index as u32)))
+                .expect("a written impl generic has a type variable");
+            if !ty_inf.is_determined_by_impls(ty)? {
+                params.push(*param);
+                resolved_roots.push(ty_inf.substitute_in_type(ty)?);
             }
+        }
+        distinct_written_type_vars(&params, resolved_roots, || GenericParamsOwner::TraitImpl {
+            trait_name: impl_ctx.trait_def.name,
         })?;
 
         // The layout getters generated for a `Value` impl are part of its body, so what they read
@@ -4748,7 +4845,7 @@ fn determine_function_types(
                 ty_inf.resolve_defaults_to_fixed_point(&scope, &mut solver, solver_arena)?;
             }
         }
-        ty_inf.finalize_type_bounds(&mut solver, solver_arena)?;
+        ty_inf.finish_type_bounds(&mut solver, solver_arena)?;
         let generated = solver.finish().commit(
             &mut output.functions,
             &mut output.def_table,

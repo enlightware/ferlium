@@ -1126,8 +1126,9 @@ fn effect_prerequisites_overlap_by_resolution_polarities() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn effect_prerequisites_do_not_separate_impls() {
-    // Effects never select impls, even when no provider meets either requirement.
+fn effect_prerequisites_that_no_provider_meets_are_errors() {
+    // The provider applies to `W<T>`, so its output effect is that of the requirement, which
+    // neither a `read` nor a `write` bound fits: each impl requires what cannot hold.
     for (prelude, trait_name) in [
         // Accepting only pure callbacks satisfies neither a `read` nor a `write` bound.
         (
@@ -1143,7 +1144,10 @@ fn effect_prerequisites_do_not_separate_impls() {
         ),
     ] {
         for source in effect_prerequisite_impls(prelude, trait_name) {
-            expect_overlap(&source);
+            match TestSession::new().fail_compilation(&source).into_inner() {
+                CompilationErrorImpl::TraitOutputEffectMismatch { .. } => {}
+                other => panic!("expected TraitOutputEffectMismatch, got {other:?}"),
+            }
         }
     }
 }

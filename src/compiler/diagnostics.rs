@@ -185,6 +185,8 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | UnresolvedConstraints { span, .. }
         | PrivateRequirementInPublicContract { span, .. }
         | UndeclaredRequirement { span, .. }
+        | OutputEffectNotChosen { span, .. }
+        | GenericFixedByImpl { span, .. }
         | PrivateNameInPublicContract { span, .. }
         | InvalidVariantConstructor { span }
         | VariantNameConflictsWithType { span, .. }
@@ -359,6 +361,10 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
             ..
         }
         | TraitSolverRecursionLimitExceeded {
+            fn_span: instantiation_span,
+            ..
+        }
+        | ApplyingImplUnknown {
             fn_span: instantiation_span,
             ..
         }

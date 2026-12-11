@@ -183,6 +183,24 @@ pub(crate) struct EffectSolverSnapshot {
     publishing: bool,
 }
 
+/// Which effect relations an [`EffectSolver`] makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EffectRelating {
+    /// Every equality and inclusion.
+    #[default]
+    All,
+    /// None: every equality and inclusion holds and leaves no trace.
+    Nothing,
+    /// Those of a trial, which answers a question and is rolled back. The variables made
+    /// before `first` are atoms, as rigid variables are, so relating keeps every choice that
+    /// they leave open. A variable of the trial is given no ceiling: its least solution then
+    /// depends on no order, until the trial reads it there, see
+    /// [`EffectSolver::read_at_least_solution`], and it is that row from then on. So a relation
+    /// fails only between rows, which leaves nothing behind: it is left out rather than
+    /// reported, as it may hold once the variables made before are solved.
+    Trial { first: EffectVar },
+}
+
 /// Solver state for inferred effect variables and effect relations.
 ///
 /// Every inclusion is split per solvable variable into lower bounds, ceilings and masked
@@ -207,10 +225,12 @@ pub(crate) struct EffectSolver {
     substitution_revision: Revision,
     /// The declared names of rigid variables, for diagnostics.
     rigid_names: FxHashMap<EffectVar, Ustr>,
-    /// Whether effects are no longer related, see [`Self::ignore_effects`].
-    ignores_effects: bool,
+    /// Which effect relations are made, see [`EffectRelating`].
+    relating: EffectRelating,
     /// Snapshots not yet rolled back or committed: ena records every change while one is open.
     open_snapshots: usize,
+    /// Whether a relation of a trial is being made: what it is made of fails with it.
+    in_trial_relation: bool,
 }
 
 /// The substitution of class roots once effects are finalized.
@@ -263,7 +283,17 @@ impl EffectSolver {
     /// Stop relating effects: every equality and inclusion asked from now on holds, and leaves
     /// no trace. This is for an inference that only seeks types, which effects do not decide.
     pub(crate) fn ignore_effects(&mut self) {
-        self.ignores_effects = true;
+        self.relating = EffectRelating::Nothing;
+    }
+
+    /// Set which effect relations are made, and return which were before.
+    pub(crate) fn set_relating(&mut self, relating: EffectRelating) -> EffectRelating {
+        mem::replace(&mut self.relating, relating)
+    }
+
+    /// Whether the relations made are those of a trial, see [`EffectRelating::Trial`].
+    pub(crate) fn in_trial(&self) -> bool {
+        matches!(self.relating, EffectRelating::Trial { .. })
     }
 
     /// The written names of the variables in `rows`, for a diagnostic.
@@ -536,33 +566,36 @@ impl EffectSolver {
         target_span: Location,
         origin: EffectConstraintOrigin,
     ) -> Result<(), InternalCompilationError> {
-        if self.ignores_effects {
+        if self.relating == EffectRelating::Nothing {
             return Ok(());
         }
         self.ensure_effect_vars(current);
         self.ensure_effect_vars(target);
-        log::trace!("effect equality: {current} = {target}");
-        let current_row = self.resolve(current);
-        let target_row = self.resolve(target);
-        let (current_atoms, current_vars) = self.split_atoms(&current_row);
-        let (target_atoms, target_vars) = self.split_atoms(&target_row);
-        match (current_vars.as_slice(), target_vars.as_slice()) {
-            ([current_var], [target_var]) if current_var != target_var => {
-                if current_atoms.is_empty() && target_atoms.is_empty() {
-                    return self.union_vars(*current_var, *target_var, current_span, origin);
-                } else if current_atoms.is_empty() {
-                    return self.alias_var(*current_var, target_row, target_span, origin);
-                } else if target_atoms.is_empty() {
-                    return self.alias_var(*target_var, current_row, current_span, origin);
-                }
-            }
-            ([var], [_, _, ..]) if current_atoms.is_empty() => {
-                return self.alias_var(*var, target_row, target_span, origin);
-            }
-            ([_, _, ..], [var]) if target_atoms.is_empty() => {
-                return self.alias_var(*var, current_row, current_span, origin);
-            }
-            _ => {}
+        if !self.relates_in_trial() {
+            return self.unify_same_effect_as_stated(
+                current,
+                current_span,
+                target,
+                target_span,
+                origin,
+            );
+        }
+        // In a trial, an equality that is not unified is two relations: each direction gives
+        // what it can, and one that fails is left out alone, so what the other gives does not
+        // depend on which relation came first.
+        let mut unified = false;
+        self.relate_in_trial(|solver| {
+            unified = solver.unify_rows_where_exact(
+                current,
+                current_span,
+                target,
+                target_span,
+                origin.clone(),
+            )?;
+            Ok(())
+        })?;
+        if unified {
+            return Ok(());
         }
         self.add_effect_inclusion_with_origin(
             current,
@@ -572,6 +605,93 @@ impl EffectSolver {
             origin.clone(),
         )?;
         self.add_effect_inclusion_with_origin(target, target_span, current, current_span, origin)
+    }
+
+    /// Whether a relation asked now is one of a trial, rather than part of one being made.
+    fn relates_in_trial(&self) -> bool {
+        matches!(self.relating, EffectRelating::Trial { .. }) && !self.in_trial_relation
+    }
+
+    /// Make a relation in a trial: one that fails is left out, see [`EffectRelating::Trial`].
+    fn relate_in_trial(
+        &mut self,
+        relation: impl FnOnce(&mut Self) -> Result<(), InternalCompilationError>,
+    ) -> Result<(), InternalCompilationError> {
+        self.in_trial_relation = true;
+        let snapshot = self.snapshot();
+        let related = relation(self);
+        self.in_trial_relation = false;
+        if related.is_ok() {
+            self.commit(snapshot);
+        } else {
+            self.rollback_to(snapshot);
+        }
+        Ok(())
+    }
+
+    fn unify_same_effect_as_stated(
+        &mut self,
+        current: &EffType,
+        current_span: Location,
+        target: &EffType,
+        target_span: Location,
+        origin: EffectConstraintOrigin,
+    ) -> Result<(), InternalCompilationError> {
+        log::trace!("effect equality: {current} = {target}");
+        if self.unify_rows_where_exact(
+            current,
+            current_span,
+            target,
+            target_span,
+            origin.clone(),
+        )? {
+            return Ok(());
+        }
+        self.add_effect_inclusion_with_origin(
+            current,
+            current_span,
+            target,
+            target_span,
+            origin.clone(),
+        )?;
+        self.add_effect_inclusion_with_origin(target, target_span, current, current_span, origin)
+    }
+
+    /// Unify the rows of an equality where that is exact, see [`Self::unify_same_effect`];
+    /// false if it is to be kept as two inclusions.
+    fn unify_rows_where_exact(
+        &mut self,
+        current: &EffType,
+        current_span: Location,
+        target: &EffType,
+        target_span: Location,
+        origin: EffectConstraintOrigin,
+    ) -> Result<bool, InternalCompilationError> {
+        let current_row = self.resolve(current);
+        let target_row = self.resolve(target);
+        let (current_atoms, current_vars) = self.split_atoms(&current_row);
+        let (target_atoms, target_vars) = self.split_atoms(&target_row);
+        match (current_vars.as_slice(), target_vars.as_slice()) {
+            ([current_var], [target_var]) if current_var != target_var => {
+                if current_atoms.is_empty() && target_atoms.is_empty() {
+                    self.union_vars(*current_var, *target_var, current_span, origin)?;
+                } else if current_atoms.is_empty() {
+                    self.alias_var(*current_var, target_row, target_span, origin)?;
+                } else if target_atoms.is_empty() {
+                    self.alias_var(*target_var, current_row, current_span, origin)?;
+                } else {
+                    return Ok(false);
+                }
+            }
+            ([var], [_, _, ..]) if current_atoms.is_empty() => {
+                self.alias_var(*var, target_row, target_span, origin)?;
+            }
+            ([_, _, ..], [var]) if target_atoms.is_empty() => {
+                self.alias_var(*var, current_row, current_span, origin)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     pub(crate) fn add_effect_inclusion(
@@ -803,10 +923,130 @@ impl EffectSolver {
         }
     }
 
-    fn is_rigid(&mut self, var: EffectVar) -> bool {
+    pub(super) fn is_rigid(&mut self, var: EffectVar) -> bool {
         self.ensure_var(var);
         let root = self.table.find(var);
         self.class(root).rigid
+    }
+
+    /// Whether inference gives no variable of `row`: they are all rigid.
+    pub(super) fn all_rigid(&mut self, row: &EffType) -> bool {
+        row.inner_vars().into_iter().all(|var| self.is_rigid(var))
+    }
+
+    /// Whether `var` is an atom where it is related: rigid, or made before a trial, see
+    /// [`EffectRelating::Trial`].
+    fn is_atom(&mut self, var: EffectVar) -> bool {
+        if self.is_rigid(var) {
+            return true;
+        }
+        let EffectRelating::Trial { first } = self.relating else {
+            return false;
+        };
+        let root = self.table.find(var);
+        self.class(root).smallest.unwrap_or(root) < first
+    }
+
+    /// Whether the bounds of `class` meet and make it a row. A class of a trial has a ceiling,
+    /// and is a row, only once read.
+    fn is_row(class: &EffectClass) -> bool {
+        class
+            .ceiling
+            .as_ref()
+            .is_some_and(|ceiling| ceiling.row == class.lower)
+    }
+
+    /// The classes that the variables `vars` stand for in a trial and that it may still solve:
+    /// neither atoms, nor read.
+    pub(crate) fn unread_classes(
+        &mut self,
+        vars: impl IntoIterator<Item = EffectVar>,
+    ) -> FxHashSet<EffectVar> {
+        let mut classes = FxHashSet::default();
+        let mut work = vars.into_iter().collect::<Vec<_>>();
+        while let Some(var) = work.pop() {
+            self.ensure_var(var);
+            if self.is_atom(var) {
+                continue;
+            }
+            let root = self.table.find(var);
+            let class = self.class(root);
+            match class.alias {
+                Some(alias) => work.extend(alias.inner_vars()),
+                None if Self::is_row(&class) => {}
+                None => {
+                    classes.insert(root);
+                }
+            }
+        }
+        classes
+    }
+
+    /// The classes of a trial that can still give effects to `classes`, themselves included:
+    /// those with an inclusion into them, as far as those that were read, which no longer
+    /// change. `None` if an inclusion that is still a disjunction could give them more: their
+    /// least solution is not known then.
+    pub(crate) fn upstream_if_settled(
+        &mut self,
+        classes: &FxHashSet<EffectVar>,
+    ) -> Option<FxHashSet<EffectVar>> {
+        let mut upstream = FxHashSet::default();
+        let mut work = classes.iter().copied().collect::<Vec<_>>();
+        loop {
+            while let Some(var) = work.pop() {
+                for root in self.unread_classes([var]) {
+                    if upstream.insert(root) {
+                        let predecessors = self.class(root).predecessors;
+                        work.extend(predecessors.into_iter().map(|(lower, _)| lower));
+                    }
+                }
+            }
+            // What a disjunction that reaches them holds below flows into them once it is
+            // materialized; one that does not hold yet gives them more then.
+            for inclusion in self.deferred_inclusions.clone() {
+                let upper = self.resolve(&inclusion.upper);
+                let (upper_atoms, upper_vars) = self.split_atoms(&upper);
+                if !upper_vars.iter().any(|var| upstream.contains(var)) {
+                    continue;
+                }
+                let lower = self.resolve(&inclusion.lower);
+                let (lower_atoms, lower_vars) = self.split_atoms(&lower);
+                let extra = lower_atoms.difference(&upper_atoms);
+                let lower_vars = lower_vars
+                    .into_iter()
+                    .filter(|var| !upper_vars.contains(var))
+                    .collect::<Vec<_>>();
+                if !self.disjunction_holds(&extra, &lower_vars, &upper_atoms, &upper_vars) {
+                    return None;
+                }
+                let below = self.unread_classes(lower_vars);
+                work.extend(below.into_iter().filter(|class| !upstream.contains(class)));
+            }
+            if work.is_empty() {
+                break;
+            }
+        }
+        Some(upstream)
+    }
+
+    /// Read the classes `classes` of a trial: each is from now on the row of its least
+    /// solution, which what is related after is checked against.
+    pub(crate) fn read_at_least_solution(&mut self, classes: &FxHashSet<EffectVar>) {
+        for &class in classes {
+            let root = self.table.find(class);
+            let lower = self.class(root).lower;
+            let source = BoundSource {
+                span: Location::new_synthesized(),
+                origin: EffectConstraintOrigin::Inference,
+            };
+            self.update_class(
+                root,
+                EffectClass {
+                    ceiling: Some(Ceiling { row: lower, source }),
+                    ..EffectClass::default()
+                },
+            );
+        }
     }
 
     /// Split a resolved row into its atoms and its solvable variables.
@@ -814,7 +1054,7 @@ impl EffectSolver {
         let mut atoms = row.primitive_effects();
         let mut vars = Vec::new();
         for var in row.inner_vars() {
-            if self.is_rigid(var) {
+            if self.is_atom(var) {
                 atoms.insert(Effect::Variable(var));
             } else {
                 vars.push(var);
@@ -857,16 +1097,9 @@ impl EffectSolver {
             self.ensure_var(var);
             let root = self.table.find(var);
             let class = self.class(root);
-            let visible = class.lower.clone();
-            match class.alias {
-                Some(alias) => resolved.extend(&self.resolve(&alias)),
-                None if class
-                    .ceiling
-                    .as_ref()
-                    .is_some_and(|ceiling| ceiling.row == visible) =>
-                {
-                    resolved.extend(&visible)
-                }
+            match &class.alias {
+                Some(alias) => resolved.extend(&self.resolve(alias)),
+                None if Self::is_row(&class) => resolved.extend(&class.lower),
                 None => resolved.insert(Effect::Variable(root)),
             }
         }
@@ -881,10 +1114,28 @@ impl EffectSolver {
         upper_span: Location,
         origin: EffectConstraintOrigin,
     ) -> Result<(), InternalCompilationError> {
-        if self.ignores_effects {
+        if self.relating == EffectRelating::Nothing {
             return Ok(());
         }
         log::trace!("effect inclusion: {lower} ⊆ {upper}");
+        if !self.relates_in_trial() {
+            return self.add_inclusion_as_stated(lower, lower_span, upper, upper_span, origin);
+        }
+        self.ensure_effect_vars(&lower);
+        self.ensure_effect_vars(&upper);
+        self.relate_in_trial(|solver| {
+            solver.add_inclusion_as_stated(lower, lower_span, upper, upper_span, origin)
+        })
+    }
+
+    fn add_inclusion_as_stated(
+        &mut self,
+        lower: EffType,
+        lower_span: Location,
+        upper: EffType,
+        upper_span: Location,
+        origin: EffectConstraintOrigin,
+    ) -> Result<(), InternalCompilationError> {
         let inclusion = EffectInclusion {
             lower,
             lower_span,
@@ -1115,6 +1366,10 @@ impl EffectSolver {
         ceiling: Ceiling,
         origin: &EffectConstraintOrigin,
     ) -> Result<(), InternalCompilationError> {
+        if matches!(self.relating, EffectRelating::Trial { .. }) {
+            // What a variable of a trial must fit in is checked when its proof is built.
+            return Ok(());
+        }
         let root = self.table.find(var);
         self.update_class(
             root,
@@ -1289,10 +1544,10 @@ impl EffectSolver {
             return self.publication_view().roots[&root].clone();
         }
         let representative = Self::representative(root, &class);
-        let visible = class.lower.clone();
-        match class.ceiling {
-            Some(ceiling) if ceiling.row == visible => visible,
-            _ => visible.union(&EffType::single_variable(representative)),
+        if Self::is_row(&class) {
+            class.lower
+        } else {
+            class.lower.union(&EffType::single_variable(representative))
         }
     }
 
@@ -1535,12 +1790,12 @@ impl UnifyValue for EffectVar {
 mod tests {
     use ustr::ustr;
 
-    use super::{EffectConstraintOrigin, EffectSolver};
+    use super::{EffectConstraintOrigin, EffectRelating, EffectSolver};
     use crate::{
         compiler::error::CompilationErrorImpl,
         module::{LocalTraitId, ModuleId, TraitId},
         parser::location::Location,
-        types::effects::{EffType, Effect, PrimitiveEffect},
+        types::effects::{EffType, Effect, EffectVar, PrimitiveEffect},
     };
 
     fn fallible() -> EffType {
@@ -2076,5 +2331,73 @@ mod tests {
         let parameter_row = solver.substitute(&parameter);
         assert!(parameter_row.to_single_variable().is_some());
         assert_eq!(solver.substitute(&result), fallible().union(&parameter_row));
+    }
+
+    /// In a trial, the variables made before it are atoms, a variable of the trial has no
+    /// ceiling, and one that is read is the row of its least solution from then on.
+    #[test]
+    fn a_trial_reads_variables_at_their_least_solution() {
+        let mut solver = EffectSolver::default();
+        let span = Location::new_synthesized();
+        let old = solver.fresh_var_ty();
+        let first = EffectVar::new(solver.var_count());
+        let snapshot = solver.snapshot();
+        let relating = solver.set_relating(EffectRelating::Trial { first });
+
+        // A variable made before bounds one of the trial as an atom does: it is not narrowed.
+        let own = solver.fresh_var();
+        let own_row = EffType::single_variable(own);
+        solver
+            .add_effect_inclusion(&old, span, &own_row, span)
+            .unwrap();
+        solver
+            .add_effect_inclusion(&fallible(), span, &own_row, span)
+            .unwrap();
+        let classes = solver.unread_classes([own]);
+        assert_eq!(solver.upstream_if_settled(&classes), Some(classes.clone()));
+
+        // What flows into a variable is read with it, and both keep their least solution.
+        let below = solver.fresh_var();
+        let below_row = EffType::single_variable(below);
+        solver
+            .add_effect_inclusion(&below_row, span, &own_row, span)
+            .unwrap();
+        let upstream = solver.upstream_if_settled(&classes).unwrap();
+        assert_eq!(upstream.len(), 2);
+        solver.read_at_least_solution(&upstream);
+        assert_eq!(solver.resolve(&own_row), fallible().union(&old));
+        assert_eq!(solver.resolve(&below_row), EffType::empty());
+        assert!(solver.unread_classes([own, below]).is_empty());
+
+        // What is given to a variable that was read is checked against it, and left out.
+        solver
+            .add_effect_inclusion(&read(), span, &below_row, span)
+            .unwrap();
+        assert_eq!(solver.resolve(&below_row), EffType::empty());
+
+        // A variable that was not read has no ceiling: its least solution does not depend on
+        // the order of what bounds it.
+        for rows in [
+            [EffType::empty(), fallible()],
+            [fallible(), EffType::empty()],
+        ] {
+            let other = solver.fresh_var();
+            let other_row = EffType::single_variable(other);
+            for row in &rows {
+                solver
+                    .unify_same_effect(&other_row, span, row, span)
+                    .unwrap();
+            }
+            let classes = solver.unread_classes([other]);
+            solver.read_at_least_solution(&classes);
+            assert_eq!(solver.resolve(&other_row), fallible());
+        }
+
+        solver.set_relating(relating);
+        solver.rollback_to(snapshot);
+        assert_eq!(
+            solver.knowledge(old.to_single_variable().unwrap()).lower,
+            EffType::empty()
+        );
     }
 }

@@ -7073,11 +7073,12 @@ fn the_bodies_of_a_recursive_subscript_have_one_set_of_requirements_and_each_its
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_recursive_subscript_whose_contracts_do_not_settle_is_refused() {
     // As a recursive function: each round of the recursion needs `Tr` at the effect that the
-    // round before gave, so no signature is found, and a written one is accepted.
+    // round before gave, and no implementation applies to it whatever `T` is, so no signature
+    // is found, and a written one is accepted.
     let prelude = indoc! { r#"
         struct Pair<A, B>(A, B)
         trait Tr<Self |-> ! Out> { fn tr(x: Self) -> int ! Out; }
-        impl<T, ! E> Tr for <Self = Pair<T, (() -> int ! E)> |-> ! Out = E> {
+        impl<! E> Tr for <Self = Pair<int, (() -> int ! E)> |-> ! Out = E> {
             fn tr(x) { (x.1)() + 1 }
         }
         fn step<T, ! E, O>(x: T, g: () -> int ! E) -> (() -> int ! O)

@@ -156,6 +156,11 @@ pub(crate) struct GroupReference {
 pub struct TypeInference {
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
     pub(super) given_constraints: Vec<PubTypeConstraint>,
+    /// The givens that are the implementation being inferred, given to its methods; or for a
+    /// default method, its trait and the parents that the trait requires, as it serves any
+    /// implementation. Each is its own answer: another implementation that applies to it is
+    /// not asked, as coherence relates them.
+    pub(super) own_impls: Vec<GivenId>,
     /// Requirements known to hold, for which the declaration supplies no evidence, such as one
     /// that a written requirement implies but whose dictionary does not hold: each gives its
     /// outputs to an application equal to it, which the definition answers if it mentions
@@ -164,8 +169,18 @@ pub struct TypeInference {
     /// The written requirements that the derived constraints follow from. With the written
     /// generics, their types are the contract, which the caller chooses.
     pub(super) contract_constraints: Vec<PubTypeConstraint>,
+    /// Requirements of the contract that inference publishes rather than holds, those of each
+    /// declaration together: those that a partial clause writes, and those that written
+    /// requirements imply when they are not given. A prerequisite of an implementation holds
+    /// through them, as through the others. Each is with the function that it is of, where
+    /// the functions of a group each have their contract.
+    pub(super) published_contract: Vec<(Option<LocalFunctionId>, Vec<PubTypeConstraint>)>,
     /// The type variables standing for generic parameters written by the enclosing declaration.
     pub(super) declared_generics: Vec<Type>,
+    /// The declared generics that the inputs of the declaration determine: those that the header
+    /// of an implementation writes only in its outputs. An implementation that applies to a
+    /// requirement of the contract may fix them, as their requirements determine them.
+    pub(super) determined_generics: Vec<Type>,
     /// The generics that the declarations write, which name the variables of an error.
     pub(super) written_generics: WrittenGenerics,
     /// For each function of a recursive group whose bodies are inferred together against their
@@ -772,6 +787,12 @@ impl TypeInference {
         self.declared_generics.extend(generics);
     }
 
+    /// Declare that the inputs of the declaration determine the declared generics `generics`,
+    /// see [`Self::determined_generics`].
+    pub(crate) fn add_determined_generics(&mut self, generics: impl IntoIterator<Item = Type>) {
+        self.determined_generics.extend(generics);
+    }
+
     /// Record that the declaration at `scope`, or each one of the inference if none, writes the
     /// type generics `tys` and the effect generics `effs`, by the variables that stand for them.
     pub(crate) fn add_written_generics(
@@ -936,6 +957,13 @@ impl TypeInference {
         id
     }
 
+    /// Give the implementation being inferred to its methods, see [`Self::own_impls`].
+    pub(crate) fn add_own_impl_given(&mut self, constraint: PubTypeConstraint) -> GivenId {
+        let id = self.add_given_constraint(constraint);
+        self.own_impls.push(id);
+        id
+    }
+
     /// Adds the requirements that `contract`, written requirements, imply but give no evidence
     /// for: see [`TypeInference::derived_constraints`].
     pub(crate) fn add_derived_constraints(
@@ -945,6 +973,28 @@ impl TypeInference {
     ) {
         self.contract_constraints.extend(contract.iter().cloned());
         self.derived_constraints.extend(derived);
+    }
+
+    /// Record the requirements of the contract of one declaration that are published, see
+    /// [`Self::published_contract`].
+    pub(crate) fn add_published_contract(
+        &mut self,
+        requirements: impl IntoIterator<Item = PubTypeConstraint>,
+    ) {
+        self.published_contract
+            .push((None, requirements.into_iter().collect()));
+    }
+
+    pub(crate) fn published_contract_scope_start(&self) -> usize {
+        self.published_contract.len()
+    }
+
+    /// The contracts published since `start` are of the function `owner`, as the requirements
+    /// declared with them are, see [`Self::own_constraints_since`].
+    pub(crate) fn own_published_contracts_since(&mut self, start: usize, owner: LocalFunctionId) {
+        for (function, _) in &mut self.published_contract[start..] {
+            *function = Some(owner);
+        }
     }
 
     pub(crate) fn constraint_scope_start(&self) -> usize {

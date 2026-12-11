@@ -1355,3 +1355,40 @@ fn ide_annotations_hint_a_header_once_and_right_after_it() {
         assert_eq!(annotated_ide_source(&mut compiler, src), expected);
     }
 }
+
+/// What an impl publishes is the same wherever it is placed among the impls that it uses: a
+/// circle of prerequisites through traits with outputs holds no more for an impl that could
+/// apply than it does when one is selected.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ide_annotations_of_an_impl_do_not_depend_on_its_place() {
+    let header = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Src<Self |-> Out> { fn src(x: Self) -> Out; }
+        trait Mk<Self |-> Out> { fn mk(x: Self) -> Out; }
+        trait Tg<Self |-> Out> { fn tg(x: Self) -> Out; }
+        trait Tr<A, B |-> Out> { fn tr(x: A, y: B) -> Out; }
+        trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }
+        trait Outer<Self |-> Out> { fn outer(x: Self) -> Out; }
+        impl<S, T> Tr for <A = [S], B = T |-> Out = bool> where W<[S], T>: Tg<Out = int> { fn tr(x: [S], y: T) -> bool { true } }
+        impl<S> Pick for <Self = [S] |-> Out = bool> { fn pick(x: [S]) -> bool { true } }
+    "# };
+    let outer = "impl<A, R> Outer for <Self = [A] |-> Out = (R,)> where [A]: Pick<Out = R>, [A]: Src<Out = int> { fn outer(x: [A]) -> (R,) { (pick(x),) } }\n";
+    let used = indoc! { r#"
+        impl<S, V, U> Tg for <Self = W<[S], V> |-> Out = int> where [S]: Src<Out = U>, Tr<A = [S], B = V |-> Out = U> { fn tg(x: W<[S], V>) -> int { 1 } }
+        impl<S, U> Mk for <Self = [S] |-> Out = int> where [S]: Src<Out = U> { fn mk(x: [S]) -> int { 1 } }
+        impl<S, U, V> Pick for <Self = [S] |-> Out = [bool]> where Tr<A = [S], B = V |-> Out = bool>, [S]: Mk<Out = U>, Tr<A = [S], B = U |-> Out = V> { fn pick(x: [S]) -> [bool] { [true] } }
+    "# };
+    let annotated_outer = |src: &str| {
+        let mut compiler = compile_source(src);
+        annotated_ide_source(&mut compiler, src)
+            .lines()
+            .find(|line| line.contains("Outer for"))
+            .expect("the impl of `Outer`")
+            .to_string()
+    };
+    let before = annotated_outer(&format!("{header}{outer}{used}"));
+    let after = annotated_outer(&format!("{header}{used}{outer}"));
+    assert_eq!(before, after);
+    assert!(before.contains("-> (R,) ⇨ (bool,)"), "{before}");
+}

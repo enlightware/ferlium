@@ -315,6 +315,10 @@ fn map_type_rec(
         return mapper.map_type(Type::variable(var));
     }
 
+    if let Some(mapped) = mapper.map_in_recursive_type(ty) {
+        return mapped;
+    }
+
     if let Some(index) = seen.get(&ty) {
         return Type::new_local(*index);
     }

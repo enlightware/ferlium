@@ -29,6 +29,13 @@ pub trait TypeMapper {
     fn affects_type(&mut self, _ty: Type) -> bool {
         true
     }
+
+    /// What the mapping of a recursive type puts in place of `ty`, a type that it reaches
+    /// which is not a variable, if not what walking it gives. A type that is walked is mapped
+    /// once, wherever the recursive type holds it.
+    fn map_in_recursive_type(&mut self, _ty: Type) -> Option<Type> {
+        None
+    }
 }
 
 /// Replace every effect row by the pure one, keeping the shape of the types.
