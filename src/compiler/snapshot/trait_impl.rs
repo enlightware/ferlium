@@ -326,14 +326,14 @@ impl SnapshotTraitImpls {
         value: &TraitImpls,
         graph: &mut SnapshotTypeGraphBuilder<'_>,
     ) -> Result<Self, SnapshotError> {
-        let mut concrete = value
+        // Trait searches use registration order, which can differ from implementation ID order.
+        let concrete = value
             .concrete_key_to_id
             .iter()
             .map(|(key, id)| Ok((SnapshotConcreteKey::capture(key, graph)?, *id)))
             .collect::<Result<Vec<_>, SnapshotError>>()?;
-        concrete.sort_by_key(|(_, id)| id.as_u32());
 
-        let mut blanket = value
+        let blanket = value
             .blanket_key_to_id
             .iter()
             .flat_map(|(trait_id, implementations)| {
@@ -345,7 +345,6 @@ impl SnapshotTraitImpls {
                 Ok((trait_id, SnapshotBlanketSubKey::capture(key, graph)?, id))
             })
             .collect::<Result<Vec<_>, SnapshotError>>()?;
-        blanket.sort_by_key(|(_, _, id)| id.as_u32());
 
         let mut generated_value = value
             .generated_value_key_to_id

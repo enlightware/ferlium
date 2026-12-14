@@ -1672,10 +1672,12 @@ fn successful_compilation_records_and_clears_warnings() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn discarded_pure_calls_warn_only_for_unused_results() {
     let mut session = test_compiler_session();
+    // Keep the two iterator calls in separate inference scopes so they do not share a Seq effect.
     let source = indoc! {r#"
         fn noop() { () }
         fn identity(x: int) { x }
         fn for_each(xs, f) { for x in xs { f(x); } }
+        fn call_fallible() { for_each([1], |x| idiv(1, x)); }
         fn bump(x: &mut int) { x += 1; x }
         fn example(xs: &mut [int], a: int, b: int) {
             noop();
@@ -1695,7 +1697,6 @@ fn discarded_pure_calls_warn_only_for_unused_results() {
         let f = identity;
         f(3);
         for_each([1], |x| ());
-        for_each([1], |x| idiv(1, x));
         lowercase("ABC");
         1 + 2;
         not true;
