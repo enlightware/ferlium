@@ -650,6 +650,10 @@ fn data_text_reports_invalid_input() {
     let mut session = TestSession::new();
 
     assert_eq!(
+        session.fail_run(r#"parse_data_text("[1)")"#),
+        SourceFailureKind::InvalidArgument("Expected `]` at byte 2".into())
+    );
+    assert_eq!(
         session.fail_run(r#"parse_data_text("\"\\u{D800}\"")"#),
         SourceFailureKind::InvalidArgument("Invalid unicode scalar value at byte 9".into())
     );

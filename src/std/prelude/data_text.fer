@@ -267,10 +267,8 @@ fn data_text_parser_consume(parser: &mut DataTextParser, expected: int) -> bool 
 
 fn data_text_parser_expect(parser: &mut DataTextParser, expected: int) {
 	if not data_text_parser_consume(parser, expected) {
-		data_text_parser_fail(
-			parser.byte_position,
-			f"Expected `{data_text_unicode_scalar_text(expected)}`",
-		)
+		let character = data_text_unicode_scalar_text(expected);
+		data_text_parser_fail(parser.byte_position, f"Expected `{character}`")
 	}
 }
 

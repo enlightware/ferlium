@@ -74,7 +74,9 @@ let f = 3.14;      // float
 let s = "hello";   // string
 ```
 
-Formatted strings use `f"..."` and evaluate to a `string`:
+Formatted strings use `f"..."`.
+Each placeholder contains the name of a local binding.
+Use `{{` and `}}` for literal braces.
 
 ```ferlium
 let a = 1;

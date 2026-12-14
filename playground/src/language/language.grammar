@@ -7,7 +7,9 @@
     UInt { $[0-9]$[0-9]* }
     BinaryInt { "0b" $[01]+ }
     HexInt { "0x" $[0-9a-fA-F]+ }
-    String { 'f'? '"' (!["\\] | "\\" _)* '"' }
+    // Keep the formatted string prefix inside the token, independent of surrounding parentheses.
+    String { quotedString | 'f' quotedString }
+    quotedString { '"' (!["\\] | "\\" _)* '"' }
     Boolean { "true" | "false" }
     LineComment[isolate] { "//" ![\n]* }
     BlockComment[isolate] { "/*" blockCommentRest }

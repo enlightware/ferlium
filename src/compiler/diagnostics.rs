@@ -188,6 +188,7 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | OutputEffectNotChosen { span, .. }
         | GenericFixedByImpl { span, .. }
         | PrivateNameInPublicContract { span, .. }
+        | InvalidBracesInStringFormatting { span }
         | InvalidVariantConstructor { span }
         | VariantNameConflictsWithType { span, .. }
         | ReservedName { span, .. }

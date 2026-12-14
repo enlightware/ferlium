@@ -3673,6 +3673,19 @@ fn string_formatting() {
         session.run(r#"fn nbr(x) { f" #{x}" } nbr(3)"#),
         string(" #3")
     );
+    assert_val_eq!(
+        session.run(r#"let café = 42; f"{{café}} = {{{  café  }}}""#),
+        string("{café} = {42}")
+    );
+    assert_val_eq!(
+        session.run(r#"let x = 1; f"\n{\tx }{x}{{}}""#),
+        string("\n11{}")
+    );
+    assert_val_eq!(session.run(r#"f"""#), string(""));
+    let s = r#"(( /* π */ f"π\n\u{1F600} { missing }" ))"#;
+    session
+        .fail_compilation(s)
+        .expect_undefined_var_in_string_formatting(s, "missing");
     let s = r#"f"hello {a} world""#;
     session
         .fail_compilation(s)
@@ -3681,6 +3694,31 @@ fn string_formatting() {
     session
         .fail_compilation(s)
         .expect_undefined_var_in_string_formatting(s, "b");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn string_formatting_rejects_invalid_braces() {
+    let mut session = TestSession::new();
+    for (source, invalid) in [
+        (r#"f"π {1+1}""#, "{1+1}"),
+        (r#"f"{show(a)}""#, "{show(a)}"),
+        (r#"(f"{a.b}")"#, "{a.b}"),
+        (r#"f"{}""#, "{}"),
+        (r#"f"{  }""#, "{  }"),
+        (r#"f"{outer{inner}}""#, "{"),
+        (r#"f"left {""#, "{"),
+        (r#"f"right }""#, "}"),
+        (r#"f"\nλ {}""#, "{}"),
+        (r#"f"\u{7b}a.b}""#, r"\u{7b}a.b}"),
+    ] {
+        match session.fail_compilation(source).into_inner() {
+            CompilationErrorImpl::InvalidBracesInStringFormatting { span } => {
+                assert_eq!(&source[span.as_range()], invalid);
+            }
+            other => panic!("unexpected error for {source}: {other:?}"),
+        }
+    }
 }
 
 #[test]

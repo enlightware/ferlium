@@ -5,8 +5,14 @@ use std::char::from_u32;
 
 /// Apply Rust-style string escapes to a string.
 pub(crate) fn apply_string_escapes(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars().peekable();
+    decode_string_escapes(s, |_, _| {})
+}
+
+/// Report the decoded and source byte positions immediately after each escape.
+/// Between these boundaries the two positions advance together.
+pub(crate) fn decode_string_escapes(s: &str, mut after_escape: impl FnMut(usize, usize)) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars();
 
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -76,6 +82,7 @@ pub(crate) fn apply_string_escapes(s: &str) -> String {
                     result.push('\\');
                 }
             }
+            after_escape(result.len(), s.len() - chars.as_str().len());
         } else {
             result.push(c);
         }

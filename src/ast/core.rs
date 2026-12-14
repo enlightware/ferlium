@@ -114,6 +114,19 @@ pub trait Phase: Sized {
     type TypeDefInModule: Debug + Clone;
 }
 
+/// The token span stays precise when parentheses widen the enclosing expression.
+#[derive(Debug, Clone)]
+pub struct FormattedStringData {
+    pub text: String,
+    pub span: Location,
+}
+
+impl Display for FormattedStringData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// The AST after parsing
 #[derive(Default, Clone, Debug)]
 pub struct Parsed;
@@ -124,7 +137,7 @@ pub struct Desugared;
 
 /// The state of the AST just after parsing, before any transformations
 impl Phase for Parsed {
-    type FormattedString = String;
+    type FormattedString = FormattedStringData;
     type ForLoop = B<ForLoopData>;
     type SetLiteralElement = ExprId<Parsed>;
     type MapLiteralEntry = MapLiteralEntry;

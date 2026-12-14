@@ -133,6 +133,8 @@ impl ADTAccessType {
 pub const MUTABILITY_BY_DEFAULT_HINT: &str =
     "nothing else decides how the callable takes this argument: annotate its type to decide";
 
+pub(crate) const INVALID_FORMAT_BRACES: &str = "Invalid braces in formatted string. Use `{name}` for a local variable or `{{` and `}}` for literal braces. Bind expressions to a variable first.";
+
 /// What to tell when a callable that mutates an argument is given where one that takes that
 /// argument by value is expected.
 pub const CALLABLE_ARGUMENT_HINT: &str = "if an unannotated parameter receives the callable, annotate that parameter to accept one that mutates its argument";
@@ -1695,6 +1697,9 @@ pub enum CompilationErrorImpl<S: Scope> {
         access_span: Location,
         scope_span: Location,
     },
+    InvalidBracesInStringFormatting {
+        span: Location,
+    },
     UndefinedVarInStringFormatting {
         var_span: Location,
         string_span: Location,
@@ -2985,6 +2990,9 @@ impl FormatWith<SourceTable> for CompilationError {
                     fmt_span(scope_span),
                 )
             }
+            InvalidBracesInStringFormatting { span } => {
+                write!(f, "{INVALID_FORMAT_BRACES} Found {}", fmt_span(span))
+            }
             UndefinedVarInStringFormatting {
                 var_span,
                 string_span,
@@ -3448,6 +3456,9 @@ impl CompilationError {
                 name,
                 ty: ty.format_with(&display).to_string(),
             }),
+            InvalidBracesInStringFormatting { span } => {
+                compilation_error!(InvalidBracesInStringFormatting { span })
+            }
             InvalidVariantConstructor { span } => {
                 compilation_error!(InvalidVariantConstructor { span })
             }

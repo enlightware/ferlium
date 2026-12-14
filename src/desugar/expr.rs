@@ -138,7 +138,9 @@ pub(crate) fn desugar(
                 Literal(value, ty)
             }
         }
-        FormattedString(s) => emit_format_string_ast(&s, expr_span, &ctx.locals, desugared_arena)?,
+        FormattedString(s) => {
+            emit_format_string_ast(&s.text, s.span, &ctx.locals, desugared_arena)?
+        }
         Identifier(path) => {
             let is_local = match path.segments.as_slice() {
                 [(name, _)] => ctx.locals.contains(name),

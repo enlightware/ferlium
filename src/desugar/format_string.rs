@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use regex::Regex;
 use ustr::{Ustr, ustr};
@@ -14,7 +14,7 @@ use crate::{
     compiler::error::InternalCompilationError,
     hir::value::LiteralValue,
     internal_compilation_error,
-    parser::helpers::syn_static_apply_path,
+    parser::{escapes::decode_string_escapes, helpers::syn_static_apply_path},
     std::string::{
         STRING_PUSH_STATIC_STR_FUNCTION_NAME, STRING_PUSH_STR_FUNCTION_NAME, StaticStr,
         static_str_type, string_type,
@@ -22,11 +22,78 @@ use crate::{
     types::mutability::MutVal,
 };
 
+static PLACEHOLDER_IDENTIFIER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[\p{L}_][\p{L}\p{Nd}_]*$").unwrap());
+
+/// A piece of an interpolated string, with its source location.
+enum Part<'a> {
+    /// Text in which `{{` and `}}` have been replaced by `{` and `}`.
+    Text(String, Location),
+    /// The name of a variable, without its braces.
+    Name(&'a str, Location),
+}
+
+/// Split an interpolated string into text and placeholders.
+/// All braces must either form a `{name}` placeholder or be doubled.
+/// Whitespace before or after a placeholder name is ignored.
+fn parse_parts(
+    input: &str,
+    part_span: impl Fn(Range<usize>) -> Location,
+) -> Result<Vec<Part<'_>>, InternalCompilationError> {
+    let invalid = |range: Range<usize>| {
+        internal_compilation_error!(InvalidBracesInStringFormatting {
+            span: part_span(range),
+        })
+    };
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut text_start = 0;
+    let mut pos = 0;
+    while let Some(offset) = input[pos..].find(['{', '}']) {
+        let brace = pos + offset;
+        text.push_str(&input[pos..brace]);
+        let rest = &input[brace..];
+        if rest.starts_with("{{") || rest.starts_with("}}") {
+            text.push_str(&rest[..1]);
+            pos = brace + 2;
+            continue;
+        }
+        // A placeholder must be closed before any other brace is opened.
+        let close = match rest[1..].find(['{', '}']).map(|offset| brace + 1 + offset) {
+            Some(close) if rest.starts_with('{') && input[close..].starts_with('}') => close,
+            _ => return Err(invalid(brace..brace + 1)),
+        };
+        let name = input[brace + 1..close].trim_start();
+        let name_start = close - name.len();
+        let name = name.trim_end();
+        if !PLACEHOLDER_IDENTIFIER_RE.is_match(name) {
+            return Err(invalid(brace..close + 1));
+        }
+        if !text.is_empty() {
+            parts.push(Part::Text(
+                std::mem::take(&mut text),
+                part_span(text_start..brace),
+            ));
+        }
+        parts.push(Part::Name(
+            name,
+            part_span(name_start..name_start + name.len()),
+        ));
+        pos = close + 1;
+        text_start = pos;
+    }
+    text.push_str(&input[pos..]);
+    if !text.is_empty() {
+        parts.push(Part::Text(text, part_span(text_start..input.len())));
+    }
+    Ok(parts)
+}
+
 /// A literal segment, kept as constant data rather than as an owned `string`.
 ///
 /// Materializing it would allocate and copy the text on every execution only to append and free it.
 /// The desugaring is the author of these segments, so no analysis is needed to know they are
-/// constant: they are slices of the source being desugared, and interpolations take the separate
+/// constant: they come from literal text, and interpolations take the separate
 /// [`variable_to_string`] path regardless of what they evaluate to.
 fn static_str_literal(string: &str, span: Location, arena: &mut DExprArena) -> DExprId {
     arena.alloc(Expr::new(
@@ -72,9 +139,6 @@ pub fn emit_format_string_ast(
     locals: &[Ustr],
     arena: &mut DExprArena,
 ) -> Result<ExprKind, InternalCompilationError> {
-    static REGEX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\{([\p{L}_][\p{L}\p{Nd}_]*)\}").unwrap());
-
     // Start with an empty mutable string.
     let empty_string = arena.alloc(Expr::new(
         ExprKind::literal(LiteralValue::new_native(StaticStr::new("")), string_type()),
@@ -89,7 +153,6 @@ pub fn emit_format_string_ast(
         span,
     ));
     let mut exprs = vec![let_stmt];
-    let start_pos = span.start_usize() + 2; // starting of input in source code
 
     // Helper to extend that string, through whichever appender suits the segment's representation.
     let mut extend_exprs_with = |appender: &'static str,
@@ -102,47 +165,31 @@ pub fn emit_format_string_ast(
         exprs.push(extend_id);
     };
 
-    // Iterate over all captures and assemble the AST.
-    let mut last_end = 0;
-    for caps in REGEX.captures_iter(input) {
-        let cap = caps.get(0).unwrap();
-        let match_start = cap.start();
-        let match_end = cap.end();
-
-        // Push the literal text before the match.
-        if match_start > last_end {
-            let string_span = Location::new_usize(
-                start_pos + last_end,
-                start_pos + match_start,
-                span.source_id(),
-            );
-            let string = &input[last_end..match_start];
-            let expr = static_str_literal(string, string_span, arena);
-            extend_exprs_with(STRING_PUSH_STATIC_STR_FUNCTION_NAME, expr, arena);
+    let mut escapes = Vec::new();
+    let decoded = decode_string_escapes(input, |end, source_end| escapes.push((end, source_end)));
+    let source_pos = |pos| {
+        let index = escapes.partition_point(|&(end, _)| end <= pos);
+        let (end, source_end) = escapes[..index].last().copied().unwrap_or_default();
+        span.start_usize() + 2 + source_end + (pos - end)
+    };
+    let part_span = |range: Range<usize>| {
+        Location::new_usize(
+            source_pos(range.start),
+            source_pos(range.end),
+            span.source_id(),
+        )
+    };
+    for part in parse_parts(&decoded, part_span)? {
+        match part {
+            Part::Text(text, text_span) => {
+                let expr = static_str_literal(&text, text_span, arena);
+                extend_exprs_with(STRING_PUSH_STATIC_STR_FUNCTION_NAME, expr, arena);
+            }
+            Part::Name(name, name_span) => {
+                let expr = variable_to_string(name, name_span, span, locals, arena)?;
+                extend_exprs_with(STRING_PUSH_STR_FUNCTION_NAME, expr, arena);
+            }
         }
-
-        // Push the variable name found within the braces.
-        let var_span = Location::new_usize(
-            start_pos + match_start + 1,
-            start_pos + match_end - 1,
-            span.source_id(),
-        );
-        let var_name = &input[match_start + 1..match_end - 1];
-        let expr = variable_to_string(var_name, var_span, span, locals, arena)?;
-        extend_exprs_with(STRING_PUSH_STR_FUNCTION_NAME, expr, arena);
-
-        last_end = match_end;
-    }
-    // Append remaining literal text after the last match.
-    if last_end < input.len() {
-        let string_span = Location::new_usize(
-            start_pos + last_end,
-            start_pos + input.len(),
-            span.source_id(),
-        );
-        let string = &input[last_end..];
-        let expr = static_str_literal(string, string_span, arena);
-        extend_exprs_with(STRING_PUSH_STATIC_STR_FUNCTION_NAME, expr, arena);
     }
 
     // Evaluate the mutable string and return it.

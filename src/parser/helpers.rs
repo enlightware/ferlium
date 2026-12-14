@@ -11,6 +11,7 @@ use crate::ast::ExprArena;
 use crate::ast::ExprId;
 use crate::ast::ExprKind;
 use crate::ast::ForLoopData;
+use crate::ast::FormattedStringData;
 use crate::ast::GenericParams;
 use crate::ast::MapLiteralEntry;
 use crate::ast::PEffect;
@@ -285,10 +286,12 @@ pub(crate) fn string_literal(s: &str) -> LiteralValue {
     LiteralValue::new_native(StaticStr::new(&s))
 }
 
-/// Make formatted string
-pub(crate) fn formatted_string(s: &str) -> PExprKind {
-    let s = apply_string_escapes(&s[2..s.len() - 1]);
-    PExprKind::FormattedString(s.to_string())
+/// Keep the source spelling so desugaring can locate placeholders after escapes.
+pub(crate) fn formatted_string(s: &str, span: Location) -> PExprKind {
+    PExprKind::FormattedString(FormattedStringData {
+        text: s[2..s.len() - 1].to_owned(),
+        span,
+    })
 }
 
 /// Parse a number, if it is too big, return an error

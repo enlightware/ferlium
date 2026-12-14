@@ -1666,7 +1666,7 @@ UString: Ustr = StringToken => ustr(&parse_string(<>));
 
 StringToken: &'input str = r#"\"([^\\\"]|\\.)*\""# => <>;
 
-FormattedString: ExprKind = r#"f\"([^\\\"]|\\.)*\""# => formatted_string(<>);
+FormattedString: ExprKind = <s:Sp<r#"f\"([^\\\"]|\\.)*\""#>> => formatted_string(s.0, s.1);
 
 OpEqual: Vec<&'static str> = {
     "+=" => vec!["std", "Num", "add"],

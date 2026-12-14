@@ -9,8 +9,8 @@ use std::{
 use crate::{
     CompilationError, DiagnosticSeverity, Location, SourceId,
     compiler::error::{
-        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, ImportKind,
-        InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
+        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, INVALID_FORMAT_BRACES,
+        ImportKind, InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
         MutabilityMustBeContext, MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT,
         PRIVATE_NAME_HINT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
         WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
@@ -1098,6 +1098,9 @@ pub(super) fn compilation_error_to_data(
                         .to_string(),
                 ),
             ]
+        }
+        InvalidBracesInStringFormatting { span } => {
+            vec![error_data_from_location(span, INVALID_FORMAT_BRACES.to_string())]
         }
         UndefinedVarInStringFormatting {
             var_span,
