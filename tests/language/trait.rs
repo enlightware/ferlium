@@ -1557,7 +1557,7 @@ fn trait_default_output_type_and_effect() {
             fn again(x: Self) -> Item ! E { get(x) }
         }
         impl Get for <Self = int |-> Item = int ! E = fallible> {
-            fn get(x: int) -> int { assert(x > 0); x }
+            fn get(x: int) -> int { if x > 0 { x } else { panic("expected positive x") } }
         }
         again(42)
     "#}),
@@ -1753,7 +1753,7 @@ fn trait_default_effect_polymorphic_blanket_impl() {
         impl<! F> Execute for <Self = Action<! F> |-> ! E = F> {
             fn execute(x: Action<! F>) -> int { x.f() }
         }
-        again(Action { f: || 21 }) + again(Action { f: || { assert(true); 21 } })
+        again(Action { f: || 21 }) + again(Action { f: || idiv(42, 2) })
     "#}),
         int(42)
     );
@@ -1780,7 +1780,7 @@ fn trait_default_effect_parameter_only_in_evidence() {
             fn adapted(x: T) -> int { get(x) }
         }
         impl Source for <Self = int |-> ! E = fallible> {
-            fn get(x: int) -> int { assert(x > 0); x }
+            fn get(x: int) -> int { if x > 0 { x } else { panic("expected positive x") } }
             fn plain(x: int) -> int { x }
         }
     "#},
@@ -1832,7 +1832,7 @@ fn trait_default_unbound_parent_effect() {
             fn tag(x: Self) -> int { plain(x) }
         }
         impl Source for <Self = int |-> ! E = fallible> {
-            fn get(x: int) -> int { assert(x > 0); x }
+            fn get(x: int) -> int { if x > 0 { x } else { panic("expected positive x") } }
             fn plain(x: int) -> int { x }
         }
         impl Tagged for int {}
@@ -1960,7 +1960,7 @@ fn trait_default_ancestor_effects_are_independent() {
             fn tag(x: Self) -> int { plain(x) + other_plain(x) }
         }
         impl Source for <Self = int |-> ! E = fallible> {
-            fn get(x: int) -> int { assert(x > 0); x }
+            fn get(x: int) -> int { if x > 0 { x } else { panic("expected positive x") } }
             fn plain(x: int) -> int { x }
         }
         impl Other for <Self = int |-> ! E = write> {

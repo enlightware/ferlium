@@ -436,7 +436,12 @@ fn execution_targets_accept_owned_host_arguments() {
         ("fn compute(p: string) -> string { p }", native_string),
         ("fn compute(p: [string]) -> [string] { p }", native_array),
         (
-            "fn compute(p: [string]) -> [string] { let mut a = p; push(a, \"extra\"); a }",
+            r#"fn compute(p: [string]) -> [string] {
+                let mut a = p;
+                array_append(a, "extra");
+                if a[2] != "extra" { panic("missing appended element") };
+                a
+            }"#,
             native_array,
         ),
         (

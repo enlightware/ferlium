@@ -4012,7 +4012,7 @@ struct Seed<T>(T)
 struct W<T>(T)
 trait Run<Self |-> ! E> { fn run(x: Self) -> int ! E; }
 impl Run for <Self = int |-> ! E = fallible> where nothing {
- fn run(x: int) -> int { assert(x > 0); 2 }
+ fn run(x: int) -> int { if x > 0 { 2 } else { panic("expected positive x") } }
 }
 trait Get<Self |-> Item> { fn get(x: Self) -> Item; }
 impl<T> Get for <Self = Seed<T> |-> Item = int> where T: Run<! E = ()> {

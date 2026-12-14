@@ -3456,7 +3456,7 @@ fn generated_recursive_value_constructs_custom_members_from_self() {
                 pub fn f<T>(x: T) -> string where nothing {{
                     let values = make(x);
                     let other = values;
-                    assert(eq(values, other));
+                    if not eq(values, other) {{ panic("copy differs from original") }};
                     to_string((values, other))
                 }}
             "#
@@ -3500,7 +3500,7 @@ fn recursive_value_evidence_crosses_multiple_custom_members() {
         pub fn f<T>(x: T) -> string where nothing {
             let value = List::Cons(x, Cell(Some(Cell(Some(Tree::Next(List::Nil))))));
             let other = value;
-            assert(eq(value, other));
+            if not eq(value, other) { panic("copy differs from original") };
             to_string(other)
         }
     "#,

@@ -368,7 +368,11 @@ fn output_effects_of_an_implementation_that_applies_relate_by_polarity() {
     let program = |method: &str, impl_effect: &str, requested: &str| {
         let fallible = impl_effect == "fallible";
         let callback = if fallible { "! fallible" } else { "" };
-        let run_body = if fallible { "assert(x > 0); x" } else { "x" };
+        let run_body = if fallible {
+            r#"if x > 0 { x } else { panic("expected positive x") }"#
+        } else {
+            "x"
+        };
         let both_body = if fallible { "g()" } else { "x" };
         format!(
             "trait Run<Self |-> ! E> {{ fn run(x: Self) -> int ! E; }}
