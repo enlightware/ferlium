@@ -1061,23 +1061,22 @@ impl UnifiedTypeInference {
     }
 
     /// Add a requirement, owned by the function whose constraints are being made, see
-    /// [`Self::constraint_owner_scope`]. An equal requirement that is there already gets this
-    /// owner too.
+    /// [`Self::constraint_owner_scope`]. An equal requirement that is there already and is
+    /// stated alike gets this owner too: one stated otherwise is another statement, see
+    /// [`Self::deduplicate_constraints_in_place`].
     pub(crate) fn add_requirement(&mut self, mut constraint: PubTypeConstraint) {
         constraint.set_origin(self.evidence_uses.fresh_origin());
         if let Some(owner) = self.evidence_uses.active_owner() {
             self.evidence_uses.register(constraint.origin(), owner);
         }
-        if let Some(existing) = self
+        let existing = self
             .remaining_ty_constraints
             .iter()
-            .find(|c| **c == constraint)
-        {
-            self.evidence_uses
-                .merge(existing.origin(), constraint.origin());
-        }
-        if !self.remaining_ty_constraints.contains(&constraint) {
-            self.remaining_ty_constraints.push(constraint);
+            .find(|c| **c == constraint && self.stated_rows(c) == self.stated_rows(&constraint))
+            .map(PubTypeConstraint::origin);
+        match existing {
+            Some(existing) => self.evidence_uses.merge(existing, constraint.origin()),
+            None => self.remaining_ty_constraints.push(constraint),
         }
     }
 
@@ -1105,11 +1104,6 @@ impl UnifiedTypeInference {
             self.normalize_remaining_constraints()?;
             let constraints = self.remaining_ty_constraints.take();
             let old_remaining_constraints = constraints.iter().collect::<FxHashSet<_>>();
-            self.asked_in_pass = constraints
-                .iter()
-                .filter(|asked| matches!(asked, PubTypeConstraint::HaveTrait { output_effs, .. } if !output_effs.is_empty()))
-                .cloned()
-                .collect();
             // Defaulting reuses the main constraint aggregation path so late
             // projection and ADT constraints are canonicalized consistently.
             let aggregation =
@@ -1128,7 +1122,6 @@ impl UnifiedTypeInference {
                 arena,
             )?;
             self.remaining_ty_constraints.replace(remaining);
-            self.asked_in_pass.clear();
             // Normalize and deduplicate once against the pass's final bindings.
             self.normalize_remaining_constraints()?;
             let bounds_progress = self.release_write_backs()?
@@ -1727,14 +1720,15 @@ impl UnifiedTypeInference {
         arena: &mut NodeArena,
     ) -> Result<(), InternalCompilationError> {
         self.finalize_type_bounds(trait_solver, arena)?;
-        if self.waits_ended {
-            return Ok(());
+        if !self.waits_ended {
+            self.waits_ended = true;
+            if self.waited {
+                self.finalize_type_bounds(trait_solver, arena)?;
+            }
         }
-        self.waits_ended = true;
-        if !self.waited {
-            return Ok(());
-        }
-        self.finalize_type_bounds(trait_solver, arena)
+        // What remains is published: one requirement however the code stated it.
+        self.deduplicate_published_constraints()?;
+        Ok(())
     }
 
     /// Repeatedly default and re-solve remaining constraints within the given

@@ -945,7 +945,7 @@ impl<'a> TraitSolver<'a> {
         // The match reads its results through the published effects, but `ty_inf` may be the
         // caller's own inference, which goes on afterwards.
         let effects_finalized = ty_inf.effects_finalized();
-        if ty_inf.finalize_effects().is_err() {
+        if ty_inf.finalize_effects_for_reading().is_err() {
             return Ok(BlanketImplMatch::No);
         }
         let mut instantiation = inst_subst;

@@ -253,6 +253,7 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
     field_uses_len: usize,
     field_answers_len: usize,
     applied_impls_len: usize,
+    stated_by_code_len: usize,
     trial_partners_len: usize,
 }
 
@@ -296,9 +297,19 @@ pub struct UnifiedTypeInference {
     pub(super) waits_ended: bool,
     /// Whether a requirement waited to know whether it is one of the contract.
     pub(super) waited: bool,
-    /// The requirements that the pass being solved took out of those that remain to solve,
-    /// which bound an output effect: what may still join an application reads them there.
-    pub(super) asked_in_pass: Vec<PubTypeConstraint>,
+    /// What the code being inferred asks of traits with output effects: each such obligation
+    /// as the code states it, before inference gives its variables values, see
+    /// [`Self::record_stated`]. One stays when its obligation is solved, so what a function
+    /// states for a trait application depends neither on what is solved yet nor on what
+    /// inference learned first, see [`Self::stated_outputs`].
+    pub(super) stated_by_code: Vec<PubTypeConstraint>,
+    /// The functions that state each of `stated_by_code`, which merging it with an equal one
+    /// later does not change.
+    stated_by: Vec<Vec<Option<LocalFunctionId>>>,
+    /// The position in `stated_by_code` of each obligation that it holds.
+    pub(super) stated_origins: FxHashMap<usize, usize>,
+    /// The revision of the obligations that remain which `stated_by_code` is recorded for.
+    stated_at: Option<Revision>,
     /// See [`TypeInference::written_generics`].
     written_generics: WrittenGenerics,
     pub(super) evidence_uses: EvidenceUses,
@@ -331,6 +342,10 @@ pub struct UnifiedTypeInference {
     /// Whether equal trait applications share their outputs only within one function: the
     /// bodies of a recursive group are inferred together, and each has effects of its own.
     applications_per_function: bool,
+    /// In a recursive group, the functions whose output effects take their rows: each once it
+    /// has the requirements of the functions that it names, see [`Self::let_effects_take`].
+    /// Elsewhere, every function's take them.
+    effects_taking: Option<Vec<LocalFunctionId>>,
     /// The number of trait applications that were answered other than by a given: by an
     /// implementation, or by the structure of their inputs.
     answered_applications: usize,
@@ -406,9 +421,52 @@ impl Drop for ConstraintOwnerScope<'_> {
 /// is of when each function has its own.
 type HaveTraitKey = (TraitId, Vec<Type>, Option<LocalFunctionId>);
 
-/// The inputs of an application of a trait and, per output effect, the fixed rows that
-/// requirements state for it.
-type InputsAndBounds = (Vec<Type>, Vec<Vec<EffType>>);
+/// An application of a trait that may still become another: its inputs and, per output
+/// effect, what requirements state for it, see [`StatedOutputs`].
+struct Joining {
+    inputs: Vec<Type>,
+    effects: Vec<Vec<EffType>>,
+    bounds: Vec<Vec<EffType>>,
+}
+
+/// What the requirements of a function state for the output effects of one application of a
+/// trait, see [`UnifiedTypeInference::stated_outputs`].
+#[derive(Default)]
+struct StatedOutputs {
+    /// Per output effect, the rows stated with a variable, as inference knows them now, with
+    /// the sites of their requirements: they are the one effect of the application.
+    effects: Vec<Vec<(EffType, Location)>>,
+    /// Per output effect, the rows stated fixed, which bound that effect.
+    bounds: Vec<Vec<(EffType, Location)>>,
+    /// The applications that may still become this one, each with what is stated for it, which
+    /// would come together.
+    joining: Vec<Joining>,
+}
+
+/// The requirements of the functions being inferred on traits with output effects, each with
+/// the functions that it is of, see [`UnifiedTypeInference::statements`].
+type Statements = Vec<(Vec<Option<LocalFunctionId>>, PubTypeConstraint)>;
+
+/// One output effect of a trait application: the trait, its inputs, the index of the effect,
+/// and the function that the application is of.
+type EffectSlot = (TraitId, Vec<Type>, usize, Option<LocalFunctionId>);
+
+/// The output effects that requirements state with rows that are one effect, see
+/// [`UnifiedTypeInference::gather_effect_class`].
+struct EffectClass {
+    members: Vec<EffectSlot>,
+    /// What is stated for each member.
+    stated: Vec<StatedOutputs>,
+    /// The rows that state the effect, as inference knows them now.
+    effects: Vec<EffType>,
+}
+
+/// An output effect that cannot take its row yet: an application of the inputs `could_be` may
+/// still become that of `slot`, and its bounds change the row.
+struct EffectWaits {
+    slot: EffectSlot,
+    could_be: Vec<Type>,
+}
 
 /// An output effect that a trait requirement states: its trait, its inputs and the index of
 /// the effect, and the site of the requirement.
@@ -424,6 +482,8 @@ struct HaveTraitOutputs {
     span: Location,
     /// The rank of the application among those of the pass.
     order: usize,
+    /// The functions that its requirements in the pass are of.
+    owners: Vec<Option<LocalFunctionId>>,
 }
 
 /// The polarity of the output effect of this index of a trait that has `polarities`.
@@ -434,34 +494,11 @@ fn polarity_of(polarities: &[EffectPolarity], index: usize) -> EffectPolarity {
         .unwrap_or(EffectPolarity::Invariant)
 }
 
-/// Add the fixed rows `rows`, per output effect, to those of the application to `inputs`
-/// among `applications`.
-fn add_bounds(
-    applications: &mut Vec<InputsAndBounds>,
-    inputs: &[Type],
-    rows: impl IntoIterator<Item = impl IntoIterator<Item = EffType>>,
-) {
-    match applications.iter_mut().find(|(known, _)| known == inputs) {
-        Some((_, bounds)) => {
-            for (bounds, rows) in bounds.iter_mut().zip(rows) {
-                bounds.extend(rows);
-            }
-        }
-        None => applications.push((
-            inputs.to_vec(),
-            rows.into_iter()
-                .map(|rows| rows.into_iter().collect())
-                .collect(),
-        )),
-    }
-}
-
 /// Whether the row that an output effect takes changes once the fixed rows `joined` of
 /// another application, which come together, are bounds of it too. It takes its fixed bounds
-/// `own`, combined by `polarity`, or else the fixed row `request` that a use asks for.
+/// `own`, combined by `polarity`.
 fn changes_taken_row<'a>(
     own: impl Iterator<Item = &'a EffType> + Clone,
-    request: Option<&EffType>,
     joined: impl Iterator<Item = &'a EffType>,
     polarity: EffectPolarity,
 ) -> bool {
@@ -469,9 +506,8 @@ fn changes_taken_row<'a>(
     if joined.peek().is_none() {
         return false;
     }
-    let before = combined_bound(own.clone(), polarity).or_else(|| request.cloned());
     // Without a combined bound, invariant ones differ.
-    combined_bound(own.chain(joined), polarity) != before
+    combined_bound(own.clone().chain(joined), polarity) != combined_bound(own, polarity)
 }
 
 /// The bound that fixed `bounds` of one output effect make together, if they make one: an
@@ -651,39 +687,116 @@ impl UnifiedTypeInference {
         }
     }
 
+    /// Keep one of the requirements of `constraints` that are equal and stated alike: those
+    /// that are equal now but state their output effects with other rows, such as a variable
+    /// and a fixed row, or two variables, are two statements while inference reads them, see
+    /// `stated_by_code`.
     pub(super) fn deduplicate_constraints_in_place(
         &mut self,
         constraints: &mut Vec<PubTypeConstraint>,
     ) {
-        let mut seen = FxHashMap::<PubTypeConstraint, ConstraintOrigin>::default();
-        constraints.retain(|constraint| {
-            if let Some(origin) = seen.get(constraint) {
-                if origin.index().is_some() || constraint.origin().index().is_some() {
-                    self.evidence_uses.merge(*origin, constraint.origin());
-                }
-                false
-            } else {
-                seen.insert(constraint.clone(), constraint.origin());
-                true
-            }
-        });
+        self.deduplicate(constraints, true);
     }
 
-    /// Apply functional-dependency equalities before publishing a checked contract.
+    /// Keep one of the remaining requirements that are equal, however they are stated: once
+    /// solving is done, they are published.
+    pub(crate) fn deduplicate_published_constraints(
+        &mut self,
+    ) -> Result<(), InternalCompilationError> {
+        // As they are published: two that differed by effects that are now the same are equal.
+        self.normalize_remaining_constraints()?;
+        let mut constraints = self.remaining_ty_constraints.take();
+        self.deduplicate(&mut constraints, false);
+        self.remaining_ty_constraints.replace(constraints);
+        Ok(())
+    }
+
+    /// Keep one of the requirements of `constraints` that are equal, also when they are not
+    /// stated alike if not `as_stated`. Then, one is kept for those of other functions only
+    /// if its functions are all of them, which keeps what each function states its own.
+    fn deduplicate(&mut self, constraints: &mut Vec<PubTypeConstraint>, as_stated: bool) {
+        let mut owners = constraints
+            .iter()
+            .map(|constraint| self.evidence_uses.owners(constraint.origin()))
+            .collect::<Vec<_>>();
+        let mut kept_of = FxHashMap::<(PubTypeConstraint, Vec<EffType>), Vec<usize>>::default();
+        let mut keep = vec![true; constraints.len()];
+        for index in 0..constraints.len() {
+            let stated = if as_stated {
+                self.stated_rows(&constraints[index]).to_vec()
+            } else {
+                Vec::new()
+            };
+            let kept = kept_of
+                .entry((constraints[index].clone(), stated))
+                .or_default();
+            // One of no function is of every function.
+            let includes = |of: &[Option<LocalFunctionId>],
+                            functions: &[Option<LocalFunctionId>]| {
+                of.contains(&None) || functions.iter().all(|function| of.contains(function))
+            };
+            let into = kept
+                .iter()
+                .copied()
+                .find(|kept| as_stated || includes(&owners[*kept], &owners[index]));
+            let mut merged = Vec::new();
+            match into {
+                Some(into) => merged.push((into, index)),
+                None => {
+                    kept.retain(|kept| {
+                        let into_this = includes(&owners[index], &owners[*kept]);
+                        if into_this {
+                            merged.push((index, *kept));
+                        }
+                        !into_this
+                    });
+                    kept.push(index);
+                }
+            }
+            for (into, removed) in merged {
+                keep[removed] = false;
+                let (into_origin, removed_origin) =
+                    (constraints[into].origin(), constraints[removed].origin());
+                if into_origin.index().is_some() || removed_origin.index().is_some() {
+                    self.evidence_uses.merge(into_origin, removed_origin);
+                }
+                owners[into] = self.evidence_uses.owners(into_origin);
+            }
+        }
+        let mut keep = keep.into_iter();
+        constraints.retain(|_| keep.next().unwrap_or(true));
+    }
+
+    /// Apply functional-dependency equalities before publishing a checked contract, of the
+    /// function `owner` where the functions being inferred have theirs.
     /// A diamond may reach the same trait/input pair with distinct fresh outputs.
     pub(crate) fn coalesce_constraint_outputs(
         &mut self,
         constraints: &mut Vec<PubTypeConstraint>,
+        owner: Option<LocalFunctionId>,
         polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
     ) -> Result<(), InternalCompilationError> {
+        // A list that is reduced for one function is of that function.
+        let owner = owner.or(self.evidence_uses.active_owner());
         loop {
             let before = constraints.clone();
-            self.aggregate_constraints_for_pass(constraints.iter(), None, polarities)?;
+            self.aggregate_constraints_for_pass(constraints.iter(), owner, polarities)?;
             self.substitute_in_constraints_in_place(constraints)?;
-            self.deduplicate_constraints_in_place(constraints);
+            // What is published is one requirement however its code stated it.
+            self.deduplicate(constraints, false);
             if *constraints == before {
                 return Ok(());
             }
+        }
+    }
+
+    /// Let the output effects of `function` of a recursive group take their rows: it has the
+    /// requirements of the functions that it names, which state them too.
+    pub(crate) fn let_effects_take(&mut self, function: LocalFunctionId) {
+        if let Some(taking) = &mut self.effects_taking
+            && !taking.contains(&function)
+        {
+            taking.push(function);
         }
     }
 
@@ -711,7 +824,9 @@ impl UnifiedTypeInference {
             .collect::<Vec<_>>();
         self.reconcile_stated(&held, None, polarities)?;
         // The published requirements of a declaration are one contract to what reads them: each
-        // is of that declaration, whatever function an application of the bodies is of.
+        // is of that declaration, whatever function an application of the bodies is of. They
+        // state with the held requirements of its function, such as those that the instances
+        // of other functions imply.
         let per_function = mem::replace(&mut self.applications_per_function, false);
         let result = (|| {
             for index in 0..self.published_contract.len() {
@@ -721,6 +836,11 @@ impl UnifiedTypeInference {
                     .iter()
                     .filter(|stated| matches!(stated, PubTypeConstraint::HaveTrait { .. }))
                     .cloned()
+                    .chain(
+                        held.iter()
+                            .filter(|held| is_of(&self.evidence_uses.owners(held.origin()), owner))
+                            .cloned(),
+                    )
                     .collect::<Vec<_>>();
                 self.reconcile_stated(&contract, owner, polarities)?;
             }
@@ -739,7 +859,24 @@ impl UnifiedTypeInference {
         owner: Option<LocalFunctionId>,
         polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
     ) -> Result<(), InternalCompilationError> {
-        if stated.len() < 2 {
+        // Two requirements of one trait that has outputs, or an output effect stated with a
+        // variable, which takes its row from what the function states: else they state
+        // nothing together.
+        let mut with_outputs = FxHashSet::default();
+        let several = stated.iter().any(|requirement| match requirement {
+            PubTypeConstraint::HaveTrait {
+                trait_id,
+                output_tys,
+                output_effs,
+                ..
+            } => {
+                output_effs.iter().any(EffType::has_variables)
+                    || (!(output_tys.is_empty() && output_effs.is_empty())
+                        && !with_outputs.insert(*trait_id))
+            }
+            _ => true,
+        });
+        if !several {
             return Ok(());
         }
         let mut known = self.substitute_in_constraints(stated)?;
@@ -1378,6 +1515,7 @@ impl UnifiedTypeInference {
             field_uses_len: self.field_uses.len(),
             field_answers_len: self.field_answers.len(),
             applied_impls_len: self.applied_impls.len(),
+            stated_by_code_len: self.stated_by_code.len(),
             trial_partners_len: self.trial_partners.len(),
         }
     }
@@ -1406,6 +1544,13 @@ impl UnifiedTypeInference {
         self.field_uses.truncate(snapshot.field_uses_len);
         self.field_answers.truncate(snapshot.field_answers_len);
         self.applied_impls.truncate(snapshot.applied_impls_len);
+        self.stated_by.truncate(snapshot.stated_by_code_len);
+        for stated in self.stated_by_code.drain(snapshot.stated_by_code_len..) {
+            if let Some(index) = stated.origin().index() {
+                self.stated_origins.remove(&index);
+            }
+        }
+        self.stated_at = None;
     }
 
     /// Keep the changes since `snapshot`, which a snapshot further out can still undo.
@@ -1473,7 +1618,10 @@ impl UnifiedTypeInference {
             applied_impls: IndexSet::default(),
             waits_ended: false,
             waited: false,
-            asked_in_pass: Vec::new(),
+            stated_by_code: Vec::new(),
+            stated_by: Vec::new(),
+            stated_origins: FxHashMap::default(),
+            stated_at: None,
             written_generics,
             evidence_uses,
             ty_unification_table: ty_unification_table.into(),
@@ -1489,6 +1637,7 @@ impl UnifiedTypeInference {
             obligations: vec![],
             expanded_value_applications: vec![],
             applications_per_function,
+            effects_taking: applications_per_function.then(Vec::new),
             answered_applications: 0,
             group_subscripts,
             field_sites: vec![],
@@ -1580,6 +1729,7 @@ impl UnifiedTypeInference {
         for constraint in &ty_constraints {
             if let TypeConstraint::Pub(constraint) = constraint {
                 unified_ty_inf.record_field_site(constraint);
+                unified_ty_inf.record_stated(constraint);
             }
         }
 
@@ -1822,11 +1972,11 @@ impl UnifiedTypeInference {
             match constraint {
                 TypeConstraint::Pub(constraint) => {
                     self.record_field_site(&constraint);
-                    if let Some(existing) = self
-                        .remaining_ty_constraints
-                        .iter()
-                        .find(|existing| **existing == constraint)
-                    {
+                    self.record_stated(&constraint);
+                    let stated = self.stated_rows(&constraint);
+                    if let Some(existing) = self.remaining_ty_constraints.iter().find(|existing| {
+                        **existing == constraint && self.stated_rows(existing) == stated
+                    }) {
                         self.evidence_uses
                             .merge(existing.origin(), constraint.origin());
                     } else {
@@ -2790,9 +2940,21 @@ impl UnifiedTypeInference {
             } else {
                 (None, &self.derived_constraints[index - given_count])
             };
+            // A row counts as the given states it, see [`Self::stated_outputs`].
+            let stated_fixed = match given {
+                PubTypeConstraint::HaveTrait {
+                    trait_id: given_trait,
+                    output_effs,
+                    ..
+                } if *given_trait == trait_id => output_effs
+                    .iter()
+                    .map(|row| !row.has_variables())
+                    .collect::<Vec<_>>(),
+                _ => continue,
+            };
             let given = self.substitute_in_constraint(&given.clone())?;
+            let functions = self.evidence_uses.owners(given.origin());
             let PubTypeConstraint::HaveTrait {
-                trait_id: given_trait,
                 input_tys: given_inputs,
                 output_tys: given_outputs,
                 output_effs: given_effects,
@@ -2801,133 +2963,119 @@ impl UnifiedTypeInference {
             else {
                 continue;
             };
-            if given_trait != trait_id {
-                continue;
-            }
             debug_assert_eq!(given_inputs.len(), input_tys.len());
             debug_assert_eq!(given_outputs.len(), output_tys.len());
             debug_assert_eq!(given_effects.len(), output_effs.len());
             if given_inputs == input_tys {
-                matches.push((id, given_outputs, given_effects));
+                matches.push((id, given_outputs, given_effects, stated_fixed, functions));
             } else {
                 potential_own_impls.push(id.is_some_and(|id| self.own_impls.contains(&id)));
                 potential_inputs.push(given_inputs);
             }
         }
         if !matches.is_empty() {
-            // Applications with equal trait and inputs in one scope are equal: the rows that
-            // state an output effect with a variable are one effect, and the fixed ones are
-            // its bounds, combined as by the constraint merge.
-            let mut bounds = vec![Vec::new(); output_effs.len()];
-            let mut effects = output_effs
-                .iter()
-                .map(|actual| actual.has_variables().then(|| actual.clone()))
-                .collect::<Vec<_>>();
             let mut answered = false;
-            for (given, given_outputs, given_effects) in matches {
-                for (actual, expected) in output_tys.iter().zip(&given_outputs) {
+            for (given, given_outputs, ..) in &matches {
+                for (actual, expected) in output_tys.iter().zip(given_outputs) {
                     self.unify_same_type_with_sub_effects(*actual, span, *expected, span)?;
                 }
-                for ((effect, expected), bounds) in
-                    effects.iter_mut().zip(given_effects).zip(&mut bounds)
-                {
-                    if !expected.has_variables() {
-                        bounds.push((expected, span));
-                    } else if let Some(effect) = effect {
-                        self.unify_same_effect(effect, span, &expected, span)?;
-                    } else {
-                        *effect = Some(expected);
-                    }
-                }
                 if let Some(given) = given {
-                    self.evidence_uses.record(origin, given);
+                    self.evidence_uses.record(origin, *given);
                     answered = true;
                 }
             }
-            // Polarities matter only to combine bounds, or to fit a fixed request to a bound.
-            let mut trait_polarities = None;
-            // The givens that may still become the application, once they are needed.
-            let mut joining = None;
+            // The request as it states its rows, see `stated_by_code`.
+            let mut request = PubTypeConstraint::new_have_trait(
+                trait_id,
+                input_tys.to_vec(),
+                output_tys.to_vec(),
+                output_effs.to_vec(),
+                span,
+            );
+            request.set_origin(origin);
+            let stated_rows = self.stated_rows(&request).to_vec();
+            if let PubTypeConstraint::HaveTrait { output_effs, .. } = &mut request {
+                output_effs.clone_from(&stated_rows);
+            }
+            let statements = self.statements([&request]);
             let mut waits = false;
-            for (index, (actual, bounds)) in output_effs.iter().zip(&bounds).enumerate() {
-                let mut lookup = || {
-                    trait_polarities
-                        .get_or_insert_with(|| polarities(trait_id))
-                        .get(index)
-                        .copied()
-                        .unwrap_or(EffectPolarity::Invariant)
-                };
-                // A single bound needs no polarity.
-                let combining = if bounds.len() > 1 {
-                    lookup()
-                } else {
-                    EffectPolarity::Invariant
-                };
-                let bound = self.combine_effect_bounds(bounds, combining)?;
-                // A fixed request, such as a callee's `where` clause, is itself a bound that
-                // the evidence must fit, and the effect where nothing else bounds it.
-                let request = (!actual.has_variables()).then_some(actual);
-                // The effect takes the combined bound, or else the request, once no other
-                // given can change that bound, as the effect that a requirement leaves to
-                // infer does: see [`Self::aggregate_constraints_for_pass`].
-                let effect = effects[index]
-                    .as_ref()
-                    .map(|effect| self.substitute_in_effect_type(effect));
-                let takes = bound.is_some() || request.is_some();
-                if let Some(taking) = effect
-                    .as_ref()
-                    .filter(|taking| takes && !self.effects.all_rigid(taking))
+            // Each function that the application is of has its own contract. In it, the rows
+            // that state an output effect with a variable, the request's and those of the
+            // givens, are one effect, which takes its row from what the function states, see
+            // [`Self::take_effect_class`]. Without one, the evidence has the fixed rows of the
+            // givens, which a fixed request fits.
+            for owner in self.evidence_uses.owners(origin) {
+                let group = matches
+                    .iter()
+                    .filter(|(.., functions)| {
+                        functions.contains(&owner) || functions.contains(&None)
+                    })
+                    .collect::<Vec<_>>();
+                let mut taken = Vec::new();
+                for (index, (actual, stated_row)) in
+                    output_effs.iter().zip(&stated_rows).enumerate()
                 {
-                    if joining.is_none() {
-                        // Of each function that the application is of.
-                        let mut could: Vec<InputsAndBounds> = Vec::new();
-                        for owner in self.evidence_uses.owners(origin) {
-                            for (inputs, rows) in
-                                self.bounds_that_could_join(trait_id, input_tys, owner, span)?
-                            {
-                                add_bounds(&mut could, &inputs, rows);
-                            }
-                        }
-                        joining = Some(could);
-                    }
-                    let own = bounds.iter().map(|(bound, _)| bound);
-                    let polarity = lookup();
-                    let changing = joining.iter().flatten().find(|(_, rows)| {
-                        changes_taken_row(own.clone(), request, rows[index].iter(), polarity)
-                    });
-                    if let Some((could_be_input_tys, _)) = changing {
-                        if !self.waits_ended {
-                            waits = true;
-                            continue;
-                        }
-                        let written_by = self.requirement_stating(taking)?;
-                        return Err(internal_compilation_error!(OutputEffectNotChosen {
-                            trait_ref: trait_id,
-                            input_tys: input_tys.to_vec(),
-                            effect: index,
-                            could_be_input_tys: could_be_input_tys.clone(),
-                            span: written_by.as_ref().map_or(span, |written| written.1),
-                            written_by: written_by.map(|written| written.0),
-                        }));
-                    }
-                }
-                match (bound, request) {
-                    (Some((bound, _)), request) => {
-                        if let Some(effect) = &effect {
-                            self.unify_same_effect(effect, span, &bound, span)?;
-                        }
-                        if let Some(request) = request {
-                            if *request != bound && !output_effect_fits(&bound, request, lookup()) {
-                                self.unify_same_effect(request, span, &bound, span)?;
-                            }
+                    let mut effect = stated_row.has_variables().then(|| actual.clone());
+                    let mut bounds = Vec::new();
+                    for (_, _, given_effects, stated_fixed, _) in &group {
+                        let expected = &given_effects[index];
+                        if stated_fixed[index] {
+                            bounds.push((expected.clone(), span));
+                        } else if let Some(effect) = &effect {
+                            self.unify_same_effect(effect, span, expected, span)?;
+                        } else {
+                            effect = Some(expected.clone());
                         }
                     }
-                    (None, Some(request)) => {
-                        if let Some(effect) = &effect {
-                            self.unify_same_effect(request, span, effect, span)?;
+                    let polarity = || polarity_of(&polarities(trait_id), index);
+                    let Some(effect) = effect else {
+                        let combining = if bounds.len() > 1 {
+                            polarity()
+                        } else {
+                            EffectPolarity::Invariant
+                        };
+                        if let Some((bound, bound_site)) =
+                            self.combine_effect_bounds(&bounds, combining)?
+                            && *actual != bound
+                            && !output_effect_fits(&bound, actual, polarity())
+                        {
+                            self.unify_same_effect(actual, span, &bound, bound_site)?;
                         }
+                        continue;
+                    };
+                    let slot = (trait_id, input_tys.to_vec(), index, owner);
+                    if taken.contains(&slot) {
+                        continue;
                     }
-                    (None, None) => {}
+                    // A written generic that waits stays as it is written.
+                    let learned = self.substitute_in_effect_type(&effect);
+                    let may_wait = !(self.waits_ended && self.effects.all_rigid(&learned));
+                    let waiting = self.take_effect_class(
+                        &statements,
+                        slot,
+                        (&effect, span),
+                        owner,
+                        span,
+                        polarities,
+                        may_wait,
+                        &mut taken,
+                    )?;
+                    let Some(waiting) = waiting else {
+                        continue;
+                    };
+                    if !self.waits_ended {
+                        waits = true;
+                        continue;
+                    }
+                    let written_by = self.requirement_stating(&learned)?;
+                    return Err(internal_compilation_error!(OutputEffectNotChosen {
+                        trait_ref: waiting.slot.0,
+                        input_tys: waiting.slot.1,
+                        effect: waiting.slot.2,
+                        could_be_input_tys: waiting.could_be,
+                        span: written_by.as_ref().map_or(span, |written| written.1),
+                        written_by: written_by.map(|written| written.0),
+                    }));
                 }
             }
             if waits {
@@ -3595,7 +3743,7 @@ impl UnifiedTypeInference {
             if self.applications_per_function {
                 // What an implementation requires is of the function that needed it.
                 for obligation in &mut self.obligations {
-                    obligation.set_origin(constraint.origin());
+                    obligation.set_origin(self.evidence_uses.derive(constraint.origin()));
                 }
             }
             new_constraints.append(&mut self.obligations);
@@ -3611,7 +3759,9 @@ impl UnifiedTypeInference {
     /// `polarities` and the effect of the application is the combined bound, whatever their
     /// order. A constraint is read as it is passed: one kept as it was stated still holds its
     /// variable once inference gave it a value, so that the effect is checked against the
-    /// bounds that join its application later.
+    /// bounds that join its application later. What the function that an application is of
+    /// states for it elsewhere counts with the pass, see [`Self::stated_outputs`]: that
+    /// function is `owner` for a list that is one function's, or else that of the constraint.
     ///
     /// Applications that differ only by effects have the same implementation, as effects do not
     /// select one: their output types have the same structure, and effects of their own, see
@@ -3846,10 +3996,16 @@ impl UnifiedTypeInference {
                     let input_types = self.normalize_types(input_tys)?;
                     let output_types = self.normalize_types(output_tys)?;
                     let output_effects = self.substitute_in_effect_types(output_effs);
+                    let stated_rows = self.stated_rows(constraint).to_vec();
                     // A requirement that several functions share is reconciled with the
-                    // applications of each of them.
+                    // applications of each of them. One that no function states is of the
+                    // function of the pass, if it is one's.
+                    let mut owners = self.evidence_uses.owners(*origin);
+                    if let (Some(owner), [None]) = (owner, &owners[..]) {
+                        owners = vec![Some(owner)];
+                    }
                     let functions = if self.applications_per_function {
-                        self.evidence_uses.owners(*origin)
+                        owners.clone()
                     } else {
                         vec![None]
                     };
@@ -3880,20 +4036,40 @@ impl UnifiedTypeInference {
                                     bounds: vec![Vec::new(); output_effects.len()],
                                     span: site,
                                     order,
+                                    owners: Vec::new(),
                                 })
                             }
                         };
+                        for owner in &owners {
+                            if !outputs.owners.contains(owner) {
+                                outputs.owners.push(*owner);
+                            }
+                        }
                         assert_eq!(outputs.learned.len(), output_effects.len());
                         // A row that the requirement states with a variable is the effect of
                         // the application, whatever inference made of that variable since: it
                         // equals the combined bound, where a row stated fixed adds to it.
+                        // A function that did not state it, but whose requirement was merged
+                        // with it, has it as the row it is.
+                        let states = self.stated_by(*origin).is_none_or(|by| is_of(by, function));
                         for (index, effect) in output_effects.iter().enumerate() {
-                            if !output_effs[index].has_variables() {
+                            let equation = stated_rows[index].has_variables()
+                                && (states || effect.has_variables());
+                            if !equation {
                                 outputs.bounds[index].push((effect.clone(), site));
-                            } else if let Some((learned, learned_site)) = &outputs.learned[index] {
-                                self.unify_same_effect(effect, site, learned, *learned_site)?;
+                                continue;
+                            }
+                            // The effect is the variable that states it: once effects are final,
+                            // the requirement holds that variable read through its ceiling.
+                            let effect = if states {
+                                self.substitute_in_effect_type(&stated_rows[index])
                             } else {
-                                outputs.learned[index] = Some((effect.clone(), site));
+                                effect.clone()
+                            };
+                            if let Some((learned, learned_site)) = &outputs.learned[index] {
+                                self.unify_same_effect(&effect, site, learned, *learned_site)?;
+                            } else {
+                                outputs.learned[index] = Some((effect, site));
                             }
                         }
                     }
@@ -3912,93 +4088,75 @@ impl UnifiedTypeInference {
                 .collect::<Vec<_>>();
             self.unify_same_structures(&applications)?;
         }
-        // An effect to learn takes the combined bound of its application once no other
-        // requirement can still become that application and change the bound: until solving
-        // has nothing left to do, it waits for those that could. Inference does not choose one
-        // that still waits then: the source writes it.
+        // The rows that the requirements of one application state with a variable are its one
+        // effect, which takes its row from what the function that the application is of
+        // states, the pass with it, see [`Self::take_effect_class`]. Until solving has nothing
+        // left to do, one waits for the applications that may still change its row. Inference
+        // does not choose one that still waits then: the source writes it.
         let mut applications = have_traits.into_iter().collect::<Vec<_>>();
-        applications.sort_by_key(|(_, outputs)| outputs.order);
-        let bounded = |outputs: &HaveTraitOutputs| !outputs.bounds.iter().all(Vec::is_empty);
-        let several = applications
+        if applications
             .iter()
-            .filter(|(_, outputs)| bounded(outputs))
-            .nth(1)
-            .is_some();
-        let chosen = if several {
-            self.rigid_declared_roots()?
-        } else {
-            Vec::new()
-        };
+            .all(|(_, outputs)| outputs.learned.iter().all(Option::is_none))
+        {
+            return Ok(aggregation);
+        }
+        applications.sort_by_key(|(_, outputs)| outputs.order);
+        let statements = self.statements(
+            aggregation
+                .constraints
+                .iter()
+                .map(|constraint| constraint.as_ref()),
+        );
+        let mut taken = Vec::new();
         for (index, ((trait_id, inputs, function), outputs)) in applications.iter().enumerate() {
-            // Each output effect on its own: one that has a bound to take, whatever the others.
-            let to_learn = (0..outputs.learned.len())
-                .filter(|slot| {
-                    outputs.learned[*slot].is_some() && !outputs.bounds[*slot].is_empty()
-                })
-                .collect::<Vec<_>>();
-            if to_learn.is_empty() {
-                continue;
-            }
-            let polarities = polarities(*trait_id);
-            // Those that may still become this application, each with all its bounds: of the
-            // contract and of what the code asks for, which another pass may hold, and of
-            // the pass.
-            let mut joining =
-                self.bounds_that_could_join(*trait_id, inputs, function.or(owner), outputs.span)?;
-            for (other_index, ((other_trait, other_inputs, other_function), other)) in
-                applications.iter().enumerate()
-            {
-                if other_index != index
-                    && bounded(other)
-                    && (other_trait, other_function) == (trait_id, function)
-                    && self.could_become_same_inputs(inputs, other_inputs, &chosen, outputs.span)?
-                {
-                    let rows = other
-                        .bounds
-                        .iter()
-                        .map(|bounds| bounds.iter().map(|(bound, _)| bound.clone()));
-                    add_bounds(&mut joining, other_inputs, rows);
+            // A list of several functions' applications that is no one's states no contract.
+            let of = match (function.or(owner), &outputs.owners[..]) {
+                (Some(function), _) => Some(function),
+                (None, [single]) => *single,
+                (None, _) => continue,
+            };
+            for (slot, learned) in outputs.learned.iter().enumerate() {
+                let Some((effect, site)) = learned else {
+                    continue;
+                };
+                let start = (*trait_id, inputs.clone(), slot, of);
+                if taken.contains(&start) {
+                    continue;
                 }
-            }
-            for slot in to_learn {
-                let polarity = polarity_of(&polarities, slot);
-                let own = outputs.bounds[slot].iter().map(|(bound, _)| bound);
-                let changing = joining
-                    .iter()
-                    .find(|(_, rows)| {
-                        changes_taken_row(own.clone(), None, rows[slot].iter(), polarity)
-                    })
-                    .map(|(other_inputs, _)| other_inputs);
-                if let Some(changing) = changing {
-                    if !self.waits_ended {
-                        self.waited = true;
-                        continue;
-                    }
-                    if let Some(error) =
-                        self.output_effect_not_chosen(&applications, index, slot, changing)?
-                    {
-                        return Err(error);
-                    }
+                // A written generic that waits stays as it is written.
+                let learned = self.substitute_in_effect_type(effect);
+                let rigid = self.effects.all_rigid(&learned);
+                let may_wait = !(self.waits_ended && rigid);
+                let waiting = self.take_effect_class(
+                    &statements,
+                    start,
+                    (effect, *site),
+                    of,
+                    outputs.span,
+                    polarities,
+                    may_wait,
+                    &mut taken,
+                )?;
+                let Some(waiting) = waiting else {
+                    continue;
+                };
+                if !self.waits_ended {
+                    self.waited = true;
+                    continue;
                 }
-                self.learn_output_effect(outputs, slot, polarity)?;
+                let error = self.output_effect_not_chosen(
+                    &applications,
+                    index,
+                    slot,
+                    effect,
+                    &waiting.could_be,
+                )?;
+                if let Some(error) = error {
+                    return Err(error);
+                }
             }
         }
         Ok(aggregation)
-    }
-
-    /// Give the output effect of this index of `outputs` the combined bound of its
-    /// application, if it is to learn.
-    fn learn_output_effect(
-        &mut self,
-        outputs: &HaveTraitOutputs,
-        index: usize,
-        polarity: EffectPolarity,
-    ) -> Result<(), InternalCompilationError> {
-        let bound = self.combine_effect_bounds(&outputs.bounds[index], polarity)?;
-        if let (Some(bound), Some((learned, learned_site))) = (bound, &outputs.learned[index]) {
-            self.unify_same_effect(learned, *learned_site, &bound.0, bound.1)?;
-        }
-        Ok(())
     }
 
     /// The error for the output effect of the index `slot` of the application `waiting` among
@@ -4013,13 +4171,11 @@ impl UnifiedTypeInference {
         applications: &[(HaveTraitKey, HaveTraitOutputs)],
         waiting: usize,
         slot: usize,
+        effect: &EffType,
         could_be: &[Type],
     ) -> Result<Option<InternalCompilationError>, InternalCompilationError> {
         let ((trait_id, inputs, _), outputs) = &applications[waiting];
-        let Some((learned, _)) = &outputs.learned[slot] else {
-            return Ok(None);
-        };
-        let learned = self.substitute_in_effect_type(learned);
+        let learned = self.substitute_in_effect_type(effect);
         if self.effects.all_rigid(&learned) {
             return Ok(None);
         }
@@ -4049,48 +4205,231 @@ impl UnifiedTypeInference {
         })))
     }
 
-    /// The applications of the trait that may still become its application to `inputs`, see
-    /// [`Self::could_become_same_inputs`], with the fixed rows that the requirements of the
-    /// function `owner` state for their output effects: those of its contract, and those that
-    /// its code asks for and that remain to solve. No function stands for all of them.
-    ///
-    /// A row counts as it is stated. One stated with a variable is the effect of its
-    /// application and no bound of it, whatever inference has learned of it: were that
-    /// application to become this one, the two effects would be one, which keeps the row
-    /// that this one takes or is an error, and gives no other row.
-    fn bounds_that_could_join(
+    /// The identity of an obligation that the obligation of `origin` gives rise to, see
+    /// [`EvidenceUses::derive`]: it states its own rows, see `stated_by_code`.
+    pub(crate) fn derive_origin(&mut self, origin: ConstraintOrigin) -> ConstraintOrigin {
+        self.evidence_uses.derive(origin)
+    }
+
+    /// Record `obligation` of the code in `stated_by_code` if it is on a trait with output
+    /// effects and new. The code states it where it enters solving; one that solving adds is
+    /// recorded when it first remains, see [`Self::record_stated_by_code`].
+    pub(super) fn record_stated(&mut self, obligation: &PubTypeConstraint) {
+        record_stated(
+            &mut self.stated_by_code,
+            &mut self.stated_origins,
+            (&mut self.stated_by, &self.evidence_uses),
+            obligation,
+        );
+    }
+
+    /// Record the obligations that remain and are new, see [`Self::record_stated`].
+    pub(super) fn record_stated_by_code(&mut self) {
+        let revision = self.remaining_ty_constraints.revision();
+        if self.stated_at == Some(revision) {
+            return;
+        }
+        self.stated_at = Some(revision);
+        for obligation in self.remaining_ty_constraints.iter() {
+            record_stated(
+                &mut self.stated_by_code,
+                &mut self.stated_origins,
+                (&mut self.stated_by, &self.evidence_uses),
+                obligation,
+            );
+        }
+    }
+
+    /// The functions that state the obligation of `origin`, if it is recorded, see
+    /// `stated_by`.
+    fn stated_by(&self, origin: ConstraintOrigin) -> Option<&[Option<LocalFunctionId>]> {
+        let position = self.stated_origins.get(&origin.index()?)?;
+        Some(&self.stated_by[*position])
+    }
+
+    /// The output effects of `obligation` as it was stated, see `stated_by_code`, or as it is
+    /// if it was not recorded.
+    pub(super) fn stated_rows<'a>(&'a self, obligation: &'a PubTypeConstraint) -> &'a [EffType] {
+        let PubTypeConstraint::HaveTrait {
+            origin,
+            output_effs,
+            ..
+        } = obligation
+        else {
+            return &[];
+        };
+        let stated = origin
+            .index()
+            .and_then(|index| self.stated_origins.get(&index))
+            .map(|position| &self.stated_by_code[*position]);
+        match stated {
+            Some(PubTypeConstraint::HaveTrait {
+                output_effs: stated,
+                ..
+            }) if stated.len() == output_effs.len() => stated,
+            _ => output_effs,
+        }
+    }
+
+    /// What the functions being inferred state about applications of traits with output
+    /// effects: the requirements of their contracts and those of their code, solved or not,
+    /// and the requirements `pass`, each with the functions that it is of. A requirement states
+    /// its rows as it is written: the effect of its application where a row has a variable,
+    /// whatever inference learned of that variable since, else a bound of it.
+    fn statements<'a>(
         &mut self,
+        pass: impl IntoIterator<Item = &'a PubTypeConstraint>,
+    ) -> Statements {
+        self.record_stated_by_code();
+        let has_effects = |requirement: &PubTypeConstraint| matches!(requirement, PubTypeConstraint::HaveTrait { output_effs, .. } if !output_effs.is_empty());
+        // The functions that a requirement is of: that of the contract which holds it, or
+        // those of its obligation.
+        let functions_of =
+            |function: Option<LocalFunctionId>, requirement: &PubTypeConstraint| match function {
+                Some(function) => vec![Some(function)],
+                None => self.evidence_uses.owners(requirement.origin()),
+            };
+        let of_contract = self
+            .contract_entries()
+            .filter(|(_, requirement)| has_effects(requirement))
+            .map(|(function, requirement)| {
+                (functions_of(function, requirement), requirement.clone())
+            });
+        let mut statements = of_contract.collect::<Vec<_>>();
+        let of_code = self.stated_by_code.clone();
+        for asked in of_code.iter().filter(|asked| has_effects(asked)) {
+            self.push_statement(asked.clone(), &mut statements);
+        }
+        for requirement in pass {
+            if !has_effects(requirement) {
+                continue;
+            }
+            let mut stated = requirement.clone();
+            if let PubTypeConstraint::HaveTrait { output_effs, .. } = &mut stated {
+                *output_effs = self.stated_rows(requirement).to_vec();
+            }
+            self.push_statement(stated, &mut statements);
+        }
+        statements
+    }
+
+    /// Push to `statements` what the obligation of the code `stated`, as it was stated, states
+    /// for each function that it is of: its rows as stated for the functions that stated it,
+    /// and as they are now for a function whose requirement was merged with it, as the
+    /// aggregation reads them, see `stated_by`.
+    fn push_statement(&mut self, stated: PubTypeConstraint, statements: &mut Statements) {
+        let owners = self.evidence_uses.owners(stated.origin());
+        let Some(by) = self.stated_by(stated.origin()).map(<[_]>::to_vec) else {
+            statements.push((owners, stated));
+            return;
+        };
+        let others = owners
+            .into_iter()
+            .filter(|owner| !by.contains(owner))
+            .collect::<Vec<_>>();
+        if !others.is_empty() {
+            let mut now = stated.clone();
+            if let PubTypeConstraint::HaveTrait { output_effs, .. } = &mut now {
+                *output_effs = self.substitute_in_effect_types(output_effs);
+            }
+            statements.push((others, now));
+        }
+        statements.push((by, stated));
+    }
+
+    /// What the requirements `statements` of the function `owner` state for the output effects
+    /// of the application of the trait to `inputs`, and for those of each application that may
+    /// still become it, see [`Self::could_become_same_inputs`] and [`is_of`].
+    ///
+    /// A row that is the effect of its application is no bound of it: were that application
+    /// to become this one, the two effects would be one, which keeps the row that this one
+    /// takes or is an error, and gives no other row.
+    fn stated_outputs(
+        &mut self,
+        statements: &Statements,
         trait_id: TraitId,
         inputs: &[Type],
         owner: Option<LocalFunctionId>,
         span: Location,
-    ) -> Result<Vec<InputsAndBounds>, InternalCompilationError> {
-        let is_of_trait = |requirement: &&PubTypeConstraint| matches!(requirement, PubTypeConstraint::HaveTrait { trait_id: other, .. } if *other == trait_id);
-        let of_contract = self
-            .contract_entries()
-            .filter(|(function, _)| owner.is_none() || function.is_none() || *function == owner)
-            .map(|(_, requirement)| requirement);
-        let asked = self
-            .remaining_ty_constraints
-            .iter()
-            .chain(&self.asked_in_pass)
-            .filter(|asked| {
-                owner.is_none()
-                    || self
-                        .evidence_uses
-                        .owners(asked.origin())
-                        .iter()
-                        .any(|of| of.is_none() || *of == owner)
-            });
-        let requirements = of_contract
-            .chain(asked)
-            .filter(is_of_trait)
-            .cloned()
-            .collect::<Vec<_>>();
+    ) -> Result<StatedOutputs, InternalCompilationError> {
+        let requirements = statements.iter().filter(|(functions, requirement)| matches!(requirement, PubTypeConstraint::HaveTrait { trait_id: other, .. } if *other == trait_id) && is_of(functions, owner));
+        let mut stated = StatedOutputs::default();
         let mut chosen = None;
-        let mut joining: Vec<InputsAndBounds> = Vec::new();
-        for requirement in requirements {
+        for (_, requirement) in requirements {
             let PubTypeConstraint::HaveTrait {
+                input_tys,
+                output_effs,
+                span: site,
+                ..
+            } = requirement
+            else {
+                continue;
+            };
+            let other_inputs = self.normalize_types(input_tys)?;
+            if other_inputs == inputs {
+                stated.effects.resize(output_effs.len(), Vec::new());
+                stated.bounds.resize(output_effs.len(), Vec::new());
+                for (slot, row) in output_effs.iter().cloned().enumerate() {
+                    if row.has_variables() {
+                        let row = self.substitute_in_effect_type(&row);
+                        stated.effects[slot].push((row, site.use_site));
+                    } else {
+                        stated.bounds[slot].push((row, site.use_site));
+                    }
+                }
+                continue;
+            }
+            let joining = match stated
+                .joining
+                .iter()
+                .position(|joining| joining.inputs == other_inputs)
+            {
+                Some(position) => position,
+                None => {
+                    if chosen.is_none() {
+                        chosen = Some(self.rigid_declared_roots()?);
+                    }
+                    let chosen = chosen.as_deref().unwrap_or_default();
+                    if !self.could_become_same_inputs(inputs, &other_inputs, chosen, span)? {
+                        continue;
+                    }
+                    stated.joining.push(Joining {
+                        inputs: other_inputs,
+                        effects: Vec::new(),
+                        bounds: Vec::new(),
+                    });
+                    stated.joining.len() - 1
+                }
+            };
+            let joining = &mut stated.joining[joining];
+            joining.effects.resize(output_effs.len(), Vec::new());
+            joining.bounds.resize(output_effs.len(), Vec::new());
+            for (slot, row) in output_effs.iter().enumerate() {
+                if row.has_variables() {
+                    let row = self.substitute_in_effect_type(row);
+                    joining.effects[slot].push(row);
+                } else {
+                    joining.bounds[slot].push(row.clone());
+                }
+            }
+        }
+        Ok(stated)
+    }
+
+    /// The output effects that the requirements `statements` state with a row that is the
+    /// effect `effect`, as inference knows it now, whatever function states them: the
+    /// functions of a recursive group share the effects that they do not generalize. A
+    /// requirement of no function is of `owner`.
+    fn effect_class(
+        &mut self,
+        statements: &Statements,
+        effect: &EffType,
+        owner: Option<LocalFunctionId>,
+    ) -> Result<Vec<EffectSlot>, InternalCompilationError> {
+        let mut class = Vec::new();
+        for (functions, requirement) in statements {
+            let PubTypeConstraint::HaveTrait {
+                trait_id,
                 input_tys,
                 output_effs,
                 ..
@@ -4098,35 +4437,238 @@ impl UnifiedTypeInference {
             else {
                 continue;
             };
-            if output_effs.iter().all(EffType::has_variables) {
-                continue;
-            }
-            let other_inputs = self.normalize_types(&input_tys)?;
-            if other_inputs == inputs {
-                continue;
-            }
-            let rows = output_effs
-                .into_iter()
-                .map(|row| (!row.has_variables()).then_some(row));
-            if let Some((_, bounds)) = joining.iter_mut().find(|(known, _)| *known == other_inputs)
-            {
-                for (bounds, row) in bounds.iter_mut().zip(rows) {
-                    bounds.extend(row);
+            for (slot, row) in output_effs.iter().enumerate() {
+                if !row.has_variables() || self.substitute_in_effect_type(row) != *effect {
+                    continue;
                 }
-                continue;
-            }
-            if chosen.is_none() {
-                chosen = Some(self.rigid_declared_roots()?);
-            }
-            let chosen = chosen.as_deref().unwrap_or_default();
-            if self.could_become_same_inputs(inputs, &other_inputs, chosen, span)? {
-                joining.push((
-                    other_inputs,
-                    rows.map(|row| row.into_iter().collect()).collect(),
-                ));
+                let inputs = self.normalize_types(input_tys)?;
+                for function in functions {
+                    let member = (*trait_id, inputs.clone(), slot, function.or(owner));
+                    if !class.contains(&member) {
+                        class.push(member);
+                    }
+                }
             }
         }
-        Ok(joining)
+        Ok(class)
+    }
+
+    /// The output effects that the requirements `statements` state with a row that is one
+    /// effect with `effect`, from `start` if it has it, each with what its function states for
+    /// it, and the rows that state that effect, see [`Self::effect_class`]. The rows that state
+    /// one output effect with a variable are one effect, which may make more output effects of
+    /// the class.
+    fn gather_effect_class(
+        &mut self,
+        statements: &Statements,
+        effect: &EffType,
+        start: Option<EffectSlot>,
+        owner: Option<LocalFunctionId>,
+        span: Location,
+    ) -> Result<EffectClass, InternalCompilationError> {
+        let mut class = EffectClass {
+            members: start.into_iter().collect(),
+            stated: Vec::new(),
+            effects: vec![self.substitute_in_effect_type(effect)],
+        };
+        let mut scanned = 0;
+        loop {
+            while class.stated.len() < class.members.len() {
+                let (trait_id, inputs, slot, function) = class.members[class.stated.len()].clone();
+                let stated = self.stated_outputs(statements, trait_id, &inputs, function, span)?;
+                for (other, _) in stated.effects.get(slot).into_iter().flatten() {
+                    if !class.effects.contains(other) {
+                        class.effects.push(other.clone());
+                    }
+                }
+                class.stated.push(stated);
+            }
+            if scanned == class.effects.len() {
+                return Ok(class);
+            }
+            while scanned < class.effects.len() {
+                let effect = class.effects[scanned].clone();
+                scanned += 1;
+                for member in self.effect_class(statements, &effect, owner)? {
+                    if !class.members.contains(&member) {
+                        class.members.push(member);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fixed bounds that the output effects of `class` have, by polarity, invariant ones
+    /// first: which keeps the row that the class takes independent of their order.
+    fn class_bounds(
+        class: &EffectClass,
+        polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
+    ) -> Vec<(EffectPolarity, Vec<(EffType, Location)>)> {
+        let mut by_polarity = [
+            EffectPolarity::Invariant,
+            EffectPolarity::Positive,
+            EffectPolarity::Negative,
+        ]
+        .map(|polarity| (polarity, Vec::new()));
+        for ((trait_id, _, slot, _), stated) in class.members.iter().zip(&class.stated) {
+            let polarity = polarity_of(&polarities(*trait_id), *slot);
+            let bounds = stated.bounds.get(*slot).into_iter().flatten().cloned();
+            let group = by_polarity.iter_mut().find(|(other, _)| *other == polarity);
+            group.expect("all polarities are listed").1.extend(bounds);
+        }
+        by_polarity.into()
+    }
+
+    /// Take the row of the effect `effect`, which the output effect `start` has, from what the
+    /// requirements `statements` of the function `owner` state. Every output effect that they
+    /// state with a row that is one effect with it is of its class, see
+    /// [`Self::gather_effect_class`]: the effect takes the bounds of all of them, combined by
+    /// polarity, see [`Self::combine_effect_bounds`]: the code works with any evidence that
+    /// fits them, so it is the row that they combine to, also one that inference already knows.
+    /// It waits while an application that may still become one of them could
+    /// change the row that it takes, with what it states and the class of its effect, if it
+    /// `may_wait`. The output effects that it took are added to `taken`.
+    #[allow(clippy::too_many_arguments)]
+    fn take_effect_class(
+        &mut self,
+        statements: &Statements,
+        start: EffectSlot,
+        (effect, site): (&EffType, Location),
+        owner: Option<LocalFunctionId>,
+        span: Location,
+        polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
+        may_wait: bool,
+        taken: &mut Vec<EffectSlot>,
+    ) -> Result<Option<EffectWaits>, InternalCompilationError> {
+        if let Some(taking) = &self.effects_taking
+            && !owner.is_some_and(|owner| taking.contains(&owner))
+        {
+            return Ok(None);
+        }
+        let class = self.gather_effect_class(statements, effect, Some(start), owner, span)?;
+        let by_polarity = Self::class_bounds(&class, polarities);
+        // Without a bound, it has nothing to take and stays as it is, a generic one if the
+        // function does not fix it otherwise, whatever may join it.
+        if by_polarity.iter().all(|(_, bounds)| bounds.is_empty()) {
+            for other in &class.effects {
+                self.unify_same_effect(other, site, effect, site)?;
+            }
+            return Ok(None);
+        }
+        // Where inference writes the contract, what the code already knows of the effect bounds
+        // it too, as a statement does: an effect that is performed fits its ceiling, one that is
+        // received holds its least atoms. A requirement that a complete clause holds fixes its
+        // application, which the code must fit. This narrows nothing that has no bound, which
+        // stays generic.
+        let inferred = !self.holds_an_application_of(&class.members)?;
+        if may_wait {
+            for ((trait_id, inputs, slot, function), stated) in
+                class.members.iter().zip(&class.stated)
+            {
+                let polarity = polarity_of(&polarities(*trait_id), *slot);
+                let own = &by_polarity
+                    .iter()
+                    .find(|(other, _)| *other == polarity)
+                    .expect("all polarities are listed")
+                    .1;
+                for joining in &stated.joining {
+                    let mut rows = joining.bounds.get(*slot).cloned().unwrap_or_default();
+                    for other in joining.effects.get(*slot).into_iter().flatten() {
+                        if class.effects.contains(other) {
+                            continue;
+                        }
+                        if inferred && let Some(known) = self.known_bound(other, polarity) {
+                            rows.push(known);
+                        }
+                        let other =
+                            self.gather_effect_class(statements, other, None, *function, span)?;
+                        let other = Self::class_bounds(&other, polarities);
+                        let other = other.into_iter().find(|(other, _)| *other == polarity);
+                        let other = other.into_iter().flat_map(|(_, bounds)| bounds);
+                        rows.extend(other.map(|(bound, _)| bound));
+                    }
+                    // What the take would combine: also what inference knows of the effect.
+                    let mut own = own
+                        .iter()
+                        .map(|(bound, _)| bound.clone())
+                        .collect::<Vec<_>>();
+                    if inferred && !own.is_empty() {
+                        for effect in &class.effects {
+                            own.extend(self.known_bound(effect, polarity));
+                        }
+                    }
+                    if changes_taken_row(own.iter(), rows.iter(), polarity) {
+                        return Ok(Some(EffectWaits {
+                            slot: (*trait_id, inputs.clone(), *slot, *function),
+                            could_be: joining.inputs.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+        for other in &class.effects {
+            self.unify_same_effect(other, site, effect, site)?;
+        }
+        taken.extend(class.members);
+        for (polarity, mut bounds) in by_polarity {
+            if inferred
+                && !bounds.is_empty()
+                && let Some(known) = self.known_bound(effect, polarity)
+            {
+                bounds.push((known, site));
+            }
+            let Some((bound, bound_site)) = self.combine_effect_bounds(&bounds, polarity)? else {
+                continue;
+            };
+            self.unify_same_effect(effect, site, &bound, bound_site)?;
+        }
+        Ok(None)
+    }
+
+    /// What inference knows of the effect `effect` of the polarity `polarity` that bounds it as
+    /// a stated row would: the ceiling of one that is performed, the least atoms of one that is
+    /// received, if they say anything.
+    fn known_bound(&mut self, effect: &EffType, polarity: EffectPolarity) -> Option<EffType> {
+        match polarity {
+            EffectPolarity::Positive => self.effect_ceiling(effect),
+            EffectPolarity::Negative => {
+                Some(self.effect_least_atoms(effect)).filter(|least| !least.is_empty())
+            }
+            EffectPolarity::Invariant => None,
+        }
+    }
+
+    /// Whether a requirement that the declaration holds, as a complete clause or an
+    /// implementation does, is of the application of one of `members`.
+    fn holds_an_application_of(
+        &mut self,
+        members: &[EffectSlot],
+    ) -> Result<bool, InternalCompilationError> {
+        let held = self
+            .given_constraints
+            .iter()
+            .chain(&self.derived_constraints)
+            .chain(&self.contract_constraints)
+            .cloned()
+            .collect::<Vec<_>>();
+        for requirement in held {
+            let PubTypeConstraint::HaveTrait {
+                trait_id,
+                input_tys,
+                ..
+            } = requirement
+            else {
+                continue;
+            };
+            let input_tys = self.normalize_types(&input_tys)?;
+            if members
+                .iter()
+                .any(|(member, inputs, _, _)| *member == trait_id && *inputs == input_tys)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The first requirement of the contract that states the effect `row`, as inference knows
@@ -5244,6 +5786,22 @@ impl UnifiedTypeInference {
         self.effects.finalize()
     }
 
+    /// The atoms that `eff` holds at least, see [`EffectSolver::least_atoms`].
+    pub(super) fn effect_least_atoms(&mut self, eff: &EffType) -> EffType {
+        self.effects.least_atoms(eff)
+    }
+
+    /// The largest row that `eff` may be, see [`EffectSolver::ceiling_of`].
+    pub(super) fn effect_ceiling(&mut self, eff: &EffType) -> Option<EffType> {
+        self.effects.ceiling_of(eff)
+    }
+
+    /// Finalize effects to read them as published in the middle of an inference that goes on,
+    /// see [`EffectSolver::finalize_for_reading`].
+    pub(crate) fn finalize_effects_for_reading(&mut self) -> Result<(), InternalCompilationError> {
+        self.effects.finalize_for_reading()
+    }
+
     /// The number of effect variables, which is the name of the next fresh one.
     pub(crate) fn effect_var_count(&self) -> u32 {
         self.effects.var_count()
@@ -6255,4 +6813,36 @@ impl WrittenVariables for UnifiedTypeInference {
     fn effect_class(&mut self, var: EffectVar) -> EffectVar {
         self.effects.class_root(var)
     }
+}
+
+/// Record `obligation` of the code in `stated_by_code`, at its position in `stated_origins`, if
+/// it is on a trait with output effects and new, see [`UnifiedTypeInference::record_stated`].
+fn record_stated(
+    stated_by_code: &mut Vec<PubTypeConstraint>,
+    stated_origins: &mut FxHashMap<usize, usize>,
+    (stated_by, evidence_uses): (&mut Vec<Vec<Option<LocalFunctionId>>>, &EvidenceUses),
+    obligation: &PubTypeConstraint,
+) {
+    let PubTypeConstraint::HaveTrait {
+        origin,
+        output_effs,
+        ..
+    } = obligation
+    else {
+        return;
+    };
+    let Some(index) = origin.index() else {
+        return;
+    };
+    if !output_effs.is_empty() && !stated_origins.contains_key(&index) {
+        stated_origins.insert(index, stated_by_code.len());
+        stated_by_code.push(obligation.clone());
+        stated_by.push(evidence_uses.owners(*origin));
+    }
+}
+
+/// Whether a requirement of the functions `functions` is of the function `owner`: one of no
+/// function is of every function, and every requirement is of no function.
+fn is_of(functions: &[Option<LocalFunctionId>], owner: Option<LocalFunctionId>) -> bool {
+    owner.is_none() || functions.contains(&owner) || functions.contains(&None)
 }

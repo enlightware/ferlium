@@ -59,7 +59,8 @@ use crate::{
         mutability::MutType,
         r#trait::{Trait, TraitDefaultMethod, TraitMethodIndex, push_with_implied},
         trait_solver::{
-            EvidencePlan, ReductionLeaves, TraitSolver, is_written_leaf, trait_solver_from_module,
+            EvidencePlan, ReducedRequirements, ReductionLeaves, TraitSolver,
+            alpha_canonicalize_constraint, trait_solver_from_module,
         },
         r#type::{
             CallResultConvention, FnArgType, FnType, SubscriptArgType, Type, TypeDisplayEnv,
@@ -703,10 +704,13 @@ fn states_other_effects(a: &PubTypeConstraint, b: &PubTypeConstraint) -> bool {
 
 /// Adds the requirements that a partial clause writes to `ty_inf`, which publishes them. With
 /// those they imply, they are the contract, through which the prerequisites of an
-/// implementation hold.
+/// implementation hold. In a recursive group, the implied ones are requirements of the
+/// function too, as for a complete clause, see [`CompleteClause::declare`]: so is an instance of
+/// its contract that another function of the group has.
 fn declare_partial_clause(
     written: Vec<PubTypeConstraint>,
     own_head: Option<&PubTypeConstraint>,
+    implied_as_requirements: bool,
     env: ModuleEnv<'_>,
     ty_inf: &mut TypeInference,
 ) {
@@ -717,8 +721,13 @@ fn declare_partial_clause(
         }
         push_with_implied(requirement.clone(), env, &mut contract, ty_inf);
     }
+    let implied = contract
+        .iter()
+        .filter(|constraint| implied_as_requirements && !written.contains(constraint))
+        .cloned()
+        .collect::<Vec<_>>();
     ty_inf.add_published_contract(contract);
-    for constraint in written {
+    for constraint in written.into_iter().chain(implied) {
         ty_inf.add_pub_constraint(constraint);
     }
 }
@@ -1123,8 +1132,17 @@ struct Settlement {
     /// The requirements of each function in the baseline: those that its types reach, but for
     /// those that only other functions make.
     own_requirements: Vec<Vec<PubTypeConstraint>>,
+    /// The first type variable that the round in progress made.
+    round_start: TypeVar,
+    /// The types of the group that reduction made, as the type of `x.a` when a body reads
+    /// `x.a.b`. Such a type is of the group like those of the baseline, as callers and callees
+    /// must share it: the baseline gets a variable for it the first time a round makes it, see
+    /// [`Self::take_reduced`].
+    reduced_types: FxHashMap<ReducedTypeKey, TypeVar>,
     /// The requirements of each function in the round in progress, as they are when the round
-    /// starts: its own, and an instance of those of each function that it names.
+    /// starts: its own, and an instance of those of each function that it names. A function with
+    /// a complete `where` clause has those that it publishes once the round reduced them, see
+    /// [`Self::take_reduced`].
     requirements: Vec<Vec<PubTypeConstraint>>,
     /// The rank of each of these requirements.
     requirement_ranks: Vec<Vec<usize>>,
@@ -1161,12 +1179,18 @@ struct Settlement {
     /// For each requirement of the contracts of the round in progress, effects left out, the
     /// number of requirements of these contracts that differ from it only by effects.
     alike: FxHashMap<PubTypeConstraint, usize>,
-    /// For each function with a complete `where` clause, the requirements that it leaves to its
-    /// callers: its contract has only these, and those on the structure of its types. It solves
-    /// the others itself, when it is published.
-    written_leaves: Vec<Option<Vec<PubTypeConstraint>>>,
-    /// The trait `Value`, which a complete clause leaves to the callers of type variables.
-    value_trait: TraitId,
+}
+
+/// What names a type that reduction made in every round of a group: the requirement that makes
+/// it, its effects left out and its variables named by their order of first appearance, the
+/// type of the group that each name stands for, none for a type that the round made, and the
+/// name of the type that it makes. Two rounds that make the same requirement up to the names
+/// of their own types make the same type.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReducedTypeKey {
+    requirement: PubTypeConstraint,
+    group_types: Vec<Option<TypeVar>>,
+    made: usize,
 }
 
 /// What names the generics of a function of a group give.
@@ -1205,6 +1229,7 @@ impl Settlement {
             *pending_functions = self.pending_functions.clone();
         }
         self.checkpoint = Some(output.checkpoint(&self.written_functions));
+        self.round_start = ty_inf.next_type_var();
         self.requirements = self.own_requirements.clone();
         self.requirement_ranks = self
             .own_requirements
@@ -1221,9 +1246,17 @@ impl Settlement {
                     .or_default() += 1;
             }
         }
+        let last = (0..functions.len())
+            .rev()
+            .find(|index| self.units[*index] == *index && !self.is_left_out(*index));
         for (index, function) in functions.iter().enumerate() {
             if self.units[index] != index || self.is_left_out(index) {
                 continue;
+            }
+            if Some(index) == last {
+                for function in functions {
+                    ty_inf.let_effects_take(*function);
+                }
             }
             let given = self
                 .give_instances(
@@ -1253,6 +1286,136 @@ impl Settlement {
             }
         }
         Ok(true)
+    }
+
+    /// Makes the requirements of the function at `index`, which has a complete `where` clause,
+    /// those that it publishes in this round, `reduced` to the ones that it leaves to its
+    /// callers, each with the requirements of the round that it was reduced from: they are its
+    /// contract, with what the reduction implies, as a group without settlement publishes it.
+    /// Each takes the least rank of those that it was reduced from.
+    fn take_reduced(
+        &mut self,
+        index: usize,
+        reduced: &[(PubTypeConstraint, Vec<PubTypeConstraint>)],
+        ty_inf: &mut UnifiedTypeInference,
+    ) -> Result<(), InternalCompilationError> {
+        let requirements = &self.requirements[index];
+        let requirement_ranks = &self.requirement_ranks[index];
+        let round = ty_inf.substitute_in_constraints(requirements)?;
+        // The least rank of the requirements of the round that are `requirement`, with the
+        // first of them: a requirement that solving made has rank 0.
+        let known = |requirement: &PubTypeConstraint| {
+            round
+                .iter()
+                .zip(requirements.iter().zip(requirement_ranks))
+                .filter(|(known, _)| *known == requirement)
+                .map(|(_, known)| known)
+                .min_by_key(|(_, rank)| **rank)
+        };
+        let mut kept = Vec::new();
+        let mut ranks = Vec::new();
+        for (requirement, sources) in reduced {
+            let substituted = ty_inf.substitute_in_constraint(requirement)?;
+            // Ranks count the instances along a chain of requirements that differ only by
+            // effects: one that the reduction made another requirement of starts a chain.
+            let erased = substituted.map(&mut EffectErasingMapper);
+            let mut rank = None::<usize>;
+            for source in sources {
+                let source = ty_inf.substitute_in_constraint(source)?;
+                let source = match source.map(&mut EffectErasingMapper) == erased {
+                    true => known(&source).map_or(0, |(_, rank)| *rank),
+                    false => 0,
+                };
+                rank = Some(rank.map_or(source, |rank| rank.min(source)));
+            }
+            ranks.push(rank.unwrap_or(0));
+            // A requirement of the round keeps the types of the baseline, as the round
+            // may have made two of them one: only one that the reduction adds has the
+            // types of the round, which its contract quantifies, see `round_contract`.
+            kept.push(match known(&substituted) {
+                Some((original, _)) => original.clone(),
+                None => substituted,
+            });
+        }
+        // A type that the reduction made, as the type of a field of a field, is of the group as
+        // its other types are: the baseline gets one the first time a round makes it, named by
+        // the requirement that makes it, and a later round makes its own that one.
+        while let Some((var, key)) = self.reduced_type_in(&kept) {
+            let group = *self
+                .reduced_types
+                .entry(key)
+                .or_insert_with(|| self.baseline.fresh_type_var());
+            if group.name() < self.round_start.name() {
+                let span = Location::new_synthesized();
+                ty_inf.unify_same_type(Type::variable(var), span, Type::variable(group), span)?;
+            }
+            let naming = (
+                TypeInstSubst::from_iter([(var, Type::variable(group))]),
+                EffectsInstSubst::default(),
+            );
+            let mut mapper = BitmapInstantiationMapper::new(&naming);
+            for requirement in &mut kept {
+                *requirement = requirement.map(&mut mapper);
+            }
+        }
+        for (unit, requirements) in self.units.iter().zip(&mut self.requirements) {
+            if *unit == index {
+                *requirements = kept.clone();
+            }
+        }
+        for (unit, requirement_ranks) in self.units.iter().zip(&mut self.requirement_ranks) {
+            if *unit == index {
+                *requirement_ranks = ranks.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// A type that the round made in `requirements` and is not of the group yet, with what names
+    /// it in every round, see [`ReducedTypeKey`]: the first requirement that names it. A round
+    /// that gives the same contracts reduces to the same lists, so the same requirement names
+    /// the same type.
+    fn reduced_type_in(
+        &self,
+        requirements: &[PubTypeConstraint],
+    ) -> Option<(TypeVar, ReducedTypeKey)> {
+        let of_round = |var: &TypeVar| {
+            var.name() >= self.round_start.name() && !self.reduced_types.values().contains(var)
+        };
+        let (requirement, var) = requirements.iter().find_map(|requirement| {
+            let var = requirement.inner_ty_vars().into_iter().find(of_round)?;
+            Some((requirement, var))
+        })?;
+        let (requirement, names) =
+            alpha_canonicalize_constraint(&requirement.map(&mut EffectErasingMapper));
+        let key = ReducedTypeKey {
+            requirement,
+            group_types: names
+                .iter()
+                .map(|name| (!of_round(name)).then_some(*name))
+                .collect(),
+            made: names.iter().position(|name| *name == var)?,
+        };
+        Some((var, key))
+    }
+
+    /// The definition, among those of `functions` that the round has not left out, whose body
+    /// an effect that does not fit is written in. The applications of the functions are made
+    /// one together at publication, so the one at fault is told by where the error is.
+    fn function_of_error(
+        &self,
+        error: &InternalCompilationError,
+        functions: &[LocalFunctionId],
+        pending_functions: &PendingModuleFunctions,
+    ) -> Option<usize> {
+        let CompilationErrorImpl::InvalidEffectInclusion { source_span, .. } = &**error else {
+            return None;
+        };
+        functions.iter().enumerate().find_map(|(index, function)| {
+            let unit = self.units[index];
+            let spans = pending_functions.get(function)?.spans.as_ref()?;
+            (!self.is_left_out(unit) && spans.span.contains(*source_span)).then_some(unit)
+        })
     }
 
     /// Whether the round in progress leaves out the definition that the function at `index`
@@ -1379,9 +1542,13 @@ impl Settlement {
             let effects = (0..quantifier_counts[*callee] as u32)
                 .map(|quantifier| {
                     let quantifier = EffType::single_variable(EffectVar::new(quantifier));
-                    let number = numbered[*callee]
+                    // The settled contract is the published one: one of its numbered effects
+                    // gives each quantifier.
+                    let mut numbers = numbered[*callee]
                         .iter()
-                        .position(|var| normalized[*callee].get(var) == Some(&quantifier))?;
+                        .positions(|var| normalized[*callee].get(var) == Some(&quantifier));
+                    let number = numbers.next()?;
+                    debug_assert!(numbers.next().is_none(), "{quantifier} has two numbers");
                     let row = ty_inf
                         .substitute_in_effect_type(given.get(&EffectVar::new(number as u32))?);
                     // In the variables of the caller's scheme: an effect that it does not
@@ -1477,8 +1644,6 @@ impl Settlement {
                 &self.signatures[index],
                 &self.requirements[index],
                 &self.requirement_ranks[index],
-                self.written_leaves[index].as_deref(),
-                self.value_trait,
                 written_effects,
                 ty_inf,
             )?;
@@ -1649,7 +1814,10 @@ fn baseline_requirements<'a>(
             .map(|arg| arg.ty)
             .chain(roots.iter().copied())
             .collect::<Vec<_>>();
-        let Some(reduced) = reduced_requirements(
+        let Some(ReducedRequirements {
+            requirements: reduced,
+            ..
+        }) = reduced_requirements(
             requirements,
             &rigid,
             ReductionLeaves::Public,
@@ -1746,33 +1914,16 @@ impl TypeMapper for RoundEffects<'_> {
 }
 
 /// The contract that a function has after a round: its signature and its requirements in the
-/// baseline, with the effects that the round found, numbered, the written generics first. If
-/// the function has a complete `where` clause, its requirements are only `written_leaves`, those
-/// that it leaves to its callers.
+/// baseline, with the effects that the round found, numbered, the written generics first.
 ///
 /// Also returns the effect variables of the signature in the order of their numbers.
 fn round_contract(
     signature: &FnType,
     requirements: &[PubTypeConstraint],
     requirement_ranks: &[usize],
-    written_leaves: Option<&[PubTypeConstraint]>,
-    value_trait: TraitId,
     written_effects: &[EffectVar],
     ty_inf: &mut UnifiedTypeInference,
 ) -> Result<(GroupContract, Vec<EffectVar>), InternalCompilationError> {
-    let mut kept_requirements = Vec::new();
-    let mut kept_ranks = Vec::new();
-    for (requirement, rank) in requirements.iter().zip(requirement_ranks) {
-        let kept = match written_leaves {
-            Some(leaves) => is_written_leaf(requirement, leaves, value_trait, ty_inf)?,
-            None => true,
-        };
-        if kept {
-            kept_requirements.push(requirement.clone());
-            kept_ranks.push(*rank);
-        }
-    }
-    let (requirements, requirement_ranks) = (kept_requirements, kept_ranks);
     let mut effects = RoundEffects(ty_inf);
     let ty = signature.map(&mut effects);
     let requirements = requirements
@@ -1796,7 +1947,7 @@ fn round_contract(
     let ty = ty.map(&mut variables);
     let mut constraints = Vec::new();
     let mut ranks = Vec::new();
-    for (requirement, rank) in requirements.iter().zip(&requirement_ranks) {
+    for (requirement, rank) in requirements.iter().zip(requirement_ranks) {
         let constraint = requirement.map(&mut variables);
         match constraints.iter().position(|known| *known == constraint) {
             Some(known) => ranks[known] = min(ranks[known], *rank),
@@ -2175,9 +2326,10 @@ fn undeclared_default_requirement(
 
 /// The requirements that function `id` publishes, from those, `constraints`, that its types
 /// reach: those that are not `leaves` are replaced by the leaves that give their evidence, and
-/// the body records how. `None` if all are public already and the leaves are the public ones.
-/// `rigid` are the types that the requirements must not determine. If the function is
-/// `exported`, what it publishes must be public, written requirements included.
+/// the body records how, and the result gives the plan too. `None` if all are public already and
+/// the leaves are the public ones. `rigid` are the types that the requirements must not
+/// determine. If the function is `exported`, what it publishes must be public, written
+/// requirements included.
 #[allow(clippy::too_many_arguments)]
 fn reduced_requirements(
     constraints: &[PubTypeConstraint],
@@ -2192,20 +2344,22 @@ fn reduced_requirements(
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     ty_inf: &mut UnifiedTypeInference,
     solver_arena: &mut NodeArena,
-) -> Result<Option<Vec<PubTypeConstraint>>, InternalCompilationError> {
+) -> Result<Option<ReducedRequirements>, InternalCompilationError> {
     let mut solver = trait_solver_from_module!(output, others);
     if matches!(leaves, ReductionLeaves::Public)
         && constraints.iter().all(|c| solver.requirement_is_public(c))
     {
         return Ok(None);
     }
-    let reduced = match solver.reduce_public_requirements(
+    // What the reduction states is of the function.
+    let reduced = solver.reduce_public_requirements(
         constraints.to_vec(),
         rigid,
         leaves,
-        ty_inf,
+        &mut ty_inf.constraint_owner_scope(id),
         solver_arena,
-    ) {
+    );
+    let reduced = match reduced {
         Ok(reduced) => reduced,
         Err(error) => return Err(ty_inf.name_error_at(error, function.span)),
     };
@@ -2234,7 +2388,7 @@ fn reduced_requirements(
             .evidence_plan
             .replace_reduction(reduced.evidence.clone());
     }
-    Ok(Some(reduced.requirements))
+    Ok(Some(reduced))
 }
 
 /// Whether a group publishes requirements: one of its functions, or of its subscripts, is public.
@@ -2650,7 +2804,7 @@ fn declare_trait_impl(
     let trait_def = &trait_ctx.trait_def;
     let input_tys = ty_inf.fresh_type_var_tys(trait_def.input_type_count() as usize);
     let output_tys = ty_inf.fresh_type_var_tys(trait_def.output_type_count() as usize);
-    let output_effs = (0..trait_def.output_effect_count())
+    let mut output_effs = (0..trait_def.output_effect_count())
         .map(|_| ty_inf.fresh_effect_var_ty())
         .collect::<Vec<_>>();
     let explicit_quantifiers = if !trait_ctx.generic_type_params.is_empty() {
@@ -2791,13 +2945,16 @@ fn declare_trait_impl(
                 trait_ctx.span,
             );
         }
-        for (output_eff, explicit_eff) in output_effs.iter().zip(explicit_output_effs.iter()) {
+        // A row that the header writes is the output effect: the trait's requirements and the
+        // implementation given to its methods state it as written.
+        for (output_eff, explicit_eff) in output_effs.iter_mut().zip(explicit_output_effs.iter()) {
             ty_inf.add_same_effect_constraint(
                 output_eff,
                 trait_ctx.span,
                 explicit_eff,
                 trait_ctx.span,
             );
+            *output_eff = explicit_eff.clone();
         }
     } else if let Some(stub_data) = trait_ctx.stub_data {
         // For a stub implementation, equate the fresh input types with the concrete types from the impl annotation.
@@ -2878,7 +3035,7 @@ fn declare_trait_impl(
                         trait_ctx.span,
                     )
                 });
-            declare_partial_clause(written, own_head.as_ref(), *module_env, ty_inf);
+            declare_partial_clause(written, own_head.as_ref(), false, *module_env, ty_inf);
             None
         }
         WhereClauseKind::Complete => {
@@ -3151,7 +3308,13 @@ where
         let declared_contracts = ty_inf.published_contract_scope_start();
         let complete = match where_kind {
             WhereClauseKind::Partial => {
-                declare_partial_clause(written, None, ModuleEnv::new(output, others), ty_inf);
+                declare_partial_clause(
+                    written,
+                    None,
+                    !matches!(mode, GroupMode::Normal),
+                    ModuleEnv::new(output, others),
+                    ty_inf,
+                );
                 None
             }
             // The bodies of a subscript share the requirements of the first.
@@ -4614,6 +4777,8 @@ where
             solver_arena,
         )?;
         Some(Settlement {
+            round_start: ty_inf.next_type_var(),
+            reduced_types: FxHashMap::default(),
             signatures,
             own_requirements,
             requirements: Vec::new(),
@@ -4650,8 +4815,6 @@ where
             reference_effects: Vec::new(),
             answered_applications: ty_inf.answered_applications(),
             alike: FxHashMap::default(),
-            written_leaves,
-            value_trait: ModuleEnv::new(output, others).expect_std_trait_id(VALUE_TRAIT_NAME),
         })
     } else {
         None
@@ -4703,19 +4866,6 @@ where
         }
         break function_leading_effects;
     };
-    if settlement.is_some() {
-        reduce_published_requirements(
-            output,
-            solver_arena,
-            others,
-            ast_functions,
-            true,
-            &declarations,
-            &mut pending_functions,
-            &associated_lambdas,
-            ty_inf,
-        )?;
-    }
 
     // Fifth pass, normalize the type schemes, substitute the types in the functions.
     let (function_ty_origins, function_effect_substs, function_effect_origins) = number_schemes(
@@ -4999,39 +5149,50 @@ where
         let env = ModuleEnv::new(output, others);
         let polarities = |id: TraitId| trait_output_effect_polarities(id, &|id| env.trait_def(id));
         if let Some(settlement) = &mut *settlement {
-            // A function whose applications cannot be made one, or for which this
-            // changes a type of the group, is left out, and the round starts again:
-            // the group has one instance of its types, so the other functions would
-            // fail with it.
-            let mut left_out = None;
-            for (index, owner) in owners.iter().enumerate() {
-                if settlement.is_left_out(index) {
-                    continue;
-                }
-                let mut applications = requirements(ty_inf)?
-                    .into_iter()
-                    .filter(|application| !ty_inf.is_requirement_of_others(application, *owner))
-                    .collect::<Vec<_>>();
-                let mut coalesced =
-                    ty_inf.coalesce_constraint_outputs(&mut applications, &polarities);
-                if coalesced.is_ok() {
-                    coalesced = settlement.keeps_types(ty_inf);
-                }
-                if let Err(error) = coalesced {
-                    if error.is_resource_limit() {
-                        return Err(error);
-                    }
-                    left_out = Some((index, error));
-                    break;
-                }
+            // The applications of the functions that the round keeps are made one together,
+            // each function's apart from the others', as in a round: they share the effects
+            // that they do not generalize, so taking them function by function would depend
+            // on the order of the functions. A function whose applications cannot be made one,
+            // or for which this changes a type of the group, is left out, and the round
+            // starts again: the group has one instance of its types, so the other functions
+            // would fail with it.
+            let kept = (0..owners.len())
+                .filter(|index| !settlement.is_left_out(*index))
+                .collect::<Vec<_>>();
+            let mut applications = requirements(ty_inf)?
+                .into_iter()
+                .filter(|application| {
+                    kept.iter()
+                        .any(|index| !ty_inf.is_requirement_of_others(application, owners[*index]))
+                })
+                .collect::<Vec<_>>();
+            let mut coalesced =
+                ty_inf.coalesce_constraint_outputs(&mut applications, None, &polarities);
+            if coalesced.is_ok() {
+                coalesced = settlement.keeps_types(ty_inf);
             }
-            if let Some((index, error)) = left_out {
-                settlement.leave_out(index, error, ty_inf);
-                return Ok(None);
+            // What this made equal is published once, as at the end of solving.
+            if coalesced.is_ok() {
+                coalesced = ty_inf.deduplicate_published_constraints();
+            }
+            if let Err(error) = coalesced {
+                if error.is_resource_limit() {
+                    return Err(error);
+                }
+                let index = settlement
+                    .function_of_error(&error, owners, pending_functions)
+                    .or(kept.first().copied());
+                if let Some(index) = index {
+                    settlement.leave_out(index, error, ty_inf);
+                    return Ok(None);
+                }
+                return Err(error);
             }
         } else {
             let mut applications = requirements(ty_inf)?;
-            ty_inf.coalesce_constraint_outputs(&mut applications, &polarities)?;
+            ty_inf.coalesce_constraint_outputs(&mut applications, None, &polarities)?;
+            // What this made equal is published once, as at the end of solving.
+            ty_inf.deduplicate_published_constraints()?;
         }
     }
 
@@ -5352,18 +5513,19 @@ where
         }));
     }
 
-    if settlement.is_none() {
-        reduce_published_requirements(
-            output,
-            solver_arena,
-            others,
-            ast_functions,
-            false,
-            declarations,
-            pending_functions,
-            associated_lambdas,
-            ty_inf,
-        )?;
+    if !reduce_published_requirements(
+        output,
+        solver_arena,
+        others,
+        ast_functions,
+        settlement,
+        &round_errors,
+        declarations,
+        pending_functions,
+        associated_lambdas,
+        ty_inf,
+    )? {
+        return Ok(None);
     }
 
     Ok(Some(round_errors))
@@ -5372,20 +5534,23 @@ where
 /// Publishes the requirements of the functions of a group in their reduced form, the body
 /// recording how it builds the evidence of the others: for a function with a complete clause,
 /// those that it leaves to its callers, and for the other functions of an exported group, the
-/// public ones. A group that `settled` has done the latter already: only the functions with a
-/// complete clause remain, after its last round.
+/// public ones. A group that settles has done the latter in its baseline: in each round, only the
+/// functions with a complete clause that the round published remain, and what they publish is
+/// their contract for the next round, see [`Settlement::take_reduced`]. A reduction that fails leaves
+/// its function out of the round: `false`, to start the round again.
 #[allow(clippy::too_many_arguments)]
 fn reduce_published_requirements<'a, F, I>(
     output: &mut Module,
     solver_arena: &mut NodeArena,
     others: &Modules,
     ast_functions: &F,
-    settled: bool,
+    settlement: &mut Option<Settlement>,
+    round_errors: &[Option<InternalCompilationError>],
     declarations: &GroupDeclarations,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     ty_inf: &mut UnifiedTypeInference,
-) -> Result<(), InternalCompilationError>
+) -> Result<bool, InternalCompilationError>
 where
     I: Iterator<Item = EmitFunctionInput<'a>>,
     F: Fn() -> I,
@@ -5402,29 +5567,36 @@ where
     // unreduced private requirement. A group that settles has them already.
     let exports_group = group_is_exported(ast_functions());
     let mut published_requirements_changed = false;
-    for ((((input, id), explicit_roots), complete), declared) in ast_functions()
+    for (index, ((((input, id), explicit_roots), complete), declared)) in ast_functions()
         .zip(local_fns)
         .zip(function_explicit_root_tys)
         .zip(complete_clauses)
         .zip(declared_signatures)
+        .enumerate()
     {
         // A group that settles has the public form of its requirements already, but for its
-        // functions with a complete clause.
-        if settled && complete.is_none() {
+        // functions with a complete clause, and those that the round published.
+        if let Some(settlement) = settlement
+            && (complete.is_none()
+                || settlement.is_left_out(index)
+                || round_errors[index].is_some())
+        {
             continue;
         }
-        // A complete clause leaves to the callers what it writes, whether the function is
-        // exported or not, and the contract that its trait declares is complete for a default
-        // method.
-        let leaves = match (complete, declared) {
-            (_, Some(declared)) => ReductionLeaves::Written(&declared.constraints),
-            (Some(complete), None) => ReductionLeaves::Written(&complete.leaves),
-            (None, None) if exports_group => ReductionLeaves::Public,
-            (None, None) => continue,
-        };
-        let scheme = output.functions[id.as_index()].definition.ty_scheme.clone();
-        let rigid =
-            scheme
+        // What the function publishes, reduced, each requirement with those that it was reduced
+        // from; an error here is of this function.
+        let reduced = (|| {
+            // A complete clause leaves to the callers what it writes, whether the function is
+            // exported or not, and the contract that its trait declares is complete for a default
+            // method.
+            let leaves = match (complete, declared) {
+                (_, Some(declared)) => ReductionLeaves::Written(&declared.constraints),
+                (Some(complete), None) => ReductionLeaves::Written(&complete.leaves),
+                (None, None) if exports_group => ReductionLeaves::Public,
+                (None, None) => return Ok(None),
+            };
+            let scheme = output.functions[id.as_index()].definition.ty_scheme.clone();
+            let rigid = scheme
                 .ty
                 .args
                 .iter()
@@ -5435,61 +5607,109 @@ where
                     declared.ty_quantifiers.iter().copied().map(Type::variable)
                 }))
                 .collect::<Vec<_>>();
-        let reduced = reduced_requirements(
-            &scheme.constraints,
-            &rigid,
-            leaves,
-            input.is_exported(),
-            input.function,
-            *id,
-            output,
-            others,
-            pending_functions,
-            associated_lambdas,
-            ty_inf,
-            solver_arena,
-        );
-        let reduced = match (reduced, declared) {
-            (Err(error), Some(declared)) => match &*error {
-                CompilationErrorImpl::UndeclaredRequirement { requirement, .. } => {
-                    let requirement = requirement.clone();
+            let reduced = reduced_requirements(
+                &scheme.constraints,
+                &rigid,
+                leaves,
+                input.is_exported(),
+                input.function,
+                *id,
+                output,
+                others,
+                pending_functions,
+                associated_lambdas,
+                ty_inf,
+                solver_arena,
+            );
+            let reduced = match (reduced, declared) {
+                (Err(error), Some(declared)) => match &*error {
+                    CompilationErrorImpl::UndeclaredRequirement { requirement, .. } => {
+                        let requirement = requirement.clone();
+                        return Err(undeclared_default_requirement(
+                            &requirement,
+                            declared,
+                            input,
+                            output,
+                            others,
+                            ty_inf,
+                        ));
+                    }
+                    _ => return Err(error),
+                },
+                (reduced, _) => reduced?,
+            };
+            let Some(ReducedRequirements {
+                requirements: constraints,
+                evidence,
+            }) = reduced
+            else {
+                return Ok(None);
+            };
+            let constraints = match complete {
+                Some(complete) => complete.without_held(constraints, ty_inf)?,
+                None => constraints,
+            };
+            // The requirements that each was reduced from.
+            let sources = constraints
+                .iter()
+                .map(|constraint| {
+                    evidence
+                        .leaf_sources()
+                        .filter(|(leaf, _)| *leaf == constraint)
+                        .map(|(_, root)| scheme.constraints[root].clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            // A default method needs nothing beyond its trait's contract, so that every
+            // implementation may keep it: not even what a complete clause leaves to callers, the
+            // `Value` of its types and their fields.
+            if let Some(declared) = declared
+                && input.trait_default.is_some()
+            {
+                let contract = ty_inf.substitute_in_constraints(&declared.constraints)?;
+                if let Some(extra) = constraints
+                    .iter()
+                    .find(|constraint| !contract.contains(constraint))
+                {
+                    let extra = extra.clone();
                     return Err(undeclared_default_requirement(
-                        &requirement,
-                        declared,
-                        input,
-                        output,
-                        others,
-                        ty_inf,
+                        &extra, declared, input, output, others, ty_inf,
                     ));
                 }
-                _ => return Err(error),
-            },
+            }
+            Ok(Some(
+                constraints.into_iter().zip(sources).collect::<Vec<_>>(),
+            ))
+        })();
+        // The reduction may determine types, which a contract keeps as the baseline has them.
+        // In a round, what the function publishes is its contract.
+        let reduced = reduced.and_then(|reduced| {
+            let Some(settlement) = settlement.as_mut() else {
+                return Ok(reduced);
+            };
+            settlement.keeps_types(ty_inf)?;
+            // A function whose requirements need no reduction publishes them as they are.
+            let published = &output.functions[id.as_index()].definition.ty_scheme;
+            let taken = reduced.clone().unwrap_or_else(|| {
+                let published = published.constraints.iter();
+                published.map(|c| (c.clone(), vec![c.clone()])).collect()
+            });
+            settlement.take_reduced(index, &taken, ty_inf)?;
+            Ok(reduced)
+        });
+        let reduced = match (reduced, settlement.as_mut()) {
+            // A provisional contract does not fail the compilation: the round leaves the function
+            // out and starts again, as the reduction may have written inference and evidence.
+            (Err(error), Some(settlement)) if !error.is_resource_limit() => {
+                settlement.leave_out(index, error, ty_inf);
+                return Ok(false);
+            }
             (reduced, _) => reduced?,
         };
-        let Some(constraints) = reduced else {
+        let Some(reduced) = reduced else {
             continue;
         };
-        let constraints = match complete {
-            Some(complete) => complete.without_held(constraints, ty_inf)?,
-            None => constraints,
-        };
-        // A default method needs nothing beyond its trait's contract, so that every
-        // implementation may keep it: not even what a complete clause leaves to callers, the
-        // `Value` of its types and their fields.
-        if let Some(declared) = declared
-            && input.trait_default.is_some()
-        {
-            let contract = ty_inf.substitute_in_constraints(&declared.constraints)?;
-            if let Some(extra) = constraints
-                .iter()
-                .find(|constraint| !contract.contains(constraint))
-            {
-                let extra = extra.clone();
-                return Err(undeclared_default_requirement(
-                    &extra, declared, input, output, others, ty_inf,
-                ));
-            }
-        }
+        let constraints = reduced.into_iter().map(|(c, _)| c).collect::<Vec<_>>();
         published_requirements_changed = true;
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
             output.functions[function_id.as_index()]
@@ -5547,7 +5767,7 @@ where
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Numbers the variables of the published schemes of the functions of a group, in their bodies

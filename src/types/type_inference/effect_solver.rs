@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Borrow, mem};
+use std::{borrow::Borrow, mem, rc::Rc};
 
 use ena::unify::{InPlace, InPlaceUnificationTable, NoError, Snapshot, UnifyValue};
 use ustr::Ustr;
@@ -181,6 +181,21 @@ pub(crate) struct EffectSolverSnapshot {
     table: Snapshot<InPlace<EffectVarKey>>,
     deferred_inclusions: Vec<EffectInclusion>,
     publishing: bool,
+    projection: Rc<Projection>,
+}
+
+/// What publications committed, see [`EffectSolver::commit_projection`].
+///
+/// A variable that a publication froze denotes its row forever: atoms, declared variables, and
+/// the parameter that names the generic of its group. A parameter, and a variable made after
+/// the publication, stays live, an ordinary inference variable until the next publication,
+/// which freezes it in turn. A relation reads a frozen variable as its row first, so a frozen
+/// class never changes, and what inference learns afterwards reaches the published rows through
+/// their parameters.
+#[derive(Debug, Clone, Default)]
+struct Projection {
+    /// The row that each frozen variable denotes, over live variables only.
+    rows: FxHashMap<EffectVar, EffType>,
 }
 
 /// Which effect relations an [`EffectSolver`] makes.
@@ -213,14 +228,16 @@ pub(crate) enum EffectRelating {
 /// its least atoms and itself, or to its row once its bounds determine it. Once effects are
 /// finalized, a variable bounded by a ceiling maps to the largest row its ceilings allow, and the
 /// other variables are merged along their inclusions, each mapping to its least atoms and its
-/// group's representative: the group's rigid variable if its least solution holds exactly one,
-/// otherwise its smallest variable.
+/// group's generic: the group's rigid variables if its least solution holds some. A publication
+/// freezes the variables to these rows, with a parameter for each group's generic, which
+/// inference may still solve, see [`Projection`]; a reading in the middle of inference does not.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct EffectSolver {
     table: InPlaceUnificationTable<EffectVarKey>,
     constraints: Vec<EffectConstraint>,
     deferred_inclusions: Vec<EffectInclusion>,
     publishing: bool,
+    projection: Rc<Projection>,
     publication: Option<PublicationView>,
     substitution_revision: Revision,
     /// The declared names of rigid variables, for diagnostics.
@@ -233,10 +250,26 @@ pub(crate) struct EffectSolver {
     in_trial_relation: bool,
 }
 
-/// The substitution of class roots once effects are finalized.
+/// The substitution of the roots of the live classes once effects are finalized.
 #[derive(Debug, Clone)]
 struct PublicationView {
     roots: FxHashMap<EffectVar, EffType>,
+}
+
+/// The live classes that a publication reads, see [`EffectSolver::publication_groups`].
+struct PublicationGroups {
+    /// The roots of the solvable classes, in the order of their smallest variable.
+    order: Vec<EffectVar>,
+    /// The smallest live variable of each.
+    smallest: FxHashMap<EffectVar, EffectVar>,
+    /// The greatest solution of the bounded ones.
+    ceilings: FxHashMap<EffectVar, EffType>,
+    /// The least atoms of each, through the inclusions that reach it.
+    least: FxHashMap<EffectVar, EffType>,
+    /// The group of each unbounded one: its smallest variable.
+    group_of: FxHashMap<EffectVar, EffectVar>,
+    /// The declared variables of the least solution of each group.
+    group_rigid: FxHashMap<EffectVar, EffType>,
 }
 
 impl EffectSolver {
@@ -374,6 +407,7 @@ impl EffectSolver {
             table: self.table.snapshot(),
             deferred_inclusions: self.deferred_inclusions.clone(),
             publishing: self.publishing,
+            projection: self.projection.clone(),
         }
     }
 
@@ -393,6 +427,7 @@ impl EffectSolver {
         self.table.rollback_to(snapshot.table);
         self.deferred_inclusions = snapshot.deferred_inclusions;
         self.publishing = snapshot.publishing;
+        self.projection = snapshot.projection;
         self.invalidate_publication();
     }
 
@@ -735,12 +770,29 @@ impl EffectSolver {
         Ok(())
     }
 
-    /// Materialize the deferred inclusions and switch readers to the publication view.
+    /// Finalize effects to publish them: every live variable is frozen to its published row,
+    /// see [`Self::commit_projection`], and the retained constraints are checked on these rows.
     pub(super) fn finalize(&mut self) -> Result<(), InternalCompilationError> {
+        self.start_publishing()?;
+        self.commit_projection();
+        self.invalidate_publication();
+        self.validate_publication()
+    }
+
+    /// Finalize effects to read them as published, in the middle of an inference that goes on
+    /// afterwards: nothing is frozen, and a variable that a publication did not freeze reads
+    /// through the view of the live variables, see [`Self::compute_publication_view`].
+    pub(super) fn finalize_for_reading(&mut self) -> Result<(), InternalCompilationError> {
+        self.start_publishing()?;
+        self.validate_publication()
+    }
+
+    /// Materialize the deferred inclusions and switch readers to the publication view.
+    fn start_publishing(&mut self) -> Result<(), InternalCompilationError> {
         self.expand_deferred_inclusions()?;
         self.publishing = true;
         self.invalidate_publication();
-        self.validate_publication()
+        Ok(())
     }
 
     /// Check that every retained constraint holds once each variable is replaced by its
@@ -757,6 +809,7 @@ impl EffectSolver {
             if class.rigid || class.alias.is_some() {
                 continue;
             }
+            // A frozen variable reads as its committed row.
             let row = self.substitute_var(root);
             let lower_span = class
                 .lower_sources
@@ -816,6 +869,7 @@ impl EffectSolver {
         let observable_roots = observable
             .iter()
             .map(|var| {
+                self.assert_live(*var);
                 self.ensure_var(*var);
                 self.table.find(*var)
             })
@@ -866,8 +920,19 @@ impl EffectSolver {
         Ok(())
     }
 
+    /// A variable that a publication froze is its row, not a class: an API that reads one
+    /// variable's class must not be given it, see [`Projection`].
+    fn assert_live(&self, var: EffectVar) {
+        debug_assert!(
+            !self.projection.rows.contains_key(&var),
+            "{var} is frozen to {}",
+            self.projection.rows[&var]
+        );
+    }
+
     /// The variable that names the class of `var` whatever the view.
     pub(super) fn class_root(&mut self, var: EffectVar) -> EffectVar {
+        self.assert_live(var);
         self.ensure_var(var);
         self.table.find(var)
     }
@@ -1070,6 +1135,7 @@ impl EffectSolver {
     /// What the solver knows about `var`, compared before and after a relation to tell whether
     /// the relation decided anything about it.
     pub(super) fn knowledge(&mut self, var: EffectVar) -> EffectKnowledge {
+        self.assert_live(var);
         self.ensure_var(var);
         let root = self.table.find(var);
         let class = self.class(root);
@@ -1094,6 +1160,11 @@ impl EffectSolver {
     fn resolve(&mut self, eff: &EffType) -> EffType {
         let mut resolved = eff.primitive_effects();
         for var in eff.inner_vars() {
+            // A frozen variable is its row, whose variables are live.
+            if let Some(row) = self.projection.rows.get(&var).cloned() {
+                resolved.extend(&self.resolve(&row));
+                continue;
+            }
             self.ensure_var(var);
             let root = self.table.find(var);
             let class = self.class(root);
@@ -1104,6 +1175,133 @@ impl EffectSolver {
             }
         }
         resolved
+    }
+
+    /// The atoms that `eff` holds at least, as the solver knows now: its least solution without
+    /// the variables that may still grow it, also the atoms that flow into its variables
+    /// through the masked inclusions that reach them.
+    pub(super) fn least_atoms(&mut self, eff: &EffType) -> EffType {
+        let resolved = self.resolve(eff);
+        let mut atoms = resolved.primitive_effects();
+        for root in resolved.inner_vars() {
+            if self.class(root).rigid {
+                atoms.insert(Effect::Variable(root));
+            } else {
+                atoms.extend(&self.derived_least(root));
+            }
+        }
+        atoms
+    }
+
+    /// The least atoms of the class `root`, with those that flow into it through the masked
+    /// inclusions that reach it, as [`Self::compute_publication_view`] derives them.
+    fn derived_least(&mut self, root: EffectVar) -> EffType {
+        let mut reached = vec![root];
+        let mut predecessors = FxHashMap::default();
+        let mut index = 0;
+        while index < reached.len() {
+            let class = self.class(reached[index]);
+            let mut edges = Vec::new();
+            for (source, mask) in &class.predecessors {
+                let source = self.table.find(*source);
+                let source_class = self.class(source);
+                if !source_class.rigid && source_class.alias.is_none() {
+                    edges.push((source, mask.clone()));
+                }
+            }
+            for (source, _) in &edges {
+                if !reached.contains(source) {
+                    reached.push(*source);
+                }
+            }
+            predecessors.insert(reached[index], edges);
+            index += 1;
+        }
+        let mut least: FxHashMap<EffectVar, EffType> = reached
+            .iter()
+            .map(|var| (*var, self.class(*var).lower))
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for var in &reached {
+                for (source, mask) in &predecessors[var] {
+                    let flowing = least[source].difference(mask);
+                    if !flowing.difference(&least[var]).is_empty() {
+                        least.get_mut(var).unwrap().extend(&flowing);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        least.remove(&root).unwrap_or_default()
+    }
+
+    /// The largest row that `eff` may be, as the solver knows now: the ceilings of its
+    /// variables, also those that follow from the ceilings of the variables that they are
+    /// included in, or `None` if one of them has none.
+    pub(super) fn ceiling_of(&mut self, eff: &EffType) -> Option<EffType> {
+        let resolved = self.resolve(eff);
+        let mut ceiling = resolved.primitive_effects();
+        for root in resolved.inner_vars() {
+            if self.class(root).rigid {
+                ceiling.insert(Effect::Variable(root));
+                continue;
+            }
+            ceiling.extend(&self.derived_ceiling(root)?);
+        }
+        Some(ceiling)
+    }
+
+    /// The ceiling of the class `root`, with those that the masked inclusions that leave it
+    /// lead to, as [`Self::compute_publication_view`] derives them.
+    fn derived_ceiling(&mut self, root: EffectVar) -> Option<EffType> {
+        let mut reached = vec![root];
+        let mut successors = FxHashMap::default();
+        let mut index = 0;
+        while index < reached.len() {
+            let class = self.class(reached[index]);
+            let mut edges = Vec::new();
+            for (target, mask) in &class.successors {
+                let target = self.table.find(*target);
+                let target_class = self.class(target);
+                if !target_class.rigid && target_class.alias.is_none() {
+                    edges.push((target, mask.clone()));
+                }
+            }
+            for (target, _) in &edges {
+                if !reached.contains(target) {
+                    reached.push(*target);
+                }
+            }
+            successors.insert(reached[index], edges);
+            index += 1;
+        }
+        let mut ceilings: FxHashMap<EffectVar, EffType> = reached
+            .iter()
+            .filter_map(|var| Some((*var, self.class(*var).ceiling?.row)))
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for var in &reached {
+                for (target, mask) in &successors[var] {
+                    let Some(target_ceiling) = ceilings.get(target) else {
+                        continue;
+                    };
+                    let derived = mask.union(target_ceiling);
+                    let narrowed = match ceilings.get(var) {
+                        Some(ceiling) => ceiling.intersection(&derived),
+                        None => derived,
+                    };
+                    if ceilings.get(var) != Some(&narrowed) {
+                        ceilings.insert(*var, narrowed);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        ceilings.remove(&root)
     }
 
     fn add_inclusion(
@@ -1527,6 +1725,13 @@ impl EffectSolver {
 
     /// The row `var` stands for in the current view.
     pub(super) fn substitute_var(&mut self, var: EffectVar) -> EffType {
+        if let Some(row) = self.projection.rows.get(&var).cloned() {
+            let mut read = row.primitive_effects();
+            for live in row.inner_vars() {
+                read.extend(&self.substitute_var(live));
+            }
+            return read;
+        }
         self.ensure_var(var);
         let root = self.table.find(var);
         let class = self.class(root);
@@ -1589,14 +1794,20 @@ impl EffectSolver {
         self.publication.as_ref().unwrap()
     }
 
-    fn compute_publication_view(&mut self) -> PublicationView {
-        // Solvable classes, with their smallest variable.
+    /// The live classes that a publication reads, with their bounds through their inclusions,
+    /// merged into groups along them, see [`PublicationGroups`]. A variable that a publication
+    /// froze is not of them: it is its row.
+    fn publication_groups(&mut self) -> PublicationGroups {
+        // Solvable classes, with their smallest live variable.
         let mut visited = FxHashSet::default();
         let mut classes = FxHashMap::default();
         let mut smallest = FxHashMap::default();
         let mut order = Vec::new();
         for index in 0..self.table.len() {
             let var = EffectVar::new(index as u32);
+            if self.projection.rows.contains_key(&var) {
+                continue;
+            }
             let root = self.table.find(var);
             if !visited.insert(root) {
                 continue;
@@ -1691,33 +1902,211 @@ impl EffectSolver {
                 }
             }
         }
+        let group_of = group_keys
+            .iter()
+            .map(|(root, key)| (*root, groups.probe_value(*key)))
+            .collect::<FxHashMap<_, _>>();
 
         // A group whose least solution holds declared variables merges into them instead.
         let mut group_rigid: FxHashMap<EffectVar, EffType> = FxHashMap::default();
-        for (root, key) in &group_keys {
-            let representative = groups.probe_value(*key);
+        for (root, representative) in &group_of {
             let rigid = EffType::multiple_variable(&least[root].inner_vars());
             group_rigid
-                .entry(representative)
+                .entry(*representative)
                 .or_default()
                 .extend(&rigid);
         }
+        PublicationGroups {
+            order,
+            smallest,
+            ceilings,
+            least,
+            group_of,
+            group_rigid,
+        }
+    }
+
+    /// The view of the live classes between publications: a bounded class reads as its
+    /// ceiling, a group whose least solution holds declared variables as them, and each member
+    /// of another group of unbounded ones as its own least atoms and the members that name the
+    /// minimal least atoms of the group that it has. Each minimal set of least atoms is named by
+    /// the smallest member that has it, which reads as these atoms and itself: a row reads as
+    /// itself, and no member gains atoms, whatever the order in which variables were made. A
+    /// group whose least atoms one member has, as most do, reads as one generic.
+    fn compute_publication_view(&mut self) -> PublicationView {
+        let groups = self.publication_groups();
+        let mut members: FxHashMap<EffectVar, Vec<EffectVar>> = FxHashMap::default();
+        for root in &groups.order {
+            if let Some(group) = groups.group_of.get(root) {
+                members.entry(*group).or_default().push(*root);
+            }
+        }
+        // The minimal sets of least atoms of each group, with the member that names each.
+        let mut names: FxHashMap<EffectVar, Vec<(EffType, EffectVar)>> = FxHashMap::default();
+        for (group, roots) in &members {
+            let named = names.entry(*group).or_default();
+            for root in roots {
+                let atoms = &groups.least[root];
+                let minimal = roots.iter().all(|other| {
+                    let other = &groups.least[other];
+                    other == atoms || !other.difference(atoms).is_empty()
+                });
+                if !minimal {
+                    continue;
+                }
+                let var = groups.smallest[root];
+                match named.iter_mut().find(|(named, _)| named == atoms) {
+                    Some((_, name)) => *name = (*name).min(var),
+                    None => named.push((atoms.clone(), var)),
+                }
+            }
+        }
         let mut roots = FxHashMap::default();
-        for root in order {
-            let row = match ceilings.get(&root) {
+        for root in &groups.order {
+            let row = match groups.ceilings.get(root) {
                 Some(ceiling) => ceiling.clone(),
                 None => {
-                    let smallest = groups.probe_value(group_keys[&root]);
-                    let rigid = &group_rigid[&smallest];
-                    match rigid.inner_vars().as_slice() {
-                        [] => least[&root].union(&EffType::single_variable(smallest)),
-                        _ => least[&root].union(rigid),
+                    let group = groups.group_of[root];
+                    let rigid = &groups.group_rigid[&group];
+                    if rigid.is_empty() {
+                        let mut row = groups.least[root].clone();
+                        for (atoms, name) in &names[&group] {
+                            if atoms.difference(&row).is_empty() {
+                                row.insert(Effect::Variable(*name));
+                            }
+                        }
+                        row
+                    } else {
+                        groups.least[root].union(rigid)
                     }
                 }
             };
-            roots.insert(root, row);
+            roots.insert(*root, row);
         }
-        PublicationView { roots }
+        let view = PublicationView { roots };
+        if cfg!(debug_assertions) {
+            self.assert_idempotent(&view);
+        }
+        view
+    }
+
+    /// Freeze every live variable but declared ones, parameters of earlier publications
+    /// included, each to its published row: a bounded class to its ceiling, a group whose least
+    /// solution holds declared variables to its least atoms and these, and each other group of
+    /// unbounded classes to the least atoms of each member and a new parameter that names the
+    /// generic they share. Earlier rows then read through the new ones. See [`Projection`].
+    fn commit_projection(&mut self) {
+        let groups = self.publication_groups();
+        let live = (0..self.table.len() as u32)
+            .map(EffectVar::new)
+            .filter(|var| !self.projection.rows.contains_key(var))
+            .collect::<Vec<_>>();
+        let mut names: FxHashMap<EffectVar, EffectVar> = FxHashMap::default();
+        for root in &groups.order {
+            let Some(group) = groups.group_of.get(root) else {
+                continue;
+            };
+            if names.contains_key(group) || !groups.group_rigid[group].is_empty() {
+                continue;
+            }
+            let name = self.table.new_key(EffectClass::default());
+            self.table.union_value(
+                name,
+                EffectClass {
+                    smallest: Some(name),
+                    ..EffectClass::default()
+                },
+            );
+            names.insert(*group, name);
+        }
+        // The row of each class.
+        let mut rows: FxHashMap<EffectVar, EffType> = FxHashMap::default();
+        for root in &groups.order {
+            let row = match groups.ceilings.get(root) {
+                Some(ceiling) => ceiling.clone(),
+                None => {
+                    let group = groups.group_of[root];
+                    let mut row = groups.least[root].union(&groups.group_rigid[&group]);
+                    if let Some(name) = names.get(&group) {
+                        row.insert(Effect::Variable(*name));
+                    }
+                    row
+                }
+            };
+            rows.insert(*root, row);
+        }
+        // Each live variable that is not declared takes the row of its class, or of the row
+        // that its class is an alias of.
+        let mut frozen: FxHashMap<EffectVar, EffType> = FxHashMap::default();
+        for var in live {
+            let root = self.table.find(var);
+            let class = self.table.probe_value(root);
+            if class.rigid {
+                continue;
+            }
+            let row = match class.alias {
+                None => rows[&root].clone(),
+                Some(alias) => self.committed_row(&alias, &rows),
+            };
+            frozen.insert(var, row);
+        }
+        let projection = Rc::make_mut(&mut self.projection);
+        for row in projection.rows.values_mut() {
+            if row.inner_vars().iter().any(|var| frozen.contains_key(var)) {
+                let mut read = row.primitive_effects();
+                for var in row.inner_vars() {
+                    match frozen.get(&var) {
+                        Some(new_row) => read.extend(new_row),
+                        None => read.insert(Effect::Variable(var)),
+                    }
+                }
+                *row = read;
+            }
+        }
+        projection.rows.extend(frozen);
+        if cfg!(debug_assertions) {
+            for (var, row) in &self.projection.rows {
+                for inner in row.inner_vars() {
+                    assert!(
+                        !self.projection.rows.contains_key(&inner),
+                        "the row {row} of {var} names {inner}, which is frozen"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `row` in the rows that a commit gives to the live classes, `rows`, through the aliases
+    /// that it names: declared variables stay.
+    fn committed_row(&mut self, row: &EffType, rows: &FxHashMap<EffectVar, EffType>) -> EffType {
+        let mut committed = row.primitive_effects();
+        for var in row.inner_vars() {
+            let root = self.table.find(var);
+            let class = self.table.probe_value(root);
+            match (rows.get(&root), class.alias) {
+                (Some(row), _) => committed.extend(row),
+                (None, Some(alias)) => committed.extend(&self.committed_row(&alias, rows)),
+                (None, None) => committed.insert(Effect::Variable(var)),
+            }
+        }
+        committed
+    }
+
+    /// Check that reading a published row again gives it: each variable of a row reads as a
+    /// row that it already holds.
+    fn assert_idempotent(&mut self, view: &PublicationView) {
+        for (root, row) in &view.roots {
+            for var in row.inner_vars() {
+                let read = match view.roots.get(&self.table.find(var)) {
+                    Some(read) => read.clone(),
+                    None => EffType::single_variable(var),
+                };
+                assert!(
+                    read.difference(row).is_empty(),
+                    "published row {row} of {root} changes when read again: {var} reads as {read}"
+                );
+            }
+        }
     }
 
     pub(super) fn log_debug_constraints(&mut self) {
@@ -1839,11 +2228,18 @@ mod tests {
             assert_eq!(solver.substitution_revision(), revision);
             assert_eq!(solver.substitute_var(existing), before);
             // Publication must include the new roots even though its semantic
-            // revision did not advance for their allocation.
-            assert_eq!(
-                solver.substitute_var(fresh),
-                EffType::single_variable(fresh)
-            );
+            // revision did not advance for their allocation: published, a fresh variable is a
+            // generic of its own, which reads as itself.
+            let published = solver.substitute_var(fresh);
+            if finalized {
+                let [name] = published.inner_vars()[..] else {
+                    panic!("{published} is not one generic");
+                };
+                assert_eq!(published, EffType::single_variable(name));
+                assert_eq!(solver.substitute_var(name), published);
+            } else {
+                assert_eq!(published, EffType::single_variable(fresh));
+            }
             assert_eq!(
                 solver.substitute_var(rigid),
                 EffType::single_variable(rigid)
@@ -2399,5 +2795,297 @@ mod tests {
             solver.knowledge(old.to_single_variable().unwrap()).lower,
             EffType::empty()
         );
+    }
+
+    /// `row` read through the current view.
+    fn read_row(solver: &mut EffectSolver, row: &EffType) -> EffType {
+        let mut read = row.primitive_effects();
+        for var in row.inner_vars() {
+            read.extend(&solver.substitute_var(var));
+        }
+        read
+    }
+
+    /// The published row of `var`, which must read as itself.
+    fn published(solver: &mut EffectSolver, var: EffectVar) -> EffType {
+        let row = solver.substitute_var(var);
+        assert_eq!(
+            read_row(solver, &row),
+            row,
+            "the row of {var} changes when read again"
+        );
+        row
+    }
+
+    /// After `relate`, each row in `before`, published for its variable, reads through the new
+    /// view as that variable now does, and an unrelated allocation and relation change nothing.
+    fn check_views(
+        solver: &mut EffectSolver,
+        before: &[(EffectVar, EffType)],
+        relate: impl FnOnce(&mut EffectSolver),
+    ) {
+        let span = Location::new_synthesized();
+        relate(solver);
+        let now = before
+            .iter()
+            .map(|(var, old)| {
+                let row = published(solver, *var);
+                assert_eq!(
+                    read_row(solver, old),
+                    row,
+                    "{old}, published for {var}, reads apart"
+                );
+                (*var, row)
+            })
+            .collect::<Vec<_>>();
+        let unrelated = solver.fresh_var();
+        solver
+            .add_effect_inclusion(&read(), span, &EffType::single_variable(unrelated), span)
+            .unwrap();
+        for (var, row) in now {
+            assert_eq!(
+                published(solver, var),
+                row,
+                "an unrelated change moved {var}"
+            );
+        }
+    }
+
+    /// A published row stays a row of what it was published for: idempotent, stable under an
+    /// unrelated change, and read through a later view as the variable is then.
+    #[test]
+    fn a_published_row_follows_later_solutions() {
+        let span = Location::new_synthesized();
+        let single = EffType::single_variable;
+        // A name made a row of an atom and another variable, which keeps its own row.
+        let mut solver = EffectSolver::default();
+        let (a, q) = (solver.fresh_var(), solver.fresh_var());
+        solver.finalize().unwrap();
+        let (row_a, row_q) = (published(&mut solver, a), published(&mut solver, q));
+        check_views(&mut solver, &[(a, row_a.clone()), (q, row_q)], |solver| {
+            let wider = read().union(&single(q));
+            solver
+                .unify_same_effect(&row_a, span, &wider, span)
+                .unwrap();
+        });
+        assert!(read().difference(&published(&mut solver, a)).is_empty());
+        assert!(!published(&mut solver, q).contains(Effect::Primitive(PrimitiveEffect::Read)));
+        // Two classes published apart, then their variables made one.
+        let mut solver = EffectSolver::default();
+        let (a, b) = (solver.fresh_var(), solver.fresh_var());
+        solver.finalize().unwrap();
+        let (row_a, row_b) = (published(&mut solver, a), published(&mut solver, b));
+        assert_ne!(row_a, row_b);
+        check_views(&mut solver, &[(a, row_a), (b, row_b)], |solver| {
+            solver
+                .unify_same_effect(&single(a), span, &single(b), span)
+                .unwrap();
+        });
+        assert_eq!(published(&mut solver, a), published(&mut solver, b));
+        // A name fixed to a row.
+        let mut solver = EffectSolver::default();
+        let a = solver.fresh_var();
+        solver.finalize().unwrap();
+        let row = published(&mut solver, a);
+        check_views(&mut solver, &[(a, row.clone())], |solver| {
+            solver
+                .unify_same_effect(&row, span, &EffType::empty(), span)
+                .unwrap();
+        });
+        assert_eq!(published(&mut solver, a), EffType::empty());
+        // A variable made a declared one.
+        let mut solver = EffectSolver::default();
+        let (a, declared) = (solver.fresh_var(), solver.fresh_rigid_var(None));
+        solver.finalize().unwrap();
+        let row = published(&mut solver, a);
+        check_views(&mut solver, &[(a, row)], |solver| {
+            solver
+                .unify_same_effect(&single(a), span, &single(declared), span)
+                .unwrap();
+        });
+        assert_eq!(published(&mut solver, a), single(declared));
+        // A variable that gains an atom through a later inclusion.
+        let mut solver = EffectSolver::default();
+        let (a, b) = (solver.fresh_var(), solver.fresh_var());
+        solver
+            .add_effect_inclusion(&single(a), span, &single(b), span)
+            .unwrap();
+        solver.finalize().unwrap();
+        let (row_a, row_b) = (published(&mut solver, a), published(&mut solver, b));
+        check_views(&mut solver, &[(a, row_a), (b, row_b)], |solver| {
+            solver
+                .add_effect_inclusion(&read(), span, &single(a), span)
+                .unwrap();
+        });
+        assert!(read().difference(&published(&mut solver, b)).is_empty());
+    }
+
+    /// The parameter that a published variable reads as, alone.
+    fn parameter_of(solver: &mut EffectSolver, var: EffectVar) -> EffectVar {
+        let row = published(solver, var);
+        assert!(
+            row.primitive_effects().is_empty() && row.inner_vars().len() == 1,
+            "{var} reads as {row}"
+        );
+        row.inner_vars()[0]
+    }
+
+    /// A second publication keeps the relations between the parameters of the first one and
+    /// the variables made after it.
+    #[test]
+    fn a_second_publication_keeps_relations_to_earlier_parameters() {
+        let span = Location::new_synthesized();
+        let single = EffType::single_variable;
+        // An inclusion into a parameter that has an atom.
+        let mut solver = EffectSolver::default();
+        let a = solver.fresh_var();
+        solver.finalize().unwrap();
+        let p = parameter_of(&mut solver, a);
+        let x = solver.fresh_var();
+        solver
+            .add_effect_inclusion(&read(), span, &single(p), span)
+            .unwrap();
+        solver
+            .add_effect_inclusion(&single(x), span, &single(p), span)
+            .unwrap();
+        solver.finalize().unwrap();
+        let (row_a, row_x) = (published(&mut solver, a), published(&mut solver, x));
+        assert!(read().difference(&row_a).is_empty(), "{a} reads as {row_a}");
+        assert!(
+            row_x.difference(&row_a).is_empty(),
+            "{row_x} is not within {row_a}"
+        );
+        assert!(!row_x.contains(Effect::Primitive(PrimitiveEffect::Read)));
+        // A parameter bounded through a later variable.
+        let mut solver = EffectSolver::default();
+        let a = solver.fresh_var();
+        solver.finalize().unwrap();
+        let p = parameter_of(&mut solver, a);
+        let x = solver.fresh_var();
+        solver
+            .add_effect_inclusion(&single(p), span, &single(x), span)
+            .unwrap();
+        solver
+            .add_effect_inclusion(&single(x), span, &read(), span)
+            .unwrap();
+        solver.finalize().unwrap();
+        let (row_a, row_x) = (published(&mut solver, a), published(&mut solver, x));
+        assert!(row_a.difference(&read()).is_empty(), "{a} reads as {row_a}");
+        assert!(
+            row_a.difference(&row_x).is_empty(),
+            "{row_a} is not within {row_x}"
+        );
+    }
+
+    /// Between publications, a parameter that is included in another does not gain its atoms,
+    /// whichever was made first.
+    #[test]
+    fn the_view_between_publications_does_not_depend_on_allocation_order() {
+        let span = Location::new_synthesized();
+        let single = EffType::single_variable;
+        for swap in [false, true] {
+            let mut solver = EffectSolver::default();
+            let (a, b) = (solver.fresh_var(), solver.fresh_var());
+            solver.finalize().unwrap();
+            let (mut x, mut y) = (parameter_of(&mut solver, a), parameter_of(&mut solver, b));
+            if swap {
+                std::mem::swap(&mut x, &mut y);
+            }
+            solver
+                .add_effect_inclusion(&read(), span, &single(y), span)
+                .unwrap();
+            solver
+                .add_effect_inclusion(&single(x), span, &single(y), span)
+                .unwrap();
+            let (row_x, row_y) = (published(&mut solver, x), published(&mut solver, y));
+            assert!(
+                !row_x.contains(Effect::Primitive(PrimitiveEffect::Read)),
+                "{swap}: {row_x}"
+            );
+            assert!(read().difference(&row_y).is_empty(), "{swap}: {row_y}");
+            assert!(
+                row_x.difference(&row_y).is_empty(),
+                "{swap}: {row_x} is not within {row_y}"
+            );
+        }
+    }
+
+    /// A group whose members have no least atoms in common reads, between publications, as a
+    /// generic per minimal set of atoms: no member gains atoms, whatever the order in which
+    /// variables were made.
+    #[test]
+    fn a_group_without_common_atoms_reads_alike_in_every_order() {
+        let span = Location::new_synthesized();
+        let single = EffType::single_variable;
+        let has = |row: &EffType, effect| row.contains(Effect::Primitive(effect));
+        let roles = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for [x, y, z] in roles {
+            let mut solver = EffectSolver::default();
+            let vars = [solver.fresh_var(), solver.fresh_var(), solver.fresh_var()];
+            let (x, y, z) = (vars[x], vars[y], vars[z]);
+            let write = EffType::single(Effect::Primitive(PrimitiveEffect::Write));
+            solver
+                .add_effect_inclusion(&read(), span, &single(x), span)
+                .unwrap();
+            solver
+                .add_effect_inclusion(&write, span, &single(y), span)
+                .unwrap();
+            solver
+                .add_effect_inclusion(&single(x), span, &single(z), span)
+                .unwrap();
+            solver
+                .add_effect_inclusion(&single(y), span, &single(z), span)
+                .unwrap();
+            solver.finalize_for_reading().unwrap();
+            let (row_x, row_y, row_z) = (
+                published(&mut solver, x),
+                published(&mut solver, y),
+                published(&mut solver, z),
+            );
+            assert!(!has(&row_x, PrimitiveEffect::Write), "{row_x}");
+            assert!(!has(&row_y, PrimitiveEffect::Read), "{row_y}");
+            assert!(
+                row_x.difference(&row_z).is_empty(),
+                "{row_x} is not within {row_z}"
+            );
+            assert!(
+                row_y.difference(&row_z).is_empty(),
+                "{row_y} is not within {row_z}"
+            );
+        }
+    }
+
+    /// A variable whose class is a row of another one that is a row in turn is frozen to the
+    /// row of the last, see [`Projection`].
+    #[test]
+    fn nested_rows_are_frozen_to_live_variables() {
+        let span = Location::new_synthesized();
+        let single = EffType::single_variable;
+        let mut solver = EffectSolver::default();
+        let (a, b, c) = (solver.fresh_var(), solver.fresh_var(), solver.fresh_var());
+        let write = EffType::single(Effect::Primitive(PrimitiveEffect::Write));
+        solver
+            .unify_same_effect(&single(a), span, &read().union(&single(b)), span)
+            .unwrap();
+        solver
+            .unify_same_effect(&single(b), span, &write.union(&single(c)), span)
+            .unwrap();
+        solver.finalize().unwrap();
+        let row_a = published(&mut solver, a);
+        let row_c = published(&mut solver, c);
+        assert_eq!(row_a, read().union(&write).union(&row_c));
+        for var in solver.projection.rows[&a].inner_vars() {
+            assert!(
+                !solver.projection.rows.contains_key(&var),
+                "{a} names frozen {var}"
+            );
+        }
     }
 }

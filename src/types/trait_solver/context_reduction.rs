@@ -171,6 +171,22 @@ impl EvidencePlan {
         id
     }
 
+    /// The public leaves of the plan, each with the position in `roots` of the requirement that
+    /// it was reduced from: the tree that owns it.
+    pub(crate) fn leaf_sources(&self) -> impl Iterator<Item = (&PubTypeConstraint, usize)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| matches!(node.source, EvidencePlanSource::Public))
+            .filter_map(|(mut id, node)| {
+                while let Some(parent) = self.nodes[id].parent {
+                    id = parent;
+                }
+                let root = self.roots.iter().position(|root| *root == id)?;
+                Some((&node.constraint, root))
+            })
+    }
+
     /// Coalescing outputs can identify previously distinct applications. Check the final graph,
     /// too; only generated Value entries' explicit self edges are construction recursion.
     fn check_construction_cycles(&self) -> Result<(), InternalCompilationError> {
@@ -1279,7 +1295,7 @@ impl TraitSolver<'_> {
             .map(|c| c.instantiate_simple(&substitution))
             .map(|obligation| {
                 let mut obligation = obligation.instantiate_location_cloned(span);
-                obligation.set_origin(constraint.origin());
+                obligation.set_origin(inference.derive_origin(constraint.origin()));
                 obligation
             })
             .collect();
@@ -1403,12 +1419,13 @@ impl TraitSolver<'_> {
             if let ReductionLeaves::Written(written) = leaves {
                 let mut with_written = kept.clone();
                 with_written.extend(inference.substitute_in_constraints(written)?);
-                inference.coalesce_constraint_outputs(&mut with_written, &|id| {
+                inference.coalesce_constraint_outputs(&mut with_written, None, &|id| {
                     self.output_effect_polarities(id)
                 })?;
             }
-            inference
-                .coalesce_constraint_outputs(&mut kept, &|id| self.output_effect_polarities(id))?;
+            inference.coalesce_constraint_outputs(&mut kept, None, &|id| {
+                self.output_effect_polarities(id)
+            })?;
             if !inference.declared_generics_intact(&rigid)? {
                 return Err(unresolved(&original));
             }

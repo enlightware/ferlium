@@ -1153,9 +1153,12 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
                 eff_subst.insert(*var, EffType::empty());
             }
         });
+        // A leading variable that several leading positions name, as when reduction made their
+        // effects one, is numbered once.
         self.eff_quantifiers = leading
             .iter()
             .copied()
+            .unique()
             .filter(|var| retained_effect_vars.contains(var))
             .chain(
                 retained_effect_vars

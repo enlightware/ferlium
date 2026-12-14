@@ -2769,6 +2769,37 @@ fn requirements_made_one_application_later_are_read_together() {
     }
 }
 
+/// In a recursive group, what a function states for an application is its own: two functions
+/// that write the effect of the same requirement by a generic each keep them apart, though
+/// the group has one instance of its types while it is inferred.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn each_function_of_a_recursive_group_states_its_own_effects() {
+    let header = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait Tag<Self> { fn tag(x: Self) -> int; }
+        trait Pin<Self |-> ! I> { fn pin(x: Self) -> int ! I; }
+        trait PG<Self |-> N ! M> where W<Self, N>: Pin<! I = ()>, W<Self, int>: Pin<! I = M>, W<Self, (() -> int ! M)>: Tag { fn pg(x: Self) -> N; }
+    "# };
+    let test = "fn test<A ! G>(x: A, f: () -> int ! G, n: int) -> int where A: PG<N = _ ! M = G> { if n == 0 { 1 } else { other(x, f, n - 1) } }";
+    for other_effect in ["G", "H"] {
+        let other = format!(
+            "fn other<A ! {other_effect}>(x: A, f: () -> int ! {other_effect}, n: int) -> int where A: PG<N = _ ! M = {other_effect}> {{ if n == 0 {{ 1 }} else {{ test(x, f, n - 1) }} }}"
+        );
+        for src in every_order(header, &[test, &other]) {
+            let mut session = TestSession::new();
+            assert!(
+                signature(&mut session, &src, "test").contains("M = G>"),
+                "{src}"
+            );
+            assert!(
+                signature(&mut session, &src, "other").contains(&format!("M = {other_effect}>")),
+                "{src}"
+            );
+        }
+    }
+}
+
 /// In a recursive group, an application is answered through the contract of the function that
 /// it is of: each function states the output effects of its requirements in its own terms. So
 /// the effect that `Wrap<T>: Do` performs in `f` is that of `f`'s `T: Do`, and in `h` that of
@@ -2879,8 +2910,8 @@ fn functions_of_a_group_that_state_an_effect_differently_read_their_own() {
 }
 
 /// A requirement that the functions of a recursive group share is answered through the
-/// contract of each of them: here each gives the prerequisite of the implementation with an
-/// effect of its own, and the implementation applies for both, whichever is written first.
+/// contract of each of them: here each gives the prerequisite of the implementation through a
+/// parent of its own, and the implementation applies for both, whichever is written first.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_requirement_shared_by_a_group_is_answered_for_each_function() {
@@ -2902,7 +2933,7 @@ fn a_requirement_shared_by_a_group_is_answered_for_each_function() {
             )
         };
         let functions = [
-            function("test", "other", "A: PG<! O = ()>"),
+            function("test", "other", "A: PG<! O = G>"),
             function("other", "test", "A: PH<! O = G>"),
         ];
         let functions = functions.iter().map(String::as_str).collect::<Vec<_>>();

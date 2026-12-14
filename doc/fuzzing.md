@@ -110,7 +110,7 @@ Its artifacts are generator inputs: `decode_argument_modes_program` prints the p
 
 The contract forms target compiles each program without running it, and compares whether it compiles and the signatures that its functions publish:
 
-- in several orders of the implementations and functions, of the prerequisites of an implementation, of the requirements that a parent trait implies and of those that a clause writes;
+- in several orders of the implementations and functions, of the prerequisites of an implementation, of the requirements that a parent trait implies, of those that a clause writes and of the statements of a body;
 - with each output that the source leaves to infer written instead, one at a time and all together, where inference gave them values that the source can write.
 
 Where a program is rejected, it checks that no two of these outputs are each inferred once the other is written.

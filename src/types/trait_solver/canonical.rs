@@ -14,6 +14,7 @@ use crate::{
         type_inference::substitution::InstSubst,
         type_like::TypeLike,
         type_mapper::TypeMapper,
+        type_scheme::PubTypeConstraint,
     },
 };
 
@@ -148,6 +149,19 @@ pub(crate) fn alpha_canonicalize_types_with_instantiation(
         .map(|(original, canonical)| (canonical, EffType::single_variable(original)))
         .collect();
     (canonical, (ty_subst, eff_subst))
+}
+
+/// `constraint` with its variables named by their order of first appearance, and the type
+/// variable that each name stands for, in that order.
+pub(crate) fn alpha_canonicalize_constraint(
+    constraint: &PubTypeConstraint,
+) -> (PubTypeConstraint, Vec<TypeVar>) {
+    let mut mapper = AlphaCanonicalTypeMapper::default();
+    let canonical = constraint.map(&mut mapper);
+    let mut names = mapper.ty_vars.into_iter().collect::<Vec<_>>();
+    names.sort_by_key(|(_, name)| name.name());
+    let originals = names.into_iter().map(|(original, _)| original).collect();
+    (canonical, originals)
 }
 
 pub(crate) fn alpha_canonicalize_dictionary_requirements(

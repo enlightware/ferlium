@@ -172,6 +172,23 @@ pub enum Body {
     ParentThenPick(usize),
     /// Calls the method of a parent, as an `int`, then performs.
     ParentThenPerform(usize, Performer),
+    /// Statements that each state something of an output effect, then `1`: their order is
+    /// one of those in which a program is written.
+    Uses([Option<Use>; 3]),
+}
+
+/// A statement of a body that states the output effect of a performer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// `lo_perf(W(x, (1: int)))`, or `hi_`, or `_pin`: a function that asks for the pure
+    /// effect, if `true`, or for the fallible one.
+    Asks(Performer, bool),
+    /// `perf(W(x, (1: int)))`, or `pin`.
+    Perform(Performer),
+    /// `let a: int = p<n>(x)`.
+    Parent(usize),
+    /// `perf(W(x, p<n>(x)))`, or `pin`: of what the method of a parent returns.
+    PerformParent(usize, Performer),
 }
 
 /// A function `test` or `other`.
@@ -202,7 +219,8 @@ pub struct Order {
     /// Whether the implementations, the functions, the prerequisites of each implementation
     /// and the requirements that each parent implies are reversed.
     pub reversed: bool,
-    /// By how much the requirements of each clause are rotated.
+    /// By how much the requirements of each clause and the statements of each body are
+    /// rotated.
     pub clause_rotation: usize,
 }
 
@@ -324,12 +342,27 @@ impl Function {
             requirements.push(requirement);
         }
         let parent = |u: &mut Unstructured| u.int_in_range(0..=parents.max(1) - 1);
-        let body = match u.int_in_range(0..=5)? {
+        let use_ = |u: &mut Unstructured| {
+            Ok(match u.int_in_range(0..=4)? {
+                0 | 1 => Use::Asks(pick(u, &PERFORMERS)?, u.arbitrary()?),
+                3 if parents > 0 => Use::Parent(parent(u)?),
+                4 if parents > 0 => Use::PerformParent(parent(u)?, pick(u, &PERFORMERS)?),
+                _ => Use::Perform(pick(u, &PERFORMERS)?),
+            })
+        };
+        let body = match u.int_in_range(0..=8)? {
             0 => Body::One,
             1 | 2 => Body::Pick,
             3 => Body::Perform(pick(u, &PERFORMERS)?),
             4 if parents > 0 => Body::ParentThenPick(parent(u)?),
             5 if parents > 0 => Body::ParentThenPerform(parent(u)?, pick(u, &PERFORMERS)?),
+            6..=8 => {
+                let mut uses = [None; 3];
+                for slot in uses.iter_mut().take(u.int_in_range(1..=3)?) {
+                    *slot = Some(use_(u)?);
+                }
+                Body::Uses(uses)
+            }
             _ => Body::One,
         };
         Ok(Self {
@@ -647,6 +680,28 @@ impl ContractProgram {
             Body::ParentThenPerform(parent, performer) => {
                 format!("let a: int = p{parent}(x); {}", perform(performer))
             }
+            Body::Uses(uses) => {
+                let mut statements = uses
+                    .iter()
+                    .flatten()
+                    .map(|use_| match *use_ {
+                        Use::Asks(performer, pure) => format!(
+                            "{}_{}(W(x, (1: int)))",
+                            if pure { "lo" } else { "hi" },
+                            performer.name().to_lowercase()
+                        ),
+                        Use::Perform(performer) => perform(performer).to_string(),
+                        Use::Parent(parent) => format!("let a: int = p{parent}(x)"),
+                        Use::PerformParent(parent, performer) => {
+                            format!("{}(W(x, p{parent}(x)))", performer.name().to_lowercase())
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let rotation = order.clause_rotation % statements.len().max(1);
+                statements.rotate_left(rotation);
+                statements.push("1".into());
+                statements.join("; ")
+            }
         };
         let (arguments, body) = if group {
             let other = names[1 - index];
@@ -670,7 +725,11 @@ impl ContractProgram {
              trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }\n\
              trait Pin<Self |-> ! I> { fn pin(x: Self) -> int ! I; }\n\
              trait Src<Self |-> Out> { fn so(x: Self) -> Out; }\n\
-             trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }\n",
+             trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }\n\
+             fn lo_perf<T>(x: T) -> int where T: Perf<! O = ()> { 1 }\n\
+             fn hi_perf<T>(x: T) -> int where T: Perf<! O = fallible> { 1 }\n\
+             fn lo_pin<T>(x: T) -> int where T: Pin<! I = ()> { 1 }\n\
+             fn hi_pin<T>(x: T) -> int where T: Pin<! I = fallible> { 1 }\n",
         );
         for (index, parent) in self.parents.iter().enumerate() {
             let own_ty = if parent.output { "M" } else { "int" };
@@ -791,9 +850,10 @@ fn renamed(text: &str, mut rename: impl FnMut(&str) -> Option<String>) -> String
 }
 
 /// A published signature in a form that does not depend on what the order of the source
-/// decides without changing its meaning: the names of the generics that inference adds, which
-/// are numbered as they appear, and the order of the requirements, which are sorted. Tells
-/// whether inference added a generic.
+/// decides without changing its meaning: the names of the generics that inference adds, and the
+/// order of the requirements, which are sorted. Of the numberings of the added generics, the
+/// one that gives the least text is kept, so two requirements that differ only by those names
+/// do not number them by their order. Tells whether inference added a generic.
 fn canonical(signature: &str) -> (String, bool) {
     let list_start = signature.find('<').map_or(0, |index| index + 1);
     let list_end = signature.find(">(").unwrap_or(list_start);
@@ -801,7 +861,6 @@ fn canonical(signature: &str) -> (String, bool) {
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|name| !name.is_empty() && !DECLARED.contains(name))
         .collect::<Vec<_>>();
-    let anonymous = |text: &str| renamed(text, |name| inferred.contains(&name).then(|| "?".into()));
     // Without its generics, which the numbering tells.
     let name = &signature[..list_start.saturating_sub(1)];
     let rest = signature[list_end..].trim_start_matches('>');
@@ -821,22 +880,47 @@ fn canonical(signature: &str) -> (String, bool) {
         }
     }
     requirements.push(clause[start..].trim());
-    requirements.sort_by_cached_key(|requirement| anonymous(requirement));
-    let ordered = format!("{name}{head} where {}", requirements.join(", "));
-    let mut seen = Vec::new();
-    let numbered = renamed(&ordered, |name| {
-        inferred.contains(&name).then(|| {
-            let number = seen
-                .iter()
-                .position(|other| *other == name)
-                .unwrap_or_else(|| {
-                    seen.push(name.to_string());
-                    seen.len() - 1
-                });
-            format!("?{number}")
-        })
-    });
-    (numbered, !inferred.is_empty())
+    let with_numbers = |numbers: &[usize]| {
+        let rename = |text: &str| {
+            renamed(text, |name| {
+                let index = inferred.iter().position(|other| *other == name)?;
+                Some(format!("?{}", numbers[index]))
+            })
+        };
+        let mut renamed_requirements = requirements.iter().map(|r| rename(r)).collect::<Vec<_>>();
+        renamed_requirements.sort();
+        format!(
+            "{name}{} where {}",
+            rename(head),
+            renamed_requirements.join(", ")
+        )
+    };
+    // Every numbering of a few generics, else the order in which they come.
+    let mut numbers = (0..inferred.len()).collect::<Vec<_>>();
+    let mut least = with_numbers(&numbers);
+    if inferred.len() <= 7 {
+        while next_permutation(&mut numbers) {
+            least = least.min(with_numbers(&numbers));
+        }
+    }
+    (least, !inferred.is_empty())
+}
+
+/// Turn `numbers` into the next of its permutations in lexicographic order, if there is one.
+fn next_permutation(numbers: &mut [usize]) -> bool {
+    let Some(pivot) = (1..numbers.len())
+        .rev()
+        .find(|i| numbers[i - 1] < numbers[*i])
+    else {
+        return false;
+    };
+    let successor = (pivot..numbers.len())
+        .rev()
+        .find(|i| numbers[*i] > numbers[pivot - 1])
+        .expect("the pivot has a greater element after it");
+    numbers.swap(pivot - 1, successor);
+    numbers[pivot..].reverse();
+    true
 }
 
 /// Compiles `source` and reads the signatures that `functions` publish.

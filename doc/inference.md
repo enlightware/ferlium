@@ -233,7 +233,8 @@ There, the definition answers it with an implementation if it mentions nothing t
 Otherwise it becomes a parameter, which the caller supplies.
 An impl whose clause writes its own head gets none of its parents from it: they are what the impl must have of its own, so they must come from elsewhere.
 
-In a recursive group, a function with a complete clause shows the other functions, at each round, only its written, implied and structural requirements, and reduces the rest after the last round.
+In a recursive group, a function with a complete clause reduces its requirements at each round, as when it is published, and shows the other functions what it publishes: its written, implied and structural requirements, with what reducing the others implies, such as effects that become one or a field of a type that an impl reads.
+So the contract that settles is the one that is published, and each reference inside the group is checked against it.
 A requirement that another function would add to its contract is an error.
 Such a function currently publishes all its implied requirements, used or not.
 
@@ -472,13 +473,18 @@ needs no runtime adapter (see [abi.md](abi.md)).
   Equal applications of a trait in one scope denote one implementation, so they share the output
   effects still being inferred. Two applications can become equal only when effects are final,
   as when a callback is passed on and the effect that its receiver has for it is found to be its
-  own: their output types are made equal then. Fixed output effects, such as those that `where`
-  clauses write or imply, are bounds that this implementation must all fit: performed bounds
-  intersect, received ones unite, and the shared effect takes the result. It takes it once no
-  other requirement of the function can still become the same application and change the
-  result, each output effect on its own. Inference does not choose one that still waits when
-  solving has nothing left to do: the source writes that effect, or the types that tell the two
-  requirements apart.
+  own: their output types are made equal then. Fixed output effects, whether a `where` clause
+  writes or implies them or the code asks for them, are bounds that this implementation must
+  all fit: performed bounds intersect, received ones unite, and the shared effect takes the
+  result. A row written with a variable is the effect itself, so applications whose effects one
+  variable names take their bounds together, with what inference knows of the effect where it
+  writes the contract, as when a use needs it pure; a complete clause fixes it instead. Once
+  published, a row reads as itself: the variables that it is the row of are frozen to it, and
+  its generics are variables of their own, so it follows what inference learns of them later.
+  An effect takes its row once no other requirement of the function can still become one of
+  these applications and change the result, each output effect on its own. Inference does not choose one that still
+  waits when solving has nothing left to do: the source writes that effect, or the types that
+  tell the two requirements apart.
   Applications that differ only by effects have the same implementation, as effects do not
   select one, so their output types have the same structure, each with effects of its own: they
   are equal once their effects are removed. This holds in turn for the applications that take
@@ -526,6 +532,9 @@ inference at that point would let the compiler’s round limit determine the pub
 A requirement is of the function whose body makes it, and of a function that names another, at
 the effects of that reference. Sharing a type does not make two functions need the same effects:
 the output effect of a requirement is of one function, as the rows of its signature are.
+When two functions make equal requirements, each keeps what it stated: for the other, a row is
+what inference knows of it. A contract holds the requirements that its written ones imply, so a
+reference gets them as a caller would.
 As contracts are provisional, a requirement that followed from an earlier one could go round a
 cycle of references after no function makes it any more. So each requirement of a contract has
 the length of its chain of references back to the function that makes it, and a group is settled

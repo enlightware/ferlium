@@ -76,6 +76,23 @@ impl EvidenceUses {
         ConstraintOrigin::new(index)
     }
 
+    /// The identity of an obligation that the obligation of `origin` gives rise to, as a
+    /// prerequisite of the implementation that solves it: an obligation of its own, of the
+    /// same use of evidence, so it is of the same functions and its uses of givens are theirs.
+    pub fn derive(&mut self, origin: ConstraintOrigin) -> ConstraintOrigin {
+        let Some(index) = origin.index() else {
+            return origin;
+        };
+        let data = Rc::make_mut(&mut self.data);
+        let derived = data.groups.len();
+        data.groups.push(OriginGroup {
+            parent: index,
+            unowned: false,
+            owners: FxHashSet::default(),
+        });
+        ConstraintOrigin::new(derived)
+    }
+
     fn ensure_origin(&mut self, origin: ConstraintOrigin) -> usize {
         origin
             .index()

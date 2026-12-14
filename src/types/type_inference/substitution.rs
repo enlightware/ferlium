@@ -48,6 +48,7 @@ impl UnifiedTypeInference {
     /// the constraint vector changed. Revisions are invalidation tokens, not
     /// evidence of semantic progress for defaulting.
     pub fn normalize_remaining_constraints(&mut self) -> Result<()> {
+        self.record_stated_by_code();
         if self.constraints_normalized_at == Some(self.constraint_normalization_revision()) {
             self.selection_stats.skipped_constraint_normalizations += 1;
             return Ok(());

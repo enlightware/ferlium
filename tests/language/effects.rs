@@ -1272,14 +1272,14 @@ fn the_effect_of_a_use_that_still_waits_asks_for_types() {
 }
 
 /// An output effect that a requirement leaves to infer is the effect of each application that
-/// states it, also once inference gave it a value: a bound that joins one of these applications
-/// later is checked against it. Here the parents state `K` for `Perf` and `Pin`, which other
-/// parents bound differently, so nothing fits `K`, whether `M` is written or an implementation
-/// gives it later, in either order of the requirements. Writing `K` makes it a bound, which
-/// combines with the others.
+/// states it, and takes the bounds of all of them, also those of an application that joins
+/// one of them later. Here the parents state `K` for `Perf` and `Pin`, which other parents
+/// bound to `fallible` and `()`: performed bounds intersect, so `K` is pure, whether `M` is
+/// written or an implementation gives it later, in either order of the requirements, as when
+/// `K` is written.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn an_inferred_output_effect_is_checked_against_the_bounds_that_join_later() {
+fn an_inferred_output_effect_takes_the_bounds_that_join_later() {
     let header = indoc! { r#"
         struct W<A, B>(A, B)
         trait Src<Self |-> M> { fn src(x: Self) -> M; }
@@ -1290,21 +1290,15 @@ fn an_inferred_output_effect_is_checked_against_the_bounds_that_join_later() {
         trait PK<Self> where W<Self, int>: Perf<! O = fallible>, W<Self, int>: Pin<! I = ()> { fn pk(x: Self) -> int; }
     "# };
     for m in ["_", "int"] {
-        for (k, accepted) in [("", false), (", ! K = ()", true)] {
+        for k in ["", ", ! K = ()"] {
             let pg = format!("A: PG<M = {m}{k}>");
             for clause in [format!("{pg}, A: PK"), format!("A: PK, {pg}")] {
                 for dots in ["", ", .."] {
                     let src =
                         format!("{header}fn test<A>(x: A) -> int where {clause}{dots} {{ 1 }}\n0");
-                    if accepted {
-                        assert_val_eq!(TestSession::new().run(&src), int(0), "{src}");
-                    } else {
-                        let error = TestSession::new().fail_compilation(&src).into_inner();
-                        assert!(
-                            matches!(error, CompilationErrorImpl::InvalidEffectInclusion { .. }),
-                            "{error:?}\n{src}"
-                        );
-                    }
+                    let test =
+                        signature(&mut TestSession::new(), &src, "test").replace("< !", "<!");
+                    assert!(test.contains("! K = ()>"), "{src}: {test}");
                 }
             }
         }
@@ -1602,10 +1596,11 @@ fn an_output_effect_does_not_wait_for_the_contract_of_another_function() {
     }
 }
 
-/// A use that asks for a fixed effect gives it to the effect that the contract leaves to infer
-/// where nothing bounds that effect. A requirement that could still become the same one keeps
-/// the use waiting only if the effect would then be another row: here `Q` bounds `Perf` for
-/// `N`, which could still be `A`, with the same row as the use or with another one.
+/// A use that asks for a fixed effect bounds the effect that the contract leaves to infer, as a
+/// requirement of the clause does. A requirement that could still become the same one keeps
+/// that effect waiting only if it would then be another row: here `Q` bounds `Perf` for `N`,
+/// which could still be `A`. The effect is performed, so bounds intersect: a pure use keeps
+/// its row whatever `Q` adds, and a fallible one would become pure with a pure `Q`.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_fixed_request_waits_only_for_a_bound_that_differs() {
@@ -1626,7 +1621,7 @@ fn a_fixed_request_waits_only_for_a_bound_that_differs() {
             for clause in ["A: Parent, A: Q<N = _>", "A: Q<N = _>, A: Parent"] {
                 let src =
                     format!("{header}{q}fn test<A>(x: A) -> int where {clause} {{ {use_} }}\n0");
-                if bound.is_none_or(|bound| bound == asked) {
+                if bound.is_none_or(|bound| bound == asked || asked == "()") {
                     let test =
                         signature(&mut TestSession::new(), &src, "test").replace("< !", "<!");
                     assert!(
@@ -1641,14 +1636,13 @@ fn a_fixed_request_waits_only_for_a_bound_that_differs() {
     }
 }
 
-/// A row counts as its requirement states it. One stated with a variable is the effect of its
-/// application and no bound of it, whatever inference learns of it and whenever: here `K` is
-/// learned as pure from `Pin`, before or after `M` takes its bound by the order of the clause,
-/// and `Perf` for `W<A, N>` bounds nothing. Written as `()`, the same row is a bound, and `M`
-/// waits for it in both orders.
+/// An effect takes the bounds of every application that it is the effect of: here `K` is that
+/// of `Pin`, which bounds it to `()`, and of `Perf` for `W<A, N>`, which could still be the
+/// application whose effect is `M`. So `M` would be pure if `N` were `int`, and waits for it,
+/// whether `K` is inferred or written as what it is inferred to be, in both orders.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn an_effect_learned_for_another_requirement_is_no_bound_in_any_order() {
+fn an_effect_takes_the_bounds_of_each_application_that_it_is_the_effect_of() {
     let header = indoc! { r#"
         struct W<A, B>(A, B)
         trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
@@ -1657,27 +1651,20 @@ fn an_effect_learned_for_another_requirement_is_no_bound_in_any_order() {
         trait PH<Self |-> N ! K> where W<Self, N>: Perf<! O = K>, Self: Pin<! I = K>, Self: Pin<! I = ()> { fn ph(x: Self) -> N ! K; }
     "# };
     for dots in ["", ", .."] {
-        for (ph, taken) in [("A: PH<N = _>", true), ("A: PH<N = _ ! K = ()>", false)] {
+        for ph in ["A: PH<N = _>", "A: PH<N = _ ! K = ()>"] {
             for clause in [format!("A: PG, {ph}"), format!("{ph}, A: PG")] {
                 let src =
                     format!("{header}fn test<A>(x: A) -> int where {clause}{dots} {{ 1 }}\n0");
-                if taken {
-                    let test =
-                        signature(&mut TestSession::new(), &src, "test").replace("< !", "<!");
-                    assert!(test.contains("PG <! M = fallible>"), "{src}: {test}");
-                    assert!(test.contains("! K = ()>"), "{src}: {test}");
-                } else {
-                    assert_output_effect_to_write(&src, &[("PG", "M")]);
-                }
+                assert_output_effect_to_write(&src, &[("PG", "M")]);
             }
         }
     }
 }
 
-/// The bounds of a requirement that could still become the application come together: here
-/// `N` could be `A`, and its two bounds on `Perf` then give the pure row that the use asks
-/// for, as they do in either order and as one pure bound does. With the fallible bound alone
-/// the row would be another one, and the effect waits.
+/// The pure row that a use asks for is a bound of the effect that the contract leaves to infer,
+/// and no bound of a requirement that could still become the application changes it, as
+/// performed bounds intersect: here `N` could be `A`, with one bound on `Perf` or two, in
+/// either order.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn the_bounds_of_a_requirement_that_could_join_count_together() {
@@ -1690,7 +1677,7 @@ fn the_bounds_of_a_requirement_that_could_join_count_together() {
         ("N: Perf<! O = read>, N: Perf<! O = fallible>", true),
         ("N: Perf<! O = fallible>, N: Perf<! O = read>", true),
         ("N: Perf<! O = ()>", true),
-        ("N: Perf<! O = fallible>", false),
+        ("N: Perf<! O = fallible>", true),
     ] {
         let q = format!("trait Q<Self |-> N> where {bounds} {{ fn q(x: Self) -> N; }}\n");
         for clause in ["A: Parent, A: Q<N = _>", "A: Q<N = _>, A: Parent"] {
@@ -1701,6 +1688,107 @@ fn the_bounds_of_a_requirement_that_could_join_count_together() {
             } else {
                 assert_output_effect_to_write(&src, &[("Parent", "E")]);
             }
+        }
+    }
+}
+
+/// What a function states for a trait application is one thing, whether its clause writes it,
+/// a parent implies it or its code asks for it, in whatever order: here `Parent` leaves the
+/// effect of `A: Perf` to infer, and each use and each written requirement bounds it. The
+/// effect is performed, so it is pure as soon as one of them is.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn the_code_and_the_clause_bound_one_effect_in_any_order() {
+    let header = indoc! { r#"
+        trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
+        trait Parent<Self |-> ! E> where Self: Perf<! O = E> { fn parent(x: Self) -> int ! E; }
+        fn lo<T>(x: T) -> int where T: Perf<! O = ()> { 1 }
+        fn hi<T>(x: T) -> int where T: Perf<! O = fallible> { 1 }
+        fn id<T>(x: T) -> T { x }
+    "# };
+    let clauses = [
+        ("A: Parent", false),
+        ("A: Parent, ..", false),
+        ("A: Parent, A: Perf<! O = fallible>", false),
+        ("A: Perf<! O = fallible>, A: Parent, ..", false),
+        ("A: Parent, A: Perf<! O = ()>", true),
+    ];
+    let bodies = [
+        ("hi(x)", false),
+        ("hi(x); parent(x)", false),
+        ("lo(x)", true),
+        ("hi(x); lo(x)", true),
+        ("lo(x); hi(x)", true),
+        ("let y = id(x); hi(x); lo(y)", true),
+        ("hi(x); lo(x); parent(x)", true),
+        ("parent(x); lo(x); hi(x)", true),
+    ];
+    for (clause, pure_clause) in clauses {
+        for (body, pure_body) in bodies {
+            let src = format!("{header}fn test<A>(x: A) -> int where {clause} {{ {body} }}\n0");
+            let test = signature(&mut TestSession::new(), &src, "test").replace("< !", "<!");
+            let effect = if pure_clause || pure_body {
+                "()"
+            } else {
+                "fallible"
+            };
+            assert!(
+                test.contains(&format!("Parent <! E = {effect}>")),
+                "{src}: {test}"
+            );
+        }
+    }
+}
+
+/// An effect takes the bounds of every application that it is the effect of, whatever reads
+/// them and whenever: here `K` is fallible by `Pin`, and the effect of `Perf` for `W<A, N>`,
+/// which would make it pure with the bound of `PG` if `N` were `int`. So `K` waits for `N`
+/// and is to write, with or without a use of `Perf`, in both clause forms.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_effect_that_a_use_reads_waits_for_an_application_that_could_join() {
+    let header = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
+        trait Pin<Self |-> ! I> { fn pin(x: Self) -> int ! I; }
+        trait PG<Self |-> ! M> where W<Self, int>: Perf<! O = M>, W<Self, int>: Perf<! O = ()> { fn pg(x: Self) -> int ! M; }
+        trait PH<Self |-> N ! K> where W<Self, N>: Perf<! O = K>, Self: Pin<! I = K>, Self: Pin<! I = fallible> { fn ph(x: Self) -> N ! K; }
+    "# };
+    for clause in [
+        "A: PG, A: PH<N = _>",
+        "A: PH<N = _>, A: PG",
+        "A: PG, A: PH<N = _>, ..",
+        "A: PH<N = _>, A: PG, ..",
+    ] {
+        for body in ["1", "perf(W(x, ph(x)))"] {
+            let src = format!("{header}fn test<A>(x: A) -> int where {clause} {{ {body} }}\n0");
+            assert_output_effect_to_write(&src, &[("PH", "K")]);
+        }
+    }
+}
+
+/// A requirement that the clause writes is also one that a call asks for: its bound and that
+/// of a parent are those of one application for the call as they are without it. Here the
+/// written `fallible` and the pure bound of `PP` give the pure effect of `PH`, with a body
+/// that calls `ph` or not.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_written_bound_and_a_bound_of_a_parent_are_one_for_a_call() {
+    let header = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
+        trait PH<Self |-> ! O> where W<Self, int>: Perf<! O = O> { fn ph(x: Self) -> int ! O; }
+        trait PP<Self> where W<Self, int>: Perf<! O = ()> { fn pp(x: Self) -> int; }
+    "# };
+    for clause in [
+        "A: PH, W<A, int>: Perf<! O = fallible>, A: PP",
+        "A: PP, W<A, int>: Perf<! O = fallible>, A: PH",
+        "W<A, int>: Perf<! O = fallible>, A: PP, A: PH, ..",
+    ] {
+        for body in ["1", "ph(x)", "pp(x); ph(x)"] {
+            let src = format!("{header}fn test<A>(x: A) -> int where {clause} {{ {body} }}\n0");
+            let test = signature(&mut TestSession::new(), &src, "test").replace("< !", "<!");
+            assert!(test.contains("PH <! O = ()>"), "{src}: {test}");
         }
     }
 }
@@ -1796,6 +1884,640 @@ fn an_implied_output_effect_takes_the_written_bounds_together() {
                 test.contains("A: PH <! O = ()>") || test.contains("A: PH < ! O = ()>"),
                 "{src}: {test}"
             );
+        }
+    }
+}
+
+/// The signatures of `test` and `other` with `functions` after `header`, in both orders of the
+/// functions, which must give the same ones.
+fn group_signatures_in_both_orders(header: &str, functions: [&str; 2]) -> [String; 2] {
+    let mut found = Vec::new();
+    for [first, second] in [functions, [functions[1], functions[0]]] {
+        let src = format!("{header}{first}\n{second}\n0");
+        let mut session = TestSession::new();
+        found.push(["test", "other"].map(|name| signature(&mut session, &src, name)));
+    }
+    assert_eq!(found[0], found[1], "{functions:?}");
+    found.swap_remove(0)
+}
+
+/// The functions of a recursive group take the effects of their applications alike whatever
+/// order they are written in: each with what it states, and an equal requirement that it gets
+/// from the instance of another function's contract as a requirement of its own, not as one
+/// that its code states.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_group_takes_its_effects_alike_in_both_orders() {
+    let performed = indoc! { r#"
+        fn pure(f: () -> int ! ()) -> int { f() }
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Parent<Self |-> ! E> where Self: T<! O = E> { fn pm(x: Self) -> int ! E; }
+        trait PB<Self> where Self: T<! O = ()> { fn pb(x: Self) -> int; }
+        trait PF<Self> where Self: T<! O = fallible> { fn pf(x: Self) -> int; }
+        fn lo<X>(x: X) -> int where X: T<! O = ()> { 1 }
+        fn hi<X>(x: X) -> int where X: T<! O = fallible> { 1 }
+        fn any<X>(x: X) -> int where X: T { 1 }
+    "# };
+    let received = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self, f: () -> int ! O) -> int; }
+        fn lo<X>(x: X) -> int where X: T<! O = ()> { 1 }
+        fn hi<X>(x: X) -> int where X: T<! O = fallible> { 1 }
+        fn any<X>(x: X) -> int where X: T { 1 }
+    "# };
+    let function = |name: &str, clause: &str, uses: &str, callee: &str| {
+        format!(
+            "fn {name}<A>(x: A, n: int) -> int {clause}{{ if n == 0 {{ {uses} 1 }} else {{ {uses} {callee}(x, n - 1) }} }}"
+        )
+    };
+    for (header, test, other) in [
+        (
+            performed,
+            ("where .. ", "pure(|| m(x));"),
+            ("where .. ", "lo(x); hi(x);"),
+        ),
+        (
+            performed,
+            ("", "any(x); pb(x);"),
+            ("where A: Parent, .. ", "hi(x); pf(x);"),
+        ),
+        (
+            received,
+            ("where A: T<! O = ()> ", "m(x, || 1); hi(x);"),
+            ("where A: T<! O = ()>, .. ", "any(x); lo(x);"),
+        ),
+    ] {
+        let functions = [
+            function("test", test.0, test.1, "other"),
+            function("other", other.0, other.1, "test"),
+        ];
+        group_signatures_in_both_orders(header, [&functions[0], &functions[1]]);
+    }
+}
+
+/// A requirement that the functions of a recursive group state several times is published once.
+/// Here `other` asks for the pure and the fallible `T`, and gets both again from `test`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_group_publishes_a_requirement_once() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self, f: () -> int ! O) -> int; }
+        fn lo<X>(x: X) -> int where X: T<! O = ()> { 1 }
+        fn hi<X>(x: X) -> int where X: T<! O = fallible> { 1 }
+        fn any<X>(x: X) -> int where X: T { 1 }
+    "# };
+    let [_, other] = group_signatures_in_both_orders(
+        header,
+        [
+            "fn test<A>(x: A, n: int) -> int where A: T<! O = ()> { if n == 0 { m(x, || 1); hi(x); 1 } else { m(x, || 1); hi(x); other(x, n - 1) } }",
+            "fn other<A>(x: A, n: int) -> int where A: T<! O = ()>, .. { if n == 0 { any(x); lo(x); 1 } else { any(x); lo(x); test(x, n - 1) } }",
+        ],
+    );
+    assert_eq!(other.matches("A: T").count(), 2, "{other}");
+}
+
+/// In a recursive group, a partial clause's requirements imply what they imply for the other
+/// functions too: here the pure `T` that `PB` implies bounds the effect of `any` in `other`,
+/// which calls `test`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_group_function_gets_what_a_partial_clause_implies() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait PB<Self> where Self: T<! O = ()> { fn pb(x: Self) -> int; }
+        fn any<X>(x: X) -> int where X: T { 1 }
+    "# };
+    let [_, other] = group_signatures_in_both_orders(
+        header,
+        [
+            "fn test<A>(x: A, n: int) -> int where A: T<! O = fallible>, A: PB, .. { if n == 0 { 1 } else { other(x, n - 1) } }",
+            "fn other<A>(x: A, n: int) -> int where .. { if n == 0 { any(x) } else { test(x, n - 1) } }",
+        ],
+    );
+    assert!(
+        other.replace("< !", "<!").contains("A: T <! O = ()>"),
+        "{other}"
+    );
+}
+
+/// Once effects are final, the requirements hold their rows as published: they are not read
+/// through inference again, which would add to an effect the atoms of the function's own effect.
+/// Here a group and a recursive function fail besides performing `m`, and the effect of `T`
+/// stays the generic that their own effect has besides `fallible`, in both orders.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_failing_recursive_function_keeps_the_effect_of_its_requirement() {
+    let header = "trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }\n";
+    let [f, g] = group_signatures_in_both_orders(
+        header,
+        [
+            "fn test<A>(x: A, n: int) -> int { if n == 0 { m(x) } else { other(x, n - 1) } }",
+            "fn other<A>(x: A, n: int) -> int { if n == 0 { panic(\"oops\") } else { test(x, n - 1) } }",
+        ],
+    );
+    for signature in [f, g] {
+        assert!(
+            signature
+                .replace("< !", "<!")
+                .ends_with("! (fallible, e₀) where A: T <! O = e₀>"),
+            "{signature}"
+        );
+    }
+    let src = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        fn h<A>(x: A, n: int) -> int {
+            if n == 0 {
+                m(x)
+            } else if n == 1 {
+                panic("oops")
+            } else {
+                h(x, n - 1)
+            }
+        }
+        0
+    "# };
+    let h = signature(&mut TestSession::new(), src, "h");
+    assert!(
+        h.replace("< !", "<!")
+            .ends_with("! (fallible, e₀) where A: T <! O = e₀>"),
+        "{h}"
+    );
+}
+
+/// A function that fails besides iterating does not make the effect of its iterator fallible:
+/// a caller that needs a pure iterator can call it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_failing_function_that_iterates_keeps_its_iterator_effect() {
+    let src = indoc! { r#"
+        fn first_pure<S>(s: S) -> int where S: Seq<Item = int, Iter = _ ! IterEffect = ()> { 1 }
+        fn g(seq) { first_pure(seq) + maximum(seq) }
+        g([3, 1, 2])
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(4));
+}
+
+/// A use bounds an inferred effect as a requirement does, through what inference knows of it:
+/// here `PF` lets `m` fail, and `pure` needs it not to, so the contract asks for a pure `T`. A
+/// complete clause that does not promise it refuses the body instead.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_use_narrows_an_inferred_effect_that_a_parent_bounds() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait PF<Self> where Self: T<! O = fallible> { fn pf(x: Self) -> int; }
+        fn pure(f: () -> int ! ()) -> int { f() }
+        struct P;
+        impl T for P { fn m(x: P) -> int { 2 } }
+        impl PF for P { fn pf(x: P) -> int { 3 } }
+    "# };
+    for clause in ["", "where A: PF, .. "] {
+        let src = format!("{header}fn f<A>(x: A) -> int {clause}{{ pf(x) + pure(|| m(x)) }}\nf(P)");
+        assert_val_eq!(TestSession::new().run(&src), int(5));
+        let f = signature(&mut TestSession::new(), &src, "f").replace("< !", "<!");
+        assert!(f.contains("A: T <! O = ()>"), "{f}");
+    }
+    let src = format!("{header}fn f<A>(x: A) -> int where A: PF {{ pf(x) + pure(|| m(x)) }}\nf(P)");
+    let error = TestSession::new().fail_compilation(&src).into_inner();
+    assert!(
+        matches!(error, CompilationErrorImpl::InvalidEffectInclusion { .. }),
+        "{error:?}"
+    );
+}
+
+/// The same for a received effect: here `PR` gives `r` pure callbacks, and the body passes a
+/// fallible one, so the contract asks for an `R` that receives fallible ones.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_use_widens_an_inferred_received_effect_that_a_parent_bounds() {
+    let header = indoc! { r#"
+        trait R<Self |-> ! O> { fn r(x: Self, f: () -> int ! O) -> int; }
+        trait PR<Self> where Self: R<! O = ()> { fn pr(x: Self) -> int; }
+        fn boom() -> int { let a = [1]; a[3] }
+    "# };
+    let src = format!("{header}fn f<A>(x: A) -> int {{ pr(x) + r(x, || boom()) }}\n0");
+    let f = signature(&mut TestSession::new(), &src, "f").replace("< !", "<!");
+    assert!(f.contains("A: R <! O = fallible>"), "{f}");
+    // Also when a parent names the effect, and the call is read after the clause: the clause's
+    // effect waits for the application of the call, which could still be the same.
+    let header = format!(
+        "{header}trait Parent<Self |-> ! E> where Self: R<! O = E> {{ fn pm(x: Self) -> int; }}\n"
+    );
+    let src =
+        format!("{header}fn f<A>(x: A) -> int where A: PR, A: Parent, .. {{ r(x, || boom()) }}\n0");
+    let f = signature(&mut TestSession::new(), &src, "f").replace("< !", "<!");
+    assert!(f.contains("A: Parent <! E = fallible>"), "{f}");
+    let src = format!("{header}fn f<A>(x: A) -> int where A: PR {{ pr(x) + r(x, || boom()) }}\n0");
+    let error = TestSession::new().fail_compilation(&src).into_inner();
+    assert!(
+        matches!(error, CompilationErrorImpl::InvalidEffectInclusion { .. }),
+        "{error:?}"
+    );
+}
+
+/// An implementation whose head fixes an output effect that its parents state with a variable,
+/// as `M` here, and bound elsewhere, as by `fallible`: the effect is that row, which fits the
+/// bound. A complete clause that bounds it so does not let the code narrow it, see
+/// [`a_use_narrows_an_inferred_effect_that_a_parent_bounds`].
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_effect_that_an_implementation_fixes_fits_the_bounds_of_its_parents() {
+    let src = indoc! { r#"
+        struct W<A, B>(A, B)
+        struct P;
+        trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
+        impl Perf for W<P, int> { fn perf(x: W<P, int>) -> int { 1 } }
+        trait PG<Self |-> ! M> where W<Self, int>: Perf<! O = M>, W<Self, int>: Perf<! O = fallible> {
+            fn pg(x: Self) -> int ! M;
+        }
+        impl PG for <Self = P |-> ! M = ()> { fn pg(x: P) -> int { 1 } }
+        pg(P)
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(1));
+}
+
+/// What inference learns once a function's effects are published still reaches what it
+/// publishes: here the requirement asked through `hi` and the one that `m` performs are made
+/// one late, through the callback in `Pair`, and `test` stays fallible.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_late_equality_keeps_the_published_effect() {
+    let header = indoc! { r#"
+        struct Pair<A, F>(A, F)
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        fn hi<X>(x: X) -> int where X: T<! O = fallible> { 1 }
+        impl<! E> T for <Self = Pair<int, (() -> int ! E)> |-> ! O = fallible> {
+            fn m(x: Pair<int, (() -> int ! E)>) -> int { idiv(1, x.0) }
+        }
+        fn test<A, ! E>(x: A, g: () -> int ! E) -> int {
+            hi(Pair(x, g)) + m(Pair(x, || g()))
+        }
+        fn pure(f: () -> int ! ()) -> int { f() }
+    "# };
+    let test = signature(&mut TestSession::new(), &format!("{header}0"), "test");
+    assert!(test.contains("-> int ! fallible"), "{test}");
+    assert_eq!(test.matches(": T <").count(), 1, "one requirement: {test}");
+    let error = TestSession::new()
+        .fail_compilation(&format!(
+            "{header}fn c() -> int {{ pure(|| test(0, || 1)) }}\n0"
+        ))
+        .into_inner();
+    assert!(
+        matches!(error, CompilationErrorImpl::InvalidEffectInclusion { .. }),
+        "{error:?}"
+    );
+}
+
+/// Waiting compares the rows that the take would combine, with what inference knows of the
+/// effect: here `m` must be pure for `x` and `y`, whether or not they have one type, so `O`
+/// does not wait for `y` to be told apart from `x`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_effect_does_not_wait_for_what_cannot_change_it() {
+    let src = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        fn pure(f: () -> int ! ()) -> int { f() }
+        fn hi<X>(x: X) -> int where X: T<! O = fallible> { 1 }
+        fn test(x, y) { hi(x); pure(|| m(x) + m(y)) }
+        0
+    "# };
+    let test = signature(&mut TestSession::new(), src, "test").replace("< !", "<!");
+    assert!(
+        test.contains("A: T <! O = ()>") && test.contains("B: T <! O = ()>"),
+        "{test}"
+    );
+}
+
+/// A published effect that inference later makes a row of an atom and another effect keeps that
+/// other effect apart: here `T`'s effect becomes `(fallible, F)` through `hi`, and `h`, whose
+/// effect is `F`, stays pure.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_late_alias_does_not_give_its_atoms_to_its_variable() {
+    let src = indoc! { r#"
+        struct Pair<A, F>(A, F)
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        fn hi<X, ! F>(x: X, f: () -> int ! F) -> int where X: T<! O = (fallible, F)> { 1 }
+        impl<! E> T for <Self = Pair<int, (() -> int ! E)> |-> ! O = fallible> {
+            fn m(x: Pair<int, (() -> int ! E)>) -> int { idiv(1, x.0) }
+        }
+        fn pure(f: () -> int ! ()) -> int { f() }
+        fn test<A, ! E>(x: A, g: () -> int ! E, h: () -> int) {
+            (hi(Pair(x, g), h) + m(Pair(x, || g())), h)
+        }
+        pure(test(1, || 1, || 2).1)
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(2));
+}
+
+/// An effect that an implementation's context reduction relates to a generic published before
+/// keeps that relation: `test` performs `read` and the effect of `run`, so a caller that allows
+/// only `read` cannot pass it a fallible `run`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_reduced_requirement_keeps_the_effect_published_before() {
+    use PrimitiveEffect::*;
+    let src = indoc! { r#"
+        pub trait Run<Self |-> ! E> {
+            fn run(x: Self) -> int ! E;
+        }
+        struct W<T>(T)
+        trait Hid<Self |-> ! E> {
+            fn hid(x: Self) -> int ! E;
+        }
+        impl<T, ! E> Hid for <Self = W<T> |-> ! E = (read, E)>
+            where T: Run<! E = E>, .. {
+            fn hid(x: W<T>) -> int { run(x.0) }
+        }
+        pub fn test<T>(x: T) -> int { hid(W(x)) }
+        struct P(int)
+        impl Run for <Self = P |-> ! E = fallible> {
+            fn run(x: P) -> int { idiv(1, x.0) }
+        }
+        fn only_read(g: () -> int ! read) -> int { g() }
+        fn caller() -> int { only_read(|| test(P(0))) }
+    "# };
+    TestSession::new()
+        .fail_compilation(src)
+        .expect_invalid_effect_inclusion(effect(Fallible), effect(Read));
+}
+
+/// A requirement that an implementation's prerequisite derives from another states its own
+/// effects: here `T: Run` keeps the effect `F` of `Z`'s clause, not the one that `run(W(x.0))`
+/// states for `W<T>`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_prerequisite_states_its_own_effects() {
+    let src = indoc! { r#"
+        pub trait Run<Self |-> ! E> {
+            fn run(x: Self) -> int ! E;
+        }
+        struct W<T>(T)
+        impl<T, ! E> Run for <Self = W<T> |-> ! E = E>
+        where T: Run<! E = E>, .. {
+            fn run(x: W<T>) -> int { run(x.0) }
+        }
+        pub struct Z<T>(T)
+        impl<T, ! F> Run for <Self = Z<T> |-> ! E = (fallible, F)>
+        where T: Run<! E = F>, .. {
+            fn run(x: Z<T>) -> int { idiv(1, run(W(x.0))) }
+        }
+        struct P;
+        impl Run for P {
+            fn run(x: P) -> int { 1 }
+        }
+        run(Z(P))
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(1));
+}
+
+/// Runs a recursive `test` whose complete clause is `T: Run`, with the effect of a callback
+/// that reduction makes the effect of `T: Run`, on a fallible `Run`: the division fails as a
+/// source failure that `test` declares. `body` defines `test` and the functions it calls.
+fn assert_merged_effect_is_fallible(body: &str, call: &str) {
+    let src = format!(
+        "{}\n{body}\n{}\n{call}",
+        indoc! { r#"
+            trait Run<Self |-> ! E> {
+                fn run(x: Self) -> int ! E;
+            }
+            struct W<T, G>(T, G)
+            trait Hid<Self> {
+                fn hid(x: Self) -> int;
+            }
+            impl<T, ! E> Hid for W<T, (() -> int ! E)>
+            where T: Run<! E = E>, .. {
+                fn hid(x: W<T, (() -> int ! E)>) -> int { 1 }
+            }
+        "# },
+        indoc! { r#"
+            struct P(int)
+            impl Run for <Self = P |-> ! E = fallible> {
+                fn run(x: P) -> int { idiv(1, x.0) }
+            }
+        "# },
+    );
+    let error = TestSession::new()
+        .try_run(&src)
+        .expect_err("the division fails");
+    assert_eq!(
+        error.source_failure().map(|failure| failure.kind()),
+        Some(SourceFailureKind::DivisionByZero),
+        "{error:?}"
+    );
+}
+
+/// When the reduction of a recursive group's published requirements makes two of its effects
+/// one, a recursive reference takes what it gives either.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_recursive_reference_takes_the_effects_that_reduction_makes_one() {
+    assert_merged_effect_is_fallible(
+        indoc! { r#"
+            fn test<T>(x: T, g: () -> int, n: int) -> int where T: Run {
+                if n > 0 {
+                    test(x, || 1, n - 1)
+                } else {
+                    hid(W(x, g)) + run(x)
+                }
+            }
+        "# },
+        "test(P(0), || 1, 1)",
+    );
+    // Through another function of the group.
+    assert_merged_effect_is_fallible(
+        indoc! { r#"
+            fn test<T>(x: T, g: () -> int, n: int) -> int where T: Run {
+                if n > 0 {
+                    other(x, || 1, n - 1)
+                } else {
+                    hid(W(x, g)) + run(x)
+                }
+            }
+            fn other<T>(x: T, g: () -> int, n: int) -> int where T: Run {
+                test(x, g, n)
+            }
+        "# },
+        "test(P(0), || 1, 2)",
+    );
+    // With one of the effects written.
+    assert_merged_effect_is_fallible(
+        indoc! { r#"
+            fn test<T, ! E>(x: T, g: () -> int ! E, n: int) -> int where T: Run {
+                if n > 0 {
+                    test(x, || 1, n - 1)
+                } else {
+                    hid(W(x, g)) + run(x)
+                }
+            }
+        "# },
+        "test(P(0), || 1, 1)",
+    );
+}
+
+/// The declarations of the programs of [`a_recursive_reference_meets_the_published_contract`]:
+/// `Run`'s effect is invariant, as `apply` receives it and `run` performs it, and `Hid` of
+/// `W<T, G>` requires `T: Run` with the effect of the callback `G`.
+const HID_OF_A_CALLBACK: &str = indoc! { r#"
+    trait Run<Self |-> ! E> {
+        fn apply(x: Self, g: () -> int ! E) -> int;
+        fn run(x: Self) -> int ! E;
+    }
+    struct W<T, G>(T, G)
+    trait Hid<Self> { fn hid(x: Self) -> int; }
+    impl<T, ! E> Hid for W<T, (() -> int ! E)>
+    where T: Run<! E = E>, .. {
+        fn hid(x: W<T, (() -> int ! E)>) -> int {
+            apply(x.0, x.1)
+        }
+    }
+    struct P;
+    impl Run for <Self = P |-> ! E = ()> {
+        fn apply(x: P, g: () -> int ! ()) -> int { g() }
+        fn run(x: P) -> int { 1 }
+    }
+"# };
+
+/// A recursive reference is inferred against the contract that its callee publishes, with what
+/// reducing the callee's requirements to its complete clause implies: here that its callback
+/// has `Run`'s effect, which `P` declares pure.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_recursive_reference_meets_the_published_contract() {
+    let through_other = indoc! { r#"
+        fn test<T>(x: T, g: () -> int, n: int) -> int where T: Run {
+            if n > 0 {
+                other(x, g, n - 1)
+            } else {
+                hid(W(x, g))
+            }
+        }
+        fn other<T>(x: T, g: () -> int, n: int) -> int where T: Run {
+            test(x, g, n)
+        }
+    "# };
+    let self_recursive = |clause: &str, callback: &str| {
+        formatdoc! { r#"
+            fn test<T>(x: T, g: () -> int, n: int) -> int where {clause} {{
+                if n > 0 {{
+                    test(x, {callback}, n - 1)
+                }} else {{
+                    hid(W(x, g))
+                }}
+            }}
+        "# }
+    };
+    let refused = [
+        format!("{HID_OF_A_CALLBACK}{through_other}other(P, || idiv(1, 0), 0)"),
+        format!(
+            "{HID_OF_A_CALLBACK}{}test(P, || 4, 1)",
+            self_recursive("T: Run", "|| idiv(1, 0)")
+        ),
+        format!(
+            "{HID_OF_A_CALLBACK}{}test(P, || 4, 1)",
+            self_recursive("T: Run<! E = ()>", "|| idiv(1, 0)")
+        ),
+    ];
+    for src in refused {
+        TestSession::new().fail_compilation(&src);
+    }
+    // With pure callbacks, the same programs run.
+    let accepted = [
+        format!("{HID_OF_A_CALLBACK}{through_other}other(P, || 4, 0)"),
+        format!(
+            "{HID_OF_A_CALLBACK}{}test(P, || 4, 1)",
+            self_recursive("T: Run", "|| 4")
+        ),
+        format!(
+            "{HID_OF_A_CALLBACK}{}test(P, || 4, 1)",
+            self_recursive("T: Run<! E = ()>", "|| 4")
+        ),
+    ];
+    for src in accepted {
+        assert_val_eq!(TestSession::new().run(&src), int(4));
+    }
+}
+
+/// A requirement that reducing a function's requirements to its complete clause adds is of its
+/// contract, and so is a type that it names: here `f` needs the field `a` of `T` to give
+/// `W<T>: Hid`, and the field `b` of that field when `hid` reads `x.0.a.b`, so the functions that
+/// call `f` need them too, whichever function makes `W<T>: Hid` and however the cycle goes.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_that_reduction_adds_reaches_the_group() {
+    let header = |body: &str| {
+        formatdoc! { r#"
+            struct W<T>(T)
+            trait Hid<Self> {{ fn hid(x: Self) -> int; }}
+            impl<T> Hid for W<T> {{
+                fn hid(x: W<T>) -> int {{ {body} }}
+            }}
+        "# }
+    };
+    let self_recursive = indoc! { r#"
+        fn f<T>(x: T, n: int) -> int where nothing {
+            if n == 0 {
+                hid(W(x))
+            } else {
+                f(x, n - 1)
+            }
+        }
+        f(VALUE, 1)
+    "# };
+    let mutual = indoc! { r#"
+        fn f<T>(x: T, n: int) -> int where nothing {
+            if n == 0 {
+                hid(W(x))
+            } else {
+                g(x, n - 1)
+            }
+        }
+        fn g(x, n) {
+            if n == 0 {
+                0
+            } else {
+                f(x, n - 1)
+            }
+        }
+        g(VALUE, 1)
+    "# };
+    let forwarding = indoc! { r#"
+        fn g(x, n) {
+            if n == 0 {
+                hid(W(x))
+            } else {
+                f(x, n - 1)
+            }
+        }
+        fn f<T>(x: T, n: int) -> int where nothing {
+            g(x, n)
+        }
+        g(VALUE, 1)
+    "# };
+    let three = indoc! { r#"
+        fn f<T>(x: T, n: int) -> int where nothing {
+            h(x, n)
+        }
+        fn h(x, n) {
+            g(x, n)
+        }
+        fn g(x, n) {
+            if n == 0 {
+                hid(W(x))
+            } else {
+                f(x, n - 1)
+            }
+        }
+        g(VALUE, 2)
+    "# };
+    let bodies = [
+        ("x.0.a", "{a: 4}"),
+        ("x.0.a.b", "{a: {b: 4}}"),
+        ("(x.0.a)(x.0.b)", "{a: |v| v + 1, b: 3}"),
+    ];
+    for (body, value) in bodies {
+        for group in [self_recursive, mutual, forwarding, three] {
+            let src = format!("{}{}", header(body), group.replace("VALUE", value));
+            assert_val_eq!(TestSession::new().run(&src), int(4), "{src}");
         }
     }
 }

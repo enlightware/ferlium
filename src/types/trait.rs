@@ -340,7 +340,7 @@ impl Trait {
         for _ in 0..counters.next_effect {
             inference.fresh_effect_var();
         }
-        inference.coalesce_constraint_outputs(&mut constraints, &|id| {
+        inference.coalesce_constraint_outputs(&mut constraints, None, &|id| {
             trait_output_effect_polarities(id, &|id| env.trait_def(id))
         })?;
         Ok(TypeScheme::new_infer_quantifiers_with_constraints(
