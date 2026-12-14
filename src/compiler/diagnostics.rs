@@ -28,6 +28,7 @@ pub enum DiagnosticSeverity {
 pub(crate) enum CompilationWarning {
     UnreachableCode { location: Location },
     NeedlessReturn { location: Location },
+    DiscardedCallResult { location: Location },
 }
 
 impl CompilationWarning {
@@ -41,7 +42,9 @@ impl CompilationWarning {
 
     fn location(self) -> Location {
         match self {
-            Self::UnreachableCode { location } | Self::NeedlessReturn { location } => location,
+            Self::UnreachableCode { location }
+            | Self::NeedlessReturn { location }
+            | Self::DiscardedCallResult { location } => location,
         }
     }
 
@@ -49,6 +52,7 @@ impl CompilationWarning {
         match self {
             Self::UnreachableCode { .. } => "unreachable code",
             Self::NeedlessReturn { .. } => "needless return",
+            Self::DiscardedCallResult { .. } => "discarded result of a pure call",
         }
     }
 }

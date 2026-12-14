@@ -18,8 +18,8 @@ use ferlium::module::id::Id;
 use ferlium::module::{LocalFunctionId, ModuleId, Path, ShowModuleWithOptions, UseData, Uses};
 use ferlium::std::string::String as FerliumString;
 use ferlium::{
-    CompilationOutput, CompilerSession, ExecutionTarget, Location, MirOptimization, SourceId,
-    SourceTable, SubOrSameType, parse_module_and_expr,
+    CompilationOutput, CompilerSession, DiagnosticSeverity, ExecutionTarget, Location,
+    MirOptimization, SourceId, SourceTable, SubOrSameType, parse_module_and_expr,
 };
 use rustyline::DefaultEditor;
 use rustyline::{config::Configurer, error::ReadlineError};
@@ -545,6 +545,21 @@ fn process_input(
             pretty_print_checking_error(&e, input, session.source_table());
             1
         })?;
+
+    let mut cache = Cache::new(session.source_table());
+    for diagnostic in session.modules().info(module_id).unwrap().diagnostics() {
+        if diagnostic.severity == DiagnosticSeverity::Warning {
+            use ariadne::{Color, Config, IndexType, Report, ReportKind};
+            let span = Span(diagnostic.location);
+            Report::build(ReportKind::Warning, span)
+                .with_config(Config::default().with_index_type(IndexType::Byte))
+                .with_message(&diagnostic.message)
+                .with_label(Label::new(span).with_color(Color::Yellow))
+                .finish()
+                .eprint(&mut cache)
+                .unwrap();
+        }
+    }
 
     // Inspection remains available after a runtime error, as in the Wasm frontend.
     let execution = if let Some(expr) = expr {

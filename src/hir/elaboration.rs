@@ -14,6 +14,7 @@ use crate::{
             CompilerLimit, CompilerLimitKind, InternalCompilationError,
             UnsupportedSubscriptFeatureKind,
         },
+        lints::report_discarded_call,
     },
     hir::{
         DrivenArgument, DrivenCallId,
@@ -2081,6 +2082,9 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         }
 
         let old_node = &src[old];
+        if old_node.discarded_call {
+            report_discarded_call(src, old, self.warnings);
+        }
         let old_ty = old_node.ty;
         let old_effects = old_node.effects.clone();
         let old_span = old_node.span;
@@ -2460,6 +2464,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             ty,
             effects,
             span,
+            ..
         } = self.dst[node].clone();
         let kind = match kind {
             NodeKind::Block(mut block) => {

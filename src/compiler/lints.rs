@@ -5,6 +5,8 @@ use crate::{
     Location,
     ast::{DExprArena, DExprId, ExprKind},
     compiler::diagnostics::CompilationWarning,
+    hir::{NodeKind, UNodeArena, UNodeId, result_tail},
+    types::mutability::MutType,
 };
 
 fn is_synthesized_unit_expr(arena: &DExprArena, expr: DExprId) -> bool {
@@ -21,8 +23,62 @@ fn is_unreachable(location: Location, warnings: &[CompilationWarning]) -> bool {
         CompilationWarning::UnreachableCode {
             location: unreachable,
         } => unreachable.contains(location),
-        CompilationWarning::NeedlessReturn { .. } => false,
+        CompilationWarning::NeedlessReturn { .. }
+        | CompilationWarning::DiscardedCallResult { .. } => false,
     })
+}
+
+/// Effect types omit mutation and control flow. We conservatively treat every loop
+/// in the callee expression or its arguments as potentially nonterminating.
+/// The walk does not enter called functions or lambda bodies.
+fn may_mutate_or_change_control_flow(arena: &UNodeArena, id: UNodeId) -> bool {
+    let kind = &arena[id].kind;
+    let call = match kind {
+        NodeKind::Assign(_)
+        | NodeKind::PendingAssignment(_)
+        | NodeKind::Return(_)
+        | NodeKind::Break(_)
+        | NodeKind::Continue(_)
+        | NodeKind::Yield(_)
+        | NodeKind::Loop(_) => return true,
+        NodeKind::StaticApply(call) => Some(&call.ty),
+        NodeKind::FunctionApply(call) => Some(&call.ty),
+        NodeKind::TraitMethodApply(call) => Some(&call.ty),
+        NodeKind::SubscriptApply(call) => Some(&call.ty),
+        NodeKind::CallDictionaryFunction(call) => Some(&call.ty),
+        _ => None,
+    };
+    call.is_some_and(|ty| {
+        ty.fn_ty
+            .args
+            .iter()
+            .any(|arg| arg.mut_ty != MutType::constant())
+    }) || kind
+        .child_node_ids()
+        .into_iter()
+        .any(|child| may_mutate_or_change_control_flow(arena, child))
+}
+
+pub(crate) fn report_discarded_call(
+    arena: &UNodeArena,
+    id: UNodeId,
+    warnings: &mut Vec<CompilationWarning>,
+) {
+    // Check the entire expression, including evaluation of the callee and arguments.
+    let node = &arena[id];
+    if node.effects.is_empty()
+        && !node.span.is_synthesized()
+        && matches!(
+            arena[result_tail(arena, id)].kind,
+            NodeKind::StaticApply(_) | NodeKind::FunctionApply(_) | NodeKind::TraitMethodApply(_)
+        )
+        && !may_mutate_or_change_control_flow(arena, id)
+        && !is_unreachable(node.span, warnings)
+    {
+        warnings.push(CompilationWarning::DiscardedCallResult {
+            location: node.span,
+        });
+    }
 }
 
 /// Report returns whose value can flow directly from the enclosing function's tail position.

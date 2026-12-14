@@ -103,6 +103,8 @@ pub trait HirPhase: Sized + fmt::Debug + Clone {
     /// The argument that a binding of a place is opened for, carried by local declarations
     /// until elaboration knows whether what opens the binding is an accessor that yields.
     type DrivenArgument: fmt::Debug + Clone + Copy + Default;
+    /// Whether a source statement discards this call, until elaboration checks its signature.
+    type DiscardedCall: fmt::Debug + Clone + Copy + Default;
     /// The value that a local holds under another view of its type, carried by local declarations
     /// until elaboration has checked their representations.
     type ViewedValue: fmt::Debug + Clone + Copy + Default;
@@ -133,6 +135,7 @@ impl HirPhase for Unelaborated {
     type SubscriptMember = MutType;
     type StaticCallee = StaticCallee;
     type DrivenArgument = Option<DrivenArgument>;
+    type DiscardedCall = bool;
     type ViewedValue = Option<UNodeId>;
 }
 
@@ -153,6 +156,7 @@ impl HirPhase for Elaborated {
     type SubscriptMember = bool;
     type StaticCallee = FunctionId;
     type DrivenArgument = ();
+    type DiscardedCall = ();
     type ViewedValue = ();
 }
 
@@ -1464,6 +1468,8 @@ pub struct Node<P: HirPhase = Unelaborated> {
     pub effects: EffType,
     /// The span of the source code that generated this node
     pub span: Location,
+    #[new(default)]
+    pub(crate) discarded_call: P::DiscardedCall,
 }
 
 pub trait HirPayload<P: HirPhase>: fmt::Debug + Clone {

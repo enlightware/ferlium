@@ -527,6 +527,7 @@ impl SnapshotNode {
             ty: live_ty(types, self.ty)?,
             effects: live_effects(&self.effects),
             span: self.span,
+            discarded_call: (),
         })
     }
 }

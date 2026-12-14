@@ -1253,6 +1253,25 @@ mod tests {
     }
 
     #[test]
+    fn discarded_call_warning_covers_the_call_after_unicode() {
+        let mut compiler = Compiler::new();
+        let source = r#"let é = "ABC"; lowercase(é); 42"#;
+        let report = compiler.compile_report(source);
+        assert!(report.succeeded);
+        assert_eq!(report.diagnostics.len(), 1);
+        let warning = &report.diagnostics[0];
+        assert_eq!(warning.severity, DiagnosticSeverity::Warning);
+        assert_eq!(warning.text, "discarded result of a pure call");
+        let text = source.chars().collect::<Vec<_>>();
+        assert_eq!(
+            text[warning.from as usize..warning.to as usize]
+                .iter()
+                .collect::<String>(),
+            "lowercase(é)"
+        );
+    }
+
+    #[test]
     fn needless_return_diagnostic_does_not_cover_the_following_line() {
         let mut compiler = Compiler::new();
         let source = indoc::indoc! { r#"

@@ -1450,6 +1450,102 @@ fn successful_compilation_records_and_clears_warnings() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn discarded_pure_calls_warn_only_for_unused_results() {
+    let mut session = CompilerSession::new();
+    let source = indoc! {r#"
+        fn noop() { () }
+        fn identity(x: int) { x }
+        fn for_each(xs, f) { for x in xs { f(x); } }
+        fn bump(x: &mut int) { x += 1; x }
+        fn example(xs: &mut [int], a: int, b: int) {
+            noop();
+            array_pop_back(xs);
+            idiv(1, 1);
+            identity(idiv(1, 1));
+            identity(idiv(a, b));
+            idiv(a, b) + 1;
+            let mut n = a;
+            bump(n);
+            identity(bump(n));
+            identity({ n += 1; n });
+            identity(a);
+            let used = identity(2);
+            identity(used)
+        }
+        let f = identity;
+        f(3);
+        for_each([1], |x| ());
+        for_each([1], |x| idiv(1, x));
+        lowercase("ABC");
+        1 + 2;
+        not true;
+        123;
+        Some(1);
+        to_string(1);
+        "ABC" |> lowercase();
+        identity(4)
+    "#};
+    let module_id = session
+        .compile(source, "calls", Path::single_str("calls"))
+        .unwrap()
+        .module_id;
+    let diagnostics = session.modules().info(module_id).unwrap().diagnostics();
+    let calls = diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+            assert_eq!(diagnostic.message, "discarded result of a pure call");
+            &source[diagnostic.location.as_range()]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        [
+            "noop()",
+            "identity(a)",
+            "f(3)",
+            "for_each([1], |x| ())",
+            r#"lowercase("ABC")"#,
+            "1 + 2",
+            "not true",
+            "to_string(1)",
+            r#""ABC" |> lowercase()"#,
+        ]
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn discarded_calls_respect_control_flow_during_evaluation() {
+    let mut session = CompilerSession::new();
+    let source = indoc! {r#"
+        fn identity(x: int) { x }
+        fn example(c: bool) {
+            identity(if c { return 3 } else { 4 });
+            identity(if c { loop {} } else { 4 });
+            for i in 0..3 {
+                identity(if c { break } else { i });
+                identity(if c { continue } else { i });
+                identity(if c { 0 } else { i });
+            };
+            5
+        }
+    "#};
+    let module_id = session
+        .compile(source, "control_flow", Path::single_str("control_flow"))
+        .unwrap()
+        .module_id;
+    let diagnostics = session.modules().info(module_id).unwrap().diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].message, "discarded result of a pure call");
+    assert_eq!(
+        &source[diagnostics[0].location.as_range()],
+        "identity(if c { 0 } else { i })"
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn final_return_reports_needless_return_instead_of_the_closing_brace() {
     let mut session = CompilerSession::new();
     let source = indoc! { r#"

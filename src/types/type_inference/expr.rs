@@ -2028,14 +2028,14 @@ impl TypeInference {
                 // skipped on the early-exit path (the diverging node is the last one and is left
                 // untouched). Only the block *result* handling below is gated on `!diverges`.
                 let last_index = nodes.len().saturating_sub(1);
-                for node in nodes.iter_mut().take(last_index) {
+                for (node, &expr) in nodes.iter_mut().take(last_index).zip(exprs.iter()) {
                     let contains_yield = env.yield_context.as_ref().is_some_and(|ctx| {
                         node_contains_any_yield(env.ir_arena, *node, &ctx.yielded_nodes)
                     });
                     if contains_yield {
                         continue;
                     };
-                    *node = self.discard_unused_value(env, *node, expr_span);
+                    *node = self.discard_statement(env, expr, *node, expr_span);
                 }
                 if !diverges {
                     let _taken_local = nodes.last_mut().and_then(|last| {
@@ -2655,7 +2655,7 @@ impl TypeInference {
                     let node = if diverges {
                         node
                     } else {
-                        self.discard_unused_value(env, node, expr_span)
+                        self.discard_statement(env, *expr, node, expr_span)
                     };
                     nodes.push(node);
                     if diverges {
@@ -7074,6 +7074,26 @@ impl TypeInference {
             .into_iter()
             .map(|value| self.materialize_owned_value(env, value, span))
             .collect()
+    }
+
+    fn discard_statement(
+        &mut self,
+        env: &mut TypingEnv,
+        expr: DExprId,
+        value: NodeId,
+        span: Location,
+    ) -> NodeId {
+        // Mark the call before drop glue can wrap it in a temporary binding.
+        let statement = &env.ast_arena[expr];
+        // A written callee or operator has its own span. Implicit calls such as
+        // Num::from_int for an integer literal use the whole expression as the callee span.
+        if let ExprKind::Apply(call) = &statement.kind
+            && !statement.span.is_synthesized()
+            && env.ast_arena[call.func].span != statement.span
+        {
+            env.ir_arena[value].discarded_call = true;
+        }
+        self.discard_unused_value(env, value, span)
     }
 
     fn discard_unused_value(
