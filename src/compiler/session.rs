@@ -30,6 +30,7 @@ use crate::std::std_module;
 use crate::{
     FxHashMap, FxHashSet, Location, SourceId, SourceTable, ast, compilation_error,
     compiler::{
+        LintLevels,
         diagnostics::{ModuleDiagnostic, diagnostics_from_error},
         error::{CompilationError, InternalCompilationError, LocatedError},
         pipeline::{
@@ -563,6 +564,7 @@ pub struct CompilerSession {
     pub(crate) initial_source_table_size: usize,
     /// Explicit feature capabilities enabled for source compiled through this session.
     pub(crate) capabilities: CompilationCapabilities,
+    pub(crate) lint_levels: LintLevels,
     /// Whether execution through this session runs optimized MIR.
     pub(crate) mir_optimization: MirOptimization,
     /// Whether execution through this session runs optimized physical MIR.
@@ -676,6 +678,7 @@ impl InitialSessionState {
             scratch_module,
             initial_source_table_size,
             capabilities: CompilationCapabilities::default(),
+            lint_levels: LintLevels::default(),
             mir_optimization: MirOptimization::default(),
             physical_mir_optimization: MirOptimization::Enabled,
             known_callees: OnceCell::new(),
@@ -753,6 +756,17 @@ impl CompilerSession {
 
     pub fn compilation_capabilities(&self) -> CompilationCapabilities {
         self.capabilities
+    }
+
+    /// Lint levels for source compiled by this session.
+    pub fn lint_levels(&self) -> LintLevels {
+        self.lint_levels
+    }
+
+    /// Apply these levels to subsequent compilations, including dependent recompilations.
+    /// Already compiled modules retain their diagnostics until recompiled.
+    pub fn set_lint_levels(&mut self, levels: LintLevels) {
+        self.lint_levels = levels;
     }
 
     /// Whether execution through this session runs optimized MIR.
@@ -862,6 +876,7 @@ impl CompilerSession {
             ModuleRef::Existing(module_id),
             uses,
             self.capabilities,
+            self.lint_levels,
             ExecutionTarget::Hir,
             None,
         );
@@ -1366,6 +1381,7 @@ impl CompilerSession {
             ModuleRef::ByPath(module_path),
             uses,
             self.capabilities,
+            self.lint_levels,
             target,
             ast_inspector,
         )?;

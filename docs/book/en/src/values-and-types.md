@@ -139,6 +139,7 @@ The type of `cfg` is `{ host: string, port: int, paths: [string] }`.
 
 A variant is a value composed of a name with optional payload data.
 Each variant belongs to a sum type, which defines the possible alternatives.
+By convention, variant tags start with an uppercase letter and bindings, functions and fields start with a lowercase letter.
 
 ```ferlium
 let a = None;

@@ -14,7 +14,7 @@ use test_log::test;
 
 use indoc::indoc;
 
-use crate::harness::{TestSession, float, int, signature, variant_0};
+use crate::harness::{TestSession, float, int, signature, test_compiler_session, variant_0};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -2381,7 +2381,7 @@ fn value_to_string_arrays_by_logical_contents() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn join_empty_sequence_compiles_repeatedly_in_shared_session() {
-    let mut session = ferlium::CompilerSession::new();
+    let mut session = test_compiler_session();
     for name in ["repl0", "repl1", "repl2"] {
         session
             .compile("join([], \",\")", name, Path::single_str(name))
@@ -2531,8 +2531,8 @@ fn a_trait_method_passed_as_a_value_is_copied_from_its_dictionary_slot() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_generic_local_that_owns_storage_demands_its_layout_witness() {
     let mut session = TestSession::new();
-    session.compile("pub fn f<T>() { let a: T = a; }");
-    session.compile("fn f<T>(mut y) { let a: T = a; let b = a; }");
+    session.compile("pub fn f<T>() { let a: T = A; }");
+    session.compile("fn f<T>(mut y) { let a: T = A; let b = a; }");
     // The witness is still demanded when the ownership methods are needed as well.
     session.compile("pub fn f<T>() { let a: T = 1; }");
 }
@@ -2949,8 +2949,8 @@ fn an_inlined_variant_of_a_generic_type_keeps_its_store() {
     let mut session = TestSession::new();
     for call in ["a()", "(a)()", "{ let f = a; f() }"] {
         assert_val_eq!(
-            session.run(&format!("fn a() {{ item }} {call}")),
-            variant_0("item"),
+            session.run(&format!("fn a() {{ Item }} {call}")),
+            variant_0("Item"),
             "{call}"
         );
     }

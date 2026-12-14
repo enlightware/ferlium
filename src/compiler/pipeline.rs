@@ -10,10 +10,11 @@ use crate::{
     ast::{self, PExprArena, UnstableCollector, VisitExpr},
     compilation_error,
     compiler::{
-        CompilationCapabilities, ModuleArtifacts,
+        CompilationCapabilities, LintLevels, ModuleArtifacts,
         artifacts::ensure_mir_artifacts,
         diagnostics::{CompilationWarning, diagnostics_from_error, diagnostics_from_warnings},
         error::{CompilationError, LocatedError},
+        lints,
         session::{
             AstInspectorCb, CompilationOutput, CompilationRevision, ModuleEntry, ModuleRevision,
             ModuleSrcInfo, Modules, SourceVersion,
@@ -65,6 +66,7 @@ pub(crate) fn compile_with_source_id(
     module_ref: ModuleRef,
     uses: Uses,
     capabilities: CompilationCapabilities,
+    lint_levels: LintLevels,
     target: ExecutionTarget,
     ast_inspector: Option<AstInspectorCb<'_>>,
 ) -> Result<CompilationOutput, CompilationError> {
@@ -146,7 +148,8 @@ pub(crate) fn compile_with_source_id(
                 src_info.source_version,
                 compilation_revision,
                 src_info.source_id,
-                warnings.iter().copied(),
+                lint_levels,
+                warnings,
             );
             diagnostics.extend(diagnostics_from_error(
                 module_id,
@@ -241,7 +244,8 @@ pub(crate) fn compile_with_source_id(
             source_version,
             compilation_revision,
             source_id,
-            warnings.iter().copied(),
+            lint_levels,
+            &warnings,
         );
         if let Some(entry) = modules.get_mut(module_id) {
             entry.update_with_stale(
@@ -268,6 +272,7 @@ pub(crate) fn compile_with_source_id(
         });
     }
 
+    lints::check_names(&module_ast, &arena, &mut warnings);
     // Emit HIR for the module.
     let emit_from = EmitModuleFrom::Prepared(b(prepared));
     let mut module = match emit_module_with_capabilities(
@@ -370,6 +375,18 @@ pub(crate) fn compile_with_source_id(
         return Err(error);
     }
     let deps: Vec<_> = module.deps().collect();
+    if let Err(error) = lint_levels.apply(&mut warnings) {
+        process_compilation_failed(
+            modules,
+            module_ref.into_path(),
+            src_info,
+            old_revision,
+            &error,
+            &warnings,
+            Some(&deps),
+        );
+        return Err(error);
+    }
     // No stale deps — store the fresh module.
     let artifacts = if build_mir {
         for dependency in &deps {
@@ -384,7 +401,8 @@ pub(crate) fn compile_with_source_id(
         source_version,
         compilation_revision,
         source_id,
-        warnings.iter().copied(),
+        lint_levels,
+        &warnings,
     );
     // For ByPath: consume the path out of module_ref (no extra clone).
     // For Existing: write directly through the known ID.
@@ -424,6 +442,7 @@ pub(crate) fn compile_with_source_id(
             ModuleRef::Existing(dep_id),
             dep_uses,
             capabilities,
+            lint_levels,
             ExecutionTarget::Hir,
             None,
         );
@@ -592,6 +611,7 @@ pub(crate) fn add_code_to_module_with_capabilities(
     other_modules: &Modules,
     source_table: &mut SourceTable,
     capabilities: CompilationCapabilities,
+    lint_levels: LintLevels,
 ) -> Result<Module, CompilationError> {
     // Parse the source code.
     let source_id = source_table.add_source(source_name.to_string(), code.to_string());
@@ -606,7 +626,8 @@ pub(crate) fn add_code_to_module_with_capabilities(
         );
     }
 
-    // Emit HIR for the module.
+    let mut warnings = Vec::new();
+    lints::check_names(&module_ast, &arena, &mut warnings);
     let module_path = to.path().clone();
     let emit_from = EmitModuleFrom::Existing(b(to));
     let module = emit_module_with_capabilities(
@@ -617,13 +638,14 @@ pub(crate) fn add_code_to_module_with_capabilities(
         other_modules,
         emit_from,
         capabilities,
-        &mut Vec::new(),
+        &mut warnings,
     )
     .map_err(|failure| {
         let env = ModuleEnv::new(&failure.module, other_modules);
         CompilationError::resolve_types(failure.error, &env)
     })?;
 
+    lint_levels.apply(&mut warnings)?;
     Ok(module)
 }
 

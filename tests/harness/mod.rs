@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use ferlium::{
-    CompilationOutput, CompilerSession, ExecutionTarget, FxHashSet, Location, MirOptimization,
-    SourceTable,
+    CompilationOutput, CompilerSession, ExecutionTarget, FxHashSet, LintLevel, LintLevels,
+    Location, MirOptimization, SourceTable,
     compiler::error::{CompilationError, CompilationErrorImpl, SourceFailureKind},
     compiler::test_support::add_module_source,
     eval::{EvalResult, RuntimeError},
@@ -1411,6 +1411,17 @@ pub struct TestSession {
     /// against, and whose result is returned.
     modes: Vec<RunMode>,
 }
+
+/// Reject accidental variant constructors in language fixtures.
+pub fn test_compiler_session() -> CompilerSession {
+    let mut session = CompilerSession::new();
+    session.set_lint_levels(LintLevels {
+        capitalization: LintLevel::Deny,
+        ..LintLevels::default()
+    });
+    session
+}
+
 impl TestSession {
     /// Opt trusted fixtures into unsafe language features, including custom ownership methods.
     pub fn allow_unsafe(&mut self) {
@@ -1423,7 +1434,7 @@ impl TestSession {
     /// interpreter, raw MIR, optimized MIR, and physical MIR before/after optimization — which are
     /// asserted to agree (see [`TestSession::try_compile_and_run_value`]).
     pub fn new() -> Self {
-        let mut compiler_session = CompilerSession::new();
+        let mut compiler_session = test_compiler_session();
         let std_iterator_trait = compiler_session
             .std_module()
             .get_trait_id_str(ITERATOR_TRAIT_NAME)
@@ -1846,7 +1857,13 @@ impl TestSession {
                 panic!("Expected compilation error, got value: {rendered}");
             }
             Err(error) => match error {
-                Error::Compilation(error) => error,
+                Error::Compilation(error) => {
+                    assert!(
+                        !matches!(&*error, CompilationErrorImpl::DeniedLints(_)),
+                        "Expected a compilation error, got only denied lints: {error:?}"
+                    );
+                    error
+                }
                 _ => panic!("Expected compilation error, got {error:?}"),
             },
         }

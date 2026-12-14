@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use directories::ProjectDirs;
-use ferlium::CompilationError;
 use ferlium::eval::RuntimeError;
 use ferlium::hir::interpreter::eval_function;
-use ferlium::{CompilationOutput, CompilerSession};
+use ferlium::{CompilationError, compiler::error::CompilationErrorImpl};
+use ferlium::{CompilationOutput, CompilerSession, LintLevel, LintLevels};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 
@@ -183,7 +183,7 @@ fn store_cached_stats(source_path: &Path, content_hash: &str, stats: Stats) {
     }
 
     let cache_content = format!(
-        "v1\nhash={content_hash}\ntotal={}\npassed={}\nfailed={}\nignored={}\n",
+        "v2\nhash={content_hash}\ntotal={}\npassed={}\nfailed={}\nignored={}\n",
         stats.total, stats.passed, stats.failed, stats.ignored
     );
     let _ = fs::write(cache_path, cache_content);
@@ -202,7 +202,7 @@ fn cache_file_path(source_path: &Path) -> Option<PathBuf> {
 
 fn parse_cache_entry(cache_content: &str) -> Option<CacheEntry> {
     let mut lines = cache_content.lines();
-    if lines.next()? != "v1" {
+    if lines.next()? != "v2" {
         return None;
     }
 
@@ -318,6 +318,16 @@ fn process_ferlium_block(label: &str, attrs: &[String], code_body: &str) -> Bloc
 
     if compile_fail {
         match compile_only(label, &code, experimental) {
+            Err(RunError::Compilation(error))
+                if matches!(&*error, CompilationErrorImpl::DeniedLints(_)) =>
+            {
+                print_failed_block(
+                    label,
+                    "expected a compilation error, got only denied lints",
+                    &code,
+                );
+                BlockResult::Failed
+            }
             Ok(()) => {
                 print_failed_block(label, "expected compile failure but succeeded", &code);
                 BlockResult::Failed
@@ -377,9 +387,18 @@ fn strip_hidden_lines(code: &str) -> String {
     output
 }
 
-fn compile_only(label: &str, code: &str, experimental: bool) -> Result<(), RunError> {
+fn book_session(experimental: bool) -> CompilerSession {
     let mut session = CompilerSession::new();
     session.set_allow_experimental(experimental);
+    session.set_lint_levels(LintLevels {
+        capitalization: LintLevel::Deny,
+        ..LintLevels::default()
+    });
+    session
+}
+
+fn compile_only(label: &str, code: &str, experimental: bool) -> Result<(), RunError> {
+    let mut session = book_session(experimental);
     session
         .compile(code, label, ferlium::Path::single_str(label))
         .map(|_| ())
@@ -387,8 +406,7 @@ fn compile_only(label: &str, code: &str, experimental: bool) -> Result<(), RunEr
 }
 
 fn run_block(label: &str, code: &str, expect_panic: bool, experimental: bool) -> BlockResult {
-    let mut session = CompilerSession::new();
-    session.set_allow_experimental(experimental);
+    let mut session = book_session(experimental);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         try_compile_and_run(label, code, &mut session)
     }));

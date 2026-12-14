@@ -303,6 +303,8 @@ impl TypeInference {
                                     ));
                                 }
                             }
+                        } else {
+                            self.pattern_names.record(condition_ty, path.tag());
                         }
                         // Detect duplicate variant tags.
                         if let Some(old_tag_span) = seen_tags.insert(tag, tag_span) {

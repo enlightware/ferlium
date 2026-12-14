@@ -15,7 +15,9 @@ use ferlium::{
     std::{array::array_value_from_vec, string::String as NativeString},
 };
 
-use crate::harness::{TestSession, assert_value_eq, bool, expected_tuple, int, int_value};
+use crate::harness::{
+    TestSession, assert_value_eq, bool, expected_tuple, int, int_value, test_compiler_session,
+};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -3899,7 +3901,7 @@ fn zero_sized_call_results_have_no_transport_in_raw_mir() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn zero_sized_result_compiler_limits_report_source_diagnostics() {
     use ferlium::{
-        CompilerSession, Path,
+        Path,
         compiler::error::{CompilationErrorImpl, CompilerLimitKind},
     };
 
@@ -3913,7 +3915,7 @@ fn zero_sized_result_compiler_limits_report_source_diagnostics() {
         // The type of more nodes than the zero-sized result limit is larger than types may be.
         (wide, CompilerLimitKind::TypeSize, 4097, 4096),
     ] {
-        let mut session = CompilerSession::new();
+        let mut session = test_compiler_session();
         let source = format!("fn oversized() -> {ty} {{ loop {{}} }}");
         let path = Path::single_str("limit_test");
         let error = session
@@ -3938,7 +3940,7 @@ fn zero_sized_result_compiler_limits_report_source_diagnostics() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn zero_sized_result_limits_reached_during_substitution_are_compilation_errors() {
     use ferlium::{
-        CompilerSession, MirOptimization, Path,
+        MirOptimization, Path,
         compiler::error::{CompilationErrorImpl, CompilerLimitKind},
     };
 
@@ -3955,7 +3957,7 @@ fn zero_sized_result_limits_reached_during_substitution_are_compilation_errors()
          fn outer<T>(x: T, count: &mut int) -> int { count += 1; inner(x); 1 }
          fn run(x: E64, count: &mut int) -> int { outer(x, count) }",
     );
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     session.set_mir_optimization(MirOptimization::Enabled);
     let path = Path::single_str("substituted_limit");
     let error = session

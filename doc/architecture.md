@@ -88,9 +88,10 @@ Physical preparation lowers each module's optimized MIR to backend-ready physica
 the module dependency closure. The checked physical interpreter validates execution over ABI-layout
 storage before the same physical MIR is consumed by machine-code backends.
 
-Every compilation attempt stores severity-tagged source diagnostics on its module entry. Errors make
-the attempt fail; warnings remain available through `ModuleInfo::diagnostics` on a successful
-module. IDE compilation reports both and keep execution enabled when only warnings are present.
+Every compilation attempt stores diagnostics with their severity in `ModuleInfo::diagnostics`.
+Hosts can allow, warn on or deny individual lints through `CompilerSession::set_lint_levels`.
+Denied lints are errors and remain visible alongside other compilation errors.
+The IDE keeps execution enabled when only warnings are present.
 Replacing a compiled module revision marks its transitive consumers stale. A successful replacement
 cascade-recompiles source-backed consumers against the new revision; a failed replacement leaves
 them stale rather than allowing code compiled against different revisions to execute together.

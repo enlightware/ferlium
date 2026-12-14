@@ -137,7 +137,7 @@ fn raw_identifiers() {
 fn unicode_identifiers() {
     let mut session = TestSession::new();
     assert_val_eq!(session.run("let élève٢ = 42; élève٢"), int(42));
-    assert_val_eq!(session.run("let 𐐀𐒢 = 42; 𐐀𐒢"), int(42));
+    assert_val_eq!(session.run("let 𐐨𐒢 = 42; 𐐨𐒢"), int(42));
     assert_val_eq!(session.run("let r#élève٢ = 42; r#élève٢"), int(42));
     assert_val_eq!(session.run("'boucle٢: loop { break 'boucle٢ 42 }"), int(42));
 }
@@ -3898,7 +3898,12 @@ fn use_definitions() {
 
     // Allow wildcard and local definitions together.
     assert_val_eq!(session.run("use deep::level1::*; fn level() {}"), unit());
-    assert_val_eq!(session.run("use deep::level1::*; fn Pair() {}"), unit());
+    // Intentionally shadow an imported struct with a function of the same name.
+    {
+        let mut shadow = TestSession::new();
+        shadow.session_mut().set_lint_levels(Default::default());
+        assert_val_eq!(shadow.run("use deep::level1::*; fn Pair() {}"), unit());
+    }
 
     // Use multiple grouped imports.
     assert_val_eq!(

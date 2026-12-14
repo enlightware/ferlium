@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    CompilationCapabilities, Modules, add_code_to_module_with_capabilities,
+    CompilationCapabilities, LintLevel, LintLevels, Modules, add_code_to_module_with_capabilities,
     check_extended_module_coherence,
     format::FormatWithData,
     module::{Module, ModuleId},
@@ -36,6 +36,10 @@ fn add_chunks(
             &other_modules,
             source_table,
             capabilities,
+            LintLevels {
+                capitalization: LintLevel::Deny,
+                discarded_call_result: LintLevel::Deny,
+            },
         )
         .unwrap_or_else(|e| {
             panic!(

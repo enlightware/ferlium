@@ -26,6 +26,7 @@ pub(crate) use artifacts::ensure_mir_artifacts;
 pub(crate) use artifacts::{MirArtifacts, ModuleArtifacts, Specialization};
 pub use diagnostics::{DiagnosticSeverity, ModuleDiagnostic};
 pub use error::*;
+pub use lints::{LintLevel, LintLevels};
 pub use pipeline::parse_module_and_expr;
 pub(crate) use pipeline::{add_code_to_module_with_capabilities, check_extended_module_coherence};
 pub(crate) use session::Modules;
@@ -64,6 +65,7 @@ pub mod test_support {
             &session.modules,
             &mut session.source_table,
             session.capabilities,
+            session.lint_levels,
         )?;
         check_extended_module_coherence(&module, &session.modules)?;
         Ok(module)

@@ -4,10 +4,71 @@
 use crate::{
     Location,
     ast::{DExprArena, DExprId, ExprKind},
+    compilation_error,
     compiler::diagnostics::CompilationWarning,
+    compiler::error::CompilationError,
     hir::{NodeKind, UNodeArena, UNodeId, result_tail},
     types::mutability::MutType,
 };
+
+mod capitalization;
+pub(super) use capitalization::check_names;
+pub(crate) use capitalization::{PatternNames, check_name};
+
+/// How a compiler session handles a lint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LintLevel {
+    Allow,
+    #[default]
+    Warn,
+    Deny,
+}
+
+/// Lints are warnings unless the host explicitly suppresses or denies them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LintLevels {
+    /// Variant tags should start with an uppercase letter. Function, binding, field
+    /// and subscript names should start with a lowercase letter.
+    ///
+    /// Structural tags and fields are checked even when their spelling comes
+    /// from a type defined in another module.
+    pub capitalization: LintLevel,
+    /// Statements discarding pure call results.
+    pub discarded_call_result: LintLevel,
+}
+
+impl LintLevels {
+    pub(super) fn level(self, warning: CompilationWarning) -> LintLevel {
+        match warning {
+            CompilationWarning::Capitalization { .. } => self.capitalization,
+            CompilationWarning::DiscardedCallResult { .. } => self.discarded_call_result,
+            CompilationWarning::UnreachableCode { .. }
+            | CompilationWarning::NeedlessReturn { .. } => LintLevel::Warn,
+        }
+    }
+
+    /// Keep ordinary warnings separate from denied lints so clients never report both.
+    pub(super) fn apply(
+        self,
+        warnings: &mut Vec<CompilationWarning>,
+    ) -> Result<(), CompilationError> {
+        let mut errors = Vec::new();
+        warnings.retain(|&warning| match self.level(warning) {
+            LintLevel::Allow => false,
+            LintLevel::Warn => true,
+            LintLevel::Deny => {
+                errors.push((warning.message(), warning.location()));
+                false
+            }
+        });
+        if errors.is_empty() {
+            return Ok(());
+        }
+        errors.sort_by(|(a, x), (b, y)| (x.start(), x.end(), a).cmp(&(y.start(), y.end(), b)));
+        errors.dedup();
+        Err(compilation_error!(DeniedLints(errors)))
+    }
+}
 
 fn is_synthesized_unit_expr(arena: &DExprArena, expr: DExprId) -> bool {
     let expr = &arena[expr];
@@ -24,6 +85,7 @@ fn is_unreachable(location: Location, warnings: &[CompilationWarning]) -> bool {
             location: unreachable,
         } => unreachable.contains(location),
         CompilationWarning::NeedlessReturn { .. }
+        | CompilationWarning::Capitalization { .. }
         | CompilationWarning::DiscardedCallResult { .. } => false,
     })
 }

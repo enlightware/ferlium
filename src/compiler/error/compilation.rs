@@ -1250,6 +1250,7 @@ impl InvalidRecursiveTypeKind {
 pub enum CompilationErrorImpl<S: Scope> {
     CompilerLimitExceeded(CompilerLimit),
     ParsingFailed(Vec<LocatedError>),
+    DeniedLints(Vec<LocatedError>),
     NameDefinedMultipleTimes {
         name: Ustr,
         first_occurrence: Location,
@@ -1950,19 +1951,24 @@ pub type CompilationError = BoxedCompilationError<External>;
 impl FormatWith<SourceTable> for CompilationError {
     fn fmt_with(&self, f: &mut fmt::Formatter<'_>, data: &SourceTable) -> fmt::Result {
         let fmt_span = |loc: &Location| span_to_string(loc, data);
+        let write_errors =
+            |f: &mut fmt::Formatter<'_>, errors: &[LocatedError], separator: &str| {
+                for (i, (msg, span)) in errors.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(separator)?;
+                    }
+                    write!(f, "{} in {}", msg, fmt_span(span))?;
+                }
+                Ok(())
+            };
         use CompilationErrorImpl::*;
         match self.deref() {
             CompilerLimitExceeded(error) => write!(f, "{error} at {}", fmt_span(&error.span)),
             ParsingFailed(errors) => {
                 write!(f, "Parsing failed: ")?;
-                for (i, (msg, span)) in errors.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{} in {}", msg, fmt_span(span))?;
-                }
-                Ok(())
+                write_errors(f, errors, ", ")
             }
+            DeniedLints(errors) => write_errors(f, errors, "\n"),
             NameDefinedMultipleTimes { name, .. } => {
                 write!(f, "Name `{name}` defined multiple times")
             }
@@ -3111,6 +3117,7 @@ impl CompilationError {
         match error {
             CompilerLimitExceeded(error) => compilation_error!(CompilerLimitExceeded(error)),
             ParsingFailed(errors) => compilation_error!(ParsingFailed(errors)),
+            DeniedLints(errors) => compilation_error!(DeniedLints(errors)),
             NameDefinedMultipleTimes {
                 name,
                 first_occurrence,

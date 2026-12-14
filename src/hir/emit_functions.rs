@@ -2690,6 +2690,7 @@ where
         &mut ty_inf,
     )
     .map_err(|error| ty_inf.name_error(error))?;
+    let pattern_names = mem::take(&mut ty_inf.pattern_names);
     let mut ty_inf = solve_types(
         output,
         solver_arena,
@@ -2724,6 +2725,7 @@ where
             &mut ty_inf,
         ),
     };
+    pattern_names.check(&mut ty_inf, warnings);
     emitted.map_err(|error| ty_inf.name_error(error))
 }
 

@@ -134,7 +134,7 @@ impl Compiler {
     ) -> CompilationReport {
         let result = self.session.compile_to(src, name, path.clone(), uses);
         let succeeded = result.is_ok();
-        let warning_diagnostics = self
+        let supplemental_diagnostics = self
             .session
             .modules()
             .id_by_path(&path)
@@ -142,12 +142,12 @@ impl Compiler {
             .map(|info| {
                 info.diagnostics()
                     .iter()
-                    .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+                    .filter(|diagnostic| diagnostic.supplemental)
                     .cloned()
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let mut diagnostics = warning_diagnostics
+        let mut diagnostics = supplemental_diagnostics
             .into_iter()
             .map(|diagnostic| {
                 ErrorData::from_location_with_severity(
@@ -1250,6 +1250,42 @@ mod tests {
             .run_fn_unit_o::<isize>("f")
             .expect("a warning-only compilation remains executable");
         assert_eq!(execution, 1);
+    }
+
+    #[test]
+    fn denied_capitalization_reports_only_the_unresolved_name() {
+        use crate::{LintLevel, LintLevels};
+        let mut session = CompilerSession::new();
+        session.set_lint_levels(LintLevels {
+            capitalization: LintLevel::Deny,
+            ..Default::default()
+        });
+        let mut compiler = Compiler::new_with_session_and_uses(session, Uses::new_with_std());
+        let source = "let é = 42; (dubble(é))";
+        let report = compiler.compile_report(source);
+        assert!(!report.succeeded);
+        let [error] = report.diagnostics.as_slice() else {
+            panic!()
+        };
+        assert_eq!(error.severity, DiagnosticSeverity::Error);
+        assert!(error.text.contains("variant constructor"));
+        assert_eq!(
+            &source.chars().collect::<Vec<_>>()[error.from as usize..error.to as usize],
+            &['d', 'u', 'b', 'b', 'l', 'e']
+        );
+
+        let report = compiler.compile_report("let é = 3; dubble(é) + 1");
+        assert!(!report.succeeded);
+        assert!(report.diagnostics.len() >= 2);
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|d| d.text.contains("variant constructor")
+                    && d.severity == DiagnosticSeverity::Error)
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -21,14 +21,14 @@ use crate::{
         UnnamedArg, UstrSpan,
     },
     compiler::{
-        diagnostics::CompilationWarning,
+        diagnostics::{CompilationWarning, NameKind},
         error::{
             DuplicatedFieldContext, InternalCompilationError, InvalidLoopControlKind,
             InvalidSubscriptDefinitionKind, InvalidSubscriptUseKind, InvalidYieldKind,
             LoopControlKind, SubscriptDefinitionSubject, UnsafeFeature,
             UnsupportedSubscriptFeatureKind, WhatIsNotAProductType, WhichProductTypeIsNot,
         },
-        lints::report_needless_returns_in_tail,
+        lints::{PatternNames, check_name, report_needless_returns_in_tail},
     },
     containers::{SVec2, b, continuous_hashmap_to_vec},
     format::FormatWith,
@@ -154,6 +154,7 @@ pub(crate) struct GroupReference {
 /// The type inference status, containing the unification table and the constraints
 #[derive(Default, Debug)]
 pub struct TypeInference {
+    pub(crate) pattern_names: PatternNames,
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
     pub(super) given_constraints: Vec<PubTypeConstraint>,
     /// The givens that are the implementation being inferred, given to its methods; or for a
@@ -7758,6 +7759,10 @@ impl TypeInference {
         env: &mut TypingEnv,
         fields: &[&RecordField<Desugared>],
     ) -> Result<(NodeKind, Type, EffType), InternalCompilationError> {
+        // Anonymous records and structural variant payloads introduce their own fields.
+        for (name, _) in fields {
+            check_name(*name, NameKind::Field, env.warnings);
+        }
         let exprs = fields.iter().map(|(_, expr)| *expr).collect::<Vec<_>>();
         let (node_ids, types, effects, diverges) =
             self.infer_exprs_drop_mut_until_never(env, &exprs)?;

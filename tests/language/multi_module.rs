@@ -4,7 +4,7 @@
 use test_log::test;
 
 use ferlium::{
-    CompilerSession, DiagnosticSeverity, ExecutionTarget, Path,
+    CompilerSession, DiagnosticSeverity, ExecutionTarget, LintLevel, LintLevels, Path,
     compiler::error::{CompilationErrorImpl, CompilerLimitKind, External},
     compiler::test_support::{
         module_compilation_revision, module_diagnostics_len, module_entry_exists,
@@ -19,7 +19,7 @@ use ferlium::{
 use indoc::{formatdoc, indoc};
 use ustr::ustr;
 
-use crate::harness::{TestSession, expected_tuple, int, string};
+use crate::harness::{TestSession, expected_tuple, int, string, test_compiler_session};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -1354,7 +1354,7 @@ fn qualified_enum_patterns_resolve_imported_foreign_type() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn module_source_versions_and_compilation_revisions_are_tracked() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let module_id = session
         .compile(
             "fn val() -> int { 1 }",
@@ -1400,8 +1400,228 @@ fn module_source_versions_and_compilation_revisions_are_tracked() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn successful_compilation_records_and_clears_warnings() {
+fn capitalization_warns_at_the_written_name() {
     let mut session = CompilerSession::new();
+    let source = indoc! {r#"
+        type Season = hot | cold;
+        fn Choose(Flag: bool) -> Season {
+            if Flag { hot } else { cold }
+        }
+        fn check(s: Season) {
+            match s { hot => 1, cold => 2 }
+        }
+        let (Left, right) = (1, 2);
+        let f = |Arg| Arg;
+        for Index in 0..2 { () };
+        let É = 1;
+        let value = missing(Left);
+        let other = point { X: right };
+        (value, other, f(É), check(Choose(true)))
+    "#};
+    let id = session
+        .compile(source, "names", Path::single_str("names"))
+        .unwrap()
+        .module_id;
+    let diagnostics = session.modules().info(id).unwrap().diagnostics();
+    let spans = diagnostics
+        .iter()
+        .map(|d| {
+            assert_eq!(d.severity, DiagnosticSeverity::Warning);
+            &source[d.location.as_range()]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        spans,
+        [
+            "hot", "cold", "Choose", "Flag", "hot", "cold", "hot", "cold", "Left", "Arg", "Index",
+            "É", "missing", "point", "X"
+        ]
+    );
+    assert!(diagnostics[12].message.contains("variant constructor"));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn capitalization_covers_declarations_and_keeps_type_names_independent() {
+    let mut session = CompilerSession::new();
+    let source = indoc! {r#"
+        struct lower { Field: int }
+        enum state { active, Idle }
+        trait Read<Self> { fn ReadIt(Value: Self) -> int; }
+        fn read(s: state) { match s { state::active => 1, state::Idle => 0 } }
+        let _Unused = 2;
+        let s = state::active;
+        let thing = lower { Field: 1 };
+        match Some(thing) { Some(Payload) => Payload.Field, None => 0 }
+    "#};
+    let id = session
+        .compile(source, "names", Path::single_str("names"))
+        .unwrap()
+        .module_id;
+    let spans = session
+        .modules()
+        .info(id)
+        .unwrap()
+        .diagnostics()
+        .iter()
+        .map(|d| &source[d.location.as_range()])
+        .collect::<Vec<_>>();
+    assert_eq!(spans, ["Field", "active", "ReadIt", "Value", "Payload"]);
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn capitalization_respects_names_owned_by_another_module() {
+    let mut session = CompilerSession::new();
+    let base = indoc! {r#"
+        pub struct Point { X: int }
+        pub enum State { active, idle(int) }
+        pub trait Read<Self> { fn ReadIt(value: Self) -> int; }
+        pub fn state() -> State { State::active }
+    "#};
+    session
+        .compile(base, "base", Path::single_str("base"))
+        .unwrap();
+    session.set_lint_levels(LintLevels {
+        capitalization: LintLevel::Deny,
+        ..Default::default()
+    });
+    let client = indoc! {r#"
+        use base::*;
+        struct Local(int)
+        impl Read for Local { fn ReadIt(value: Local) -> int { value.0 } }
+        fn read(s: State) { match s { active => 1, idle(n) => n } }
+        let p = Point { X: 1 };
+        let s = state();
+        let n = match s { active => 1, idle(v) => v };
+        match State::idle(n) { State::active => p.X, State::idle(v) => read(State::active) + v }
+    "#};
+    let id = session
+        .compile(client, "client", Path::single_str("client"))
+        .unwrap()
+        .module_id;
+    assert!(session.modules().info(id).unwrap().diagnostics().is_empty());
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn denied_lints_accompany_the_original_type_error() {
+    let source = "let é = 3; dubble(é) + 1";
+    for level in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {
+        let mut session = CompilerSession::new();
+        session.set_lint_levels(LintLevels {
+            capitalization: level,
+            ..Default::default()
+        });
+        let path = Path::single_str("typo");
+        let error = session.compile(source, "typo", path.clone()).unwrap_err();
+        assert!(!matches!(&*error, CompilationErrorImpl::DeniedLints(_)));
+        let id = session.modules().id_by_path(&path).unwrap();
+        let diagnostics = session.modules().info(id).unwrap().diagnostics();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| !d.supplemental && d.severity == DiagnosticSeverity::Error)
+        );
+        let lints = diagnostics
+            .iter()
+            .filter(|d| d.supplemental)
+            .collect::<Vec<_>>();
+        if level == LintLevel::Allow {
+            assert!(lints.is_empty());
+        } else {
+            let [lint] = lints.as_slice() else { panic!() };
+            assert_eq!(&source[lint.location.as_range()], "dubble");
+            assert_eq!(
+                lint.severity,
+                if level == LintLevel::Deny {
+                    DiagnosticSeverity::Error
+                } else {
+                    DiagnosticSeverity::Warning
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn lint_levels_control_recompilation_and_preserve_other_diagnostics() {
+    let mut session = test_compiler_session();
+    let path = Path::single_str("lint");
+    let source = r#"fn id(x) { x } id(1); missing(2); unknown"#;
+    let error = session.compile(source, "lint", path.clone()).unwrap_err();
+    let CompilationErrorImpl::DeniedLints(errors) = error.into_inner() else {
+        panic!()
+    };
+    assert_eq!(
+        errors
+            .iter()
+            .map(|(_, loc)| &source[loc.as_range()])
+            .collect::<Vec<_>>(),
+        ["missing", "unknown"]
+    );
+    let id = session.modules().id_by_path(&path).unwrap();
+    let info = session.modules().info(id).unwrap();
+    assert!(!info.has_compiled_module());
+    assert_eq!(info.diagnostics().len(), 3);
+    assert_eq!(info.diagnostics()[0].severity, DiagnosticSeverity::Warning);
+    assert!(
+        info.diagnostics()[1..]
+            .iter()
+            .all(|d| d.severity == DiagnosticSeverity::Error)
+    );
+
+    session.set_lint_levels(LintLevels {
+        capitalization: LintLevel::Allow,
+        discarded_call_result: LintLevel::Allow,
+    });
+    session.update_module_source(id, source).unwrap();
+    let info = session.modules().info(id).unwrap();
+    assert!(info.has_compiled_module());
+    assert!(info.diagnostics().is_empty());
+
+    session.set_lint_levels(LintLevels {
+        capitalization: LintLevel::Allow,
+        discarded_call_result: LintLevel::Deny,
+    });
+    assert!(session.compile(source, "lint", path).is_err());
+    let info = session.modules().info(id).unwrap();
+    assert!(info.is_stale());
+    let [diagnostic] = info.diagnostics() else {
+        panic!()
+    };
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
+    assert_eq!(&source[diagnostic.location.as_range()], "id(1)");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn capitalization_is_checked_when_an_import_disappears() {
+    let mut session = TestSession::new();
+    compile_module(&mut session, "base", "pub fn value() { 1 }");
+    let user = compile_module(
+        &mut session,
+        "user",
+        "use base::*; pub fn read() { value() }",
+    );
+    compile_module(&mut session, "base", "pub fn renamed() { 1 }");
+    let info = session.session().modules().info(user).unwrap();
+    assert!(info.is_stale());
+    let [error] = info.diagnostics() else {
+        panic!()
+    };
+    assert_eq!(error.severity, DiagnosticSeverity::Error);
+    assert!(error.message.contains("`value`"));
+    compile_module(&mut session, "base", "pub fn value() { 2 }");
+    assert_fresh(&session, user, "restored import");
+    assert_val_eq!(session.run("user::read()"), int(2));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn successful_compilation_records_and_clears_warnings() {
+    let mut session = test_compiler_session();
     let source = "fn value() -> int { return 1; 999 }";
     let module_id = session
         .compile(source, "warnings", Path::single_str("warnings"))
@@ -1451,7 +1671,7 @@ fn successful_compilation_records_and_clears_warnings() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn discarded_pure_calls_warn_only_for_unused_results() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! {r#"
         fn noop() { () }
         fn identity(x: int) { x }
@@ -1517,7 +1737,7 @@ fn discarded_pure_calls_warn_only_for_unused_results() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn discarded_calls_respect_control_flow_during_evaluation() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! {r#"
         fn identity(x: int) { x }
         fn example(c: bool) {
@@ -1547,7 +1767,7 @@ fn discarded_calls_respect_control_flow_during_evaluation() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn final_return_reports_needless_return_instead_of_the_closing_brace() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn value() -> int {
             return 1;
@@ -1573,7 +1793,7 @@ fn final_return_reports_needless_return_instead_of_the_closing_brace() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn final_return_before_unreachable_code_is_still_needless() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn value(x) {
             if x == 0 {
@@ -1615,7 +1835,7 @@ fn final_return_before_unreachable_code_is_still_needless() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn separate_unreachable_regions_in_one_function_are_all_reported() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn diverge(x) {
             if x == 0 {
@@ -1653,7 +1873,7 @@ fn separate_unreachable_regions_in_one_function_are_all_reported() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn unreachable_warning_covers_the_entire_dead_suffix() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn f(x) {
             loop {};
@@ -1685,7 +1905,7 @@ fn unreachable_warning_covers_the_entire_dead_suffix() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn early_return_is_not_reported_as_needless() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let module_id = session
         .compile(
             "fn value(flag: bool) -> int { if flag { return 1; }; 2 }",
@@ -1708,7 +1928,7 @@ fn early_return_is_not_reported_as_needless() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn tail_returns_in_branches_and_lambdas_are_reported_as_needless() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn choose(flag: bool) -> int {
             if flag { return 1; } else { 2 }
@@ -1745,7 +1965,7 @@ fn tail_returns_in_branches_and_lambdas_are_reported_as_needless() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn unreachable_aggregate_suffix_reports_its_full_extent() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = "fn value() -> int { let x = ({ return 1 }, 999, 1000); x }";
     let module_id = session
         .compile(source, "aggregate", Path::single_str("aggregate"))
@@ -1775,7 +1995,7 @@ fn unreachable_aggregate_suffix_reports_its_full_extent() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn failed_compilation_reports_warnings_beside_errors() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let source = indoc! { r#"
         fn broken(flag: bool) -> bool {
             if flag { return true; 999 };
@@ -1807,7 +2027,7 @@ fn failed_compilation_reports_warnings_beside_errors() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn mir_artifacts_follow_the_published_module_revision() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let module_id = session
         .compile_for(
             ExecutionTarget::Mir,
@@ -1859,7 +2079,7 @@ fn mir_artifacts_follow_the_published_module_revision() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn mir_compilation_prepares_script_dependencies() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let base_id = session
         .compile(
             "pub fn value() -> int { 41 }",
@@ -1897,7 +2117,7 @@ fn mir_compilation_prepares_script_dependencies() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn failed_module_source_update_records_diagnostics_and_keeps_last_good_module() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let module_id = session
         .compile(
             "fn val() -> int { 1 }",
@@ -1932,7 +2152,7 @@ fn failed_module_source_update_records_diagnostics_and_keeps_last_good_module() 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn dependency_query_apis_report_direct_reverse_and_affected_modules() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let base_id = session
         .compile(
             "pub fn val() -> int { 1 }",
@@ -1973,7 +2193,7 @@ fn dependency_query_apis_report_direct_reverse_and_affected_modules() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn imported_trait_impl_records_value_dependency() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let base_id = session
         .compile(
             indoc! { r#"
@@ -2018,7 +2238,7 @@ fn imported_trait_impl_records_value_dependency() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn value_to_string_renders_int_correctly() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let module_id = session
         .compile("", "<test>", Path::single_str("test"))
         .unwrap()

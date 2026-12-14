@@ -538,28 +538,33 @@ fn process_input(
     let uses = repl::submission_uses(session, &local_symbols, fill_use_until, uses);
 
     // Compile the input to a module and an expression (if any)
-    let CompilationOutput { module_id, expr } = session
-        .compile_to_for(target, input, name, Path::single_str(name), uses)
-        .map_err(|e| {
-            eprintln!("Compilation error:");
-            pretty_print_checking_error(&e, input, session.source_table());
-            1
-        })?;
-
-    let mut cache = Cache::new(session.source_table());
-    for diagnostic in session.modules().info(module_id).unwrap().diagnostics() {
-        if diagnostic.severity == DiagnosticSeverity::Warning {
-            use ariadne::{Color, Config, IndexType, Report, ReportKind};
+    let path = Path::single_str(name);
+    let result = session.compile_to_for(target, input, name, path.clone(), uses);
+    if let Some(id) = session.modules().id_by_path(&path)
+        && let Some(info) = session.modules().info(id)
+    {
+        use ariadne::{Color, Config, IndexType, Report, ReportKind};
+        let mut cache = Cache::new(session.source_table());
+        for diagnostic in info.diagnostics().iter().filter(|d| d.supplemental) {
+            let (kind, color) = match diagnostic.severity {
+                DiagnosticSeverity::Warning => (ReportKind::Warning, Color::Yellow),
+                DiagnosticSeverity::Error => (ReportKind::Error, Color::Red),
+            };
             let span = Span(diagnostic.location);
-            Report::build(ReportKind::Warning, span)
+            Report::build(kind, span)
                 .with_config(Config::default().with_index_type(IndexType::Byte))
                 .with_message(&diagnostic.message)
-                .with_label(Label::new(span).with_color(Color::Yellow))
+                .with_label(Label::new(span).with_color(color))
                 .finish()
                 .eprint(&mut cache)
                 .unwrap();
         }
     }
+    let CompilationOutput { module_id, expr } = result.map_err(|e| {
+        eprintln!("Compilation error:");
+        pretty_print_checking_error(&e, input, session.source_table());
+        1
+    })?;
 
     // Inspection remains available after a runtime error, as in the Wasm frontend.
     let execution = if let Some(expr) = expr {

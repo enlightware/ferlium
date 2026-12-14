@@ -3,8 +3,9 @@
 
 use test_log::test;
 
+use crate::harness::test_compiler_session;
 use ferlium::{
-    CompilerSession, Path,
+    Path,
     ide::{AnnotationData, Compiler as IdeCompiler},
     module::Uses,
 };
@@ -13,8 +14,12 @@ use indoc::indoc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
 
+fn annotation_compiler() -> IdeCompiler {
+    IdeCompiler::new_with_session_and_uses(test_compiler_session(), Uses::new_with_std())
+}
+
 fn compile_source(src: &str) -> IdeCompiler {
-    let mut compiler = IdeCompiler::new();
+    let mut compiler = annotation_compiler();
     assert!(
         compiler.compile(src).is_none(),
         "source should compile successfully"
@@ -489,7 +494,7 @@ fn ide_annotations_name_no_generic_as_a_type_in_scope() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn ide_annotations_qualify_a_type_that_its_name_does_not_name() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     let foreign = "pub struct B(int) pub fn make() -> B { B(1) } \
         pub type Al = (int, bool); pub fn al() -> Al { (1, true) } \
         pub type r#match = (bool, int); pub fn mt() -> r#match { (true, 1) } \
@@ -564,7 +569,7 @@ fn ide_annotations_qualify_a_type_that_its_name_does_not_name() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn ide_annotations_keep_traits_of_one_name_apart_and_skip_aliases_out_of_reach() {
-    let mut session = CompilerSession::new();
+    let mut session = test_compiler_session();
     for name in ["a", "b"] {
         let source = "pub trait Mark<Self> {} impl Mark for int {} \
             pub fn mark<T>(x: T) -> T where T: Mark { x } \
@@ -902,7 +907,7 @@ fn annotations_of_the_members_of_a_subscript_are_given_once() {
             "struct P { x: int } subscript P.h(self) -> int mut ! fallible { ref { self.x } mut { panic(msg: \"no\"); self.x } }",
         ),
     ] {
-        let mut compiler = IdeCompiler::new();
+        let mut compiler = annotation_compiler();
         compiler.set_allow_experimental(true);
         assert!(compiler.compile(src).is_none(), "{src}");
         assert_eq!(annotated_ide_source(&mut compiler, src), expected);
@@ -1125,7 +1130,7 @@ fn annotations_do_not_repeat_a_written_where_clause() {
             "subscript head<T>(xs: &access [T]) -> T ! fallible where T: Value { ref mut { xs[0] } }",
         ),
     ] {
-        let mut compiler = IdeCompiler::new();
+        let mut compiler = annotation_compiler();
         compiler.set_allow_experimental(true);
         assert!(compiler.compile(src).is_none(), "{src}");
         assert_eq!(annotated_ide_source(&mut compiler, src), expected);
@@ -1266,7 +1271,7 @@ fn light_annotations_of_an_impl_header_hide_what_they_hide_of_a_function() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn light_annotations_do_not_repeat_a_written_where_clause_for_what_they_hide() {
     let src = "fn f<T>(x: T) -> T where T: Num { x }";
-    let mut compiler = IdeCompiler::new();
+    let mut compiler = annotation_compiler();
     assert!(compiler.compile(src).is_none(), "{src}");
     assert_eq!(
         annotated_ide_source(&mut compiler, src),
@@ -1275,7 +1280,7 @@ fn light_annotations_do_not_repeat_a_written_where_clause_for_what_they_hide() {
     assert_eq!(light_annotated_ide_source(&mut compiler, src), src);
     // A requirement that the light annotations hide as a parent of a written one is not more.
     let src = "trait Source<Self |-> ! E> { fn src(x: Self) -> int ! E; }\ntrait Child<Self>: Source<Self> { fn chi(x: Self) -> int; }\nfn f<T>(x: T) where T: Child, T: Value, .. { src(x) }";
-    let mut compiler = IdeCompiler::new();
+    let mut compiler = annotation_compiler();
     assert!(compiler.compile(src).is_none(), "{src}");
     assert_eq!(
         light_annotated_ide_source(&mut compiler, src),

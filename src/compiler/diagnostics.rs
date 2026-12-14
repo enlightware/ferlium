@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ops::Deref;
+use ustr::Ustr;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::{
     Location, SourceId, SourceTable,
     compiler::{
+        LintLevel, LintLevels,
         error::{CompilationError, CompilationErrorImpl, FieldAccessSite, Scope},
         session::{CompilationRevision, SourceVersion},
     },
@@ -23,12 +25,33 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
-/// A non-fatal diagnostic discovered while compiling source HIR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NameKind {
+    ImplicitVariant,
+    Variant,
+    Function,
+    Subscript,
+    Binding,
+    Field,
+}
+
+/// A diagnostic collected before applying the session's lint levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CompilationWarning {
-    UnreachableCode { location: Location },
-    NeedlessReturn { location: Location },
-    DiscardedCallResult { location: Location },
+    UnreachableCode {
+        location: Location,
+    },
+    NeedlessReturn {
+        location: Location,
+    },
+    DiscardedCallResult {
+        location: Location,
+    },
+    Capitalization {
+        location: Location,
+        name: Ustr,
+        kind: NameKind,
+    },
 }
 
 impl CompilationWarning {
@@ -40,19 +63,40 @@ impl CompilationWarning {
         Self::NeedlessReturn { location }
     }
 
-    fn location(self) -> Location {
+    pub(super) fn location(self) -> Location {
         match self {
             Self::UnreachableCode { location }
             | Self::NeedlessReturn { location }
+            | Self::Capitalization { location, .. }
             | Self::DiscardedCallResult { location } => location,
         }
     }
 
-    fn message(self) -> &'static str {
+    pub(super) fn message(self) -> String {
         match self {
-            Self::UnreachableCode { .. } => "unreachable code",
-            Self::NeedlessReturn { .. } => "needless return",
-            Self::DiscardedCallResult { .. } => "discarded result of a pure call",
+            Self::UnreachableCode { .. } => "unreachable code".to_owned(),
+            Self::NeedlessReturn { .. } => "needless return".to_owned(),
+            Self::Capitalization { name, kind, .. } => match kind {
+                NameKind::ImplicitVariant => format!(
+                    "`{name}` is not in scope and is interpreted as a variant constructor (tags should start with an uppercase letter)"
+                ),
+                NameKind::Variant => {
+                    format!("variant tag `{name}` should start with an uppercase letter")
+                }
+                NameKind::Function => {
+                    format!("function name `{name}` should start with a lowercase letter")
+                }
+                NameKind::Subscript => {
+                    format!("subscript name `{name}` should start with a lowercase letter")
+                }
+                NameKind::Binding => {
+                    format!("binding `{name}` should start with a lowercase letter")
+                }
+                NameKind::Field => {
+                    format!("field name `{name}` should start with a lowercase letter")
+                }
+            },
+            Self::DiscardedCallResult { .. } => "discarded result of a pure call".to_owned(),
         }
     }
 }
@@ -76,6 +120,9 @@ pub struct ModuleDiagnostic {
     pub compilation_revision: CompilationRevision,
     /// Whether this diagnostic blocks successful compilation.
     pub severity: DiagnosticSeverity,
+    /// True for diagnostics in addition to the structured error returned by compilation.
+    /// Clients rendering that error separately should also display these diagnostics.
+    pub supplemental: bool,
     /// Human-readable diagnostic message.
     pub message: String,
 }
@@ -88,26 +135,38 @@ pub(crate) fn diagnostics_from_warnings(
     source_version: SourceVersion,
     compilation_revision: CompilationRevision,
     source_id: SourceId,
-    warnings: impl IntoIterator<Item = CompilationWarning>,
+    levels: LintLevels,
+    warnings: &[CompilationWarning],
 ) -> Vec<ModuleDiagnostic> {
-    let mut warnings = warnings.into_iter().collect::<Vec<_>>();
-    warnings.sort_by_key(|warning| {
-        let location = warning.location();
-        (location.start(), location.end())
-    });
-    warnings.dedup();
-    warnings
-        .into_iter()
-        .map(|warning| ModuleDiagnostic {
-            module_id,
-            source_version,
-            source_id,
-            location: warning.location(),
-            compilation_revision,
-            severity: DiagnosticSeverity::Warning,
-            message: warning.message().to_string(),
+    let mut diagnostics: Vec<_> = warnings
+        .iter()
+        .filter_map(|&warning| {
+            let severity = match levels.level(warning) {
+                LintLevel::Allow => return None,
+                LintLevel::Warn => DiagnosticSeverity::Warning,
+                LintLevel::Deny => DiagnosticSeverity::Error,
+            };
+            Some(ModuleDiagnostic {
+                module_id,
+                source_version,
+                source_id,
+                location: warning.location(),
+                compilation_revision,
+                severity,
+                supplemental: true,
+                message: warning.message(),
+            })
         })
-        .collect()
+        .collect();
+    diagnostics.sort_by(|a, b| {
+        (a.location.start(), a.location.end(), &a.message).cmp(&(
+            b.location.start(),
+            b.location.end(),
+            &b.message,
+        ))
+    });
+    diagnostics.dedup_by(|a, b| a.location == b.location && a.message == b.message);
+    diagnostics
 }
 
 /// Convert a structured compiler error into module diagnostics.
@@ -132,9 +191,12 @@ pub(crate) fn diagnostics_from_error(
         location,
         message: message.clone(),
         severity: DiagnosticSeverity::Error,
+        supplemental: false,
     };
 
-    if let CompilationErrorImpl::ParsingFailed(errors) = error.deref() {
+    if let CompilationErrorImpl::ParsingFailed(errors) | CompilationErrorImpl::DeniedLints(errors) =
+        error.deref()
+    {
         return errors
             .iter()
             .map(|(message, location)| ModuleDiagnostic {
@@ -145,6 +207,7 @@ pub(crate) fn diagnostics_from_error(
                 location: *location,
                 message: message.clone(),
                 severity: DiagnosticSeverity::Error,
+                supplemental: false,
             })
             .collect();
     }
@@ -156,7 +219,9 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
     use CompilationErrorImpl::*;
     match error {
         CompilerLimitExceeded(error) => vec![error.span],
-        ParsingFailed(errors) => errors.iter().map(|(_, location)| *location).collect(),
+        ParsingFailed(errors) | DeniedLints(errors) => {
+            errors.iter().map(|(_, location)| *location).collect()
+        }
         NameDefinedMultipleTimes {
             first_occurrence,
             second_occurrence,

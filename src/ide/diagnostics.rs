@@ -130,7 +130,7 @@ pub(super) fn compilation_error_to_data(
     let error_data_from_location =
         |loc: &Location, msg: String| ErrorData::from_location(*loc, source_table, msg);
     match error.deref() {
-        ParsingFailed(errors) => errors
+        ParsingFailed(errors) | DeniedLints(errors) => errors
             .iter()
             .map(|(msg, span)| error_data_from_location(span, msg.clone()))
             .collect(),

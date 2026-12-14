@@ -219,6 +219,7 @@ fn emit_expr_unsafe_inner(
     if let Some(module_id) = private_impl_module {
         solver.allow_private_impls_from(module_id);
     }
+    let pattern_names = mem::take(&mut ty_inf.pattern_names);
     let mut ty_inf = ty_inf.unify(&mut solver, expr_arena)?;
     ty_inf.prepare_type_bounds()?;
     let generated = solver.finish().commit(
@@ -336,6 +337,7 @@ fn emit_expr_unsafe_inner(
         )?;
     }
     ty_inf.close_modes();
+    pattern_names.check(&mut ty_inf, warnings);
 
     // A type variable of the body or its lambdas that nothing determines defaults to `never`; the
     // expression's own type stays checked, as it is the result.
