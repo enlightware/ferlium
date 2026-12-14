@@ -40,7 +40,8 @@ use crate::{
         effects::EffectVar,
         r#trait::{Trait, TraitDictionaryEntryIndex, TraitMethodIndex},
         trait_solver::{
-            EvidencePlanSource, REDUCTION_WORK_LIMIT, TraitSolver, trait_solver_from_module,
+            EvidenceNodeId, EvidencePlanSource, REDUCTION_WORK_LIMIT, TraitSolver,
+            trait_solver_from_module,
         },
     },
 };
@@ -323,17 +324,17 @@ pub(crate) fn trait_dictionary_evidence_binding(
 /// which impl applies again. Public leaves are bound only after parameter order is final.
 fn replay_evidence_plan(
     arena: &mut NodeArena,
-    root: usize,
+    root: EvidenceNodeId,
     span: Location,
     ctx: &mut DictElaborationCtx<'_, '_, '_>,
 ) -> Result<EvidenceBindingId, InternalCompilationError> {
     enum Work {
-        Visit(usize),
+        Visit(EvidenceNodeId),
         Construct {
-            node: usize,
+            node: EvidenceNodeId,
             requirement: DictionaryReq,
             definition: TraitDictionaryId,
-            captures: Vec<usize>,
+            captures: Vec<EvidenceNodeId>,
         },
     }
     let mut pending = vec![Work::Visit(root)];
@@ -347,9 +348,11 @@ fn replay_evidence_plan(
             } => {
                 let captures = captures
                     .into_iter()
-                    .map(|id| ctx.planned_bindings[id].expect("capture was elaborated first"))
+                    .map(|id| {
+                        ctx.planned_bindings[id.as_index()].expect("capture was elaborated first")
+                    })
                     .collect();
-                ctx.planned_bindings[node] = Some(ctx.intern_evidence_binding(
+                ctx.planned_bindings[node.as_index()] = Some(ctx.intern_evidence_binding(
                     requirement,
                     EvidenceBindingSource::ConstructedDictionary {
                         definition,
@@ -358,10 +361,10 @@ fn replay_evidence_plan(
                 ));
             }
             Work::Visit(index) => {
-                if ctx.planned_bindings[index].is_some() {
+                if ctx.planned_bindings[index.as_index()].is_some() {
                     continue;
                 }
-                let node = &ctx.evidence_plan.nodes[index];
+                let node = ctx.evidence_plan.node(index);
                 let value_trait = ctx.trait_solver.std_trait_id(VALUE_TRAIT_NAME);
                 let requirement = node
                     .constraint
@@ -369,12 +372,9 @@ fn replay_evidence_plan(
                     .expect("evidence plan nodes have a dictionary requirement");
                 let (selected, captures) = match &node.source {
                     EvidencePlanSource::Public => {
-                        ctx.planned_bindings[index] = Some(evidence_binding_for_requirement(
-                            arena,
-                            &requirement,
-                            span,
-                            ctx,
-                        )?);
+                        ctx.planned_bindings[index.as_index()] = Some(
+                            evidence_binding_for_requirement(arena, &requirement, span, ctx)?,
+                        );
                         continue;
                     }
                     EvidencePlanSource::SelfReference { .. } => {
@@ -394,7 +394,7 @@ fn replay_evidence_plan(
                         // Its evidence takes those that it captures only: a marker trait, for
                         // one, has no evidence to give.
                         let members = members.clone();
-                        ctx.planned_bindings[index] = Some(structural_evidence_binding(
+                        ctx.planned_bindings[index.as_index()] = Some(structural_evidence_binding(
                             arena,
                             &requirement,
                             &members,
@@ -433,11 +433,12 @@ fn replay_evidence_plan(
                             let captures = schema
                                 .iter()
                                 .map(|capture| {
-                                    let original = entry_plan.nodes.iter().zip(&original_ids)
-                                        .find_map(|(node, original)| {
+                                    let original = entry_plan.enumerate_nodes()
+                                        .find_map(|(id, node)| {
                                             let requirement = node.constraint.dictionary_requirement_key(value_trait)?;
                                             (matches!(node.source, EvidencePlanSource::Public)
-                                                && requirement.same_contract(capture)).then_some(*original)
+                                                && requirement.same_contract(capture))
+                                                .then_some(original_ids[id.as_index()])
                                         });
                                     original.ok_or_else(|| internal_compilation_error!(Internal {
                                         error: "Recursive Value capture is absent from its entry plan".into(),
@@ -474,7 +475,7 @@ fn replay_evidence_plan(
                                     let member = members.iter().copied()
                                         .filter(|member| *member != index)
                                         .find(|member| {
-                                            let requirement = ctx.evidence_plan.nodes[*member]
+                                            let requirement = ctx.evidence_plan.node(*member)
                                                 .constraint.dictionary_requirement_key(value_trait);
                                             requirement.as_ref() == Some(&capture)
                                         });
@@ -499,7 +500,7 @@ fn replay_evidence_plan(
                             .iter()
                             .map(|req| evidence_binding_for_requirement(arena, req, span, ctx))
                             .collect::<Result<Vec<_>, _>>()?;
-                        ctx.planned_bindings[index] = Some(ctx.intern_evidence_binding(
+                        ctx.planned_bindings[index.as_index()] = Some(ctx.intern_evidence_binding(
                             requirement,
                             EvidenceBindingSource::ConstructedDictionary {
                                 definition: TraitDictionaryId::new(
@@ -532,7 +533,7 @@ fn replay_evidence_plan(
             }
         }
     }
-    Ok(ctx.planned_bindings[root].expect("the plan root was elaborated"))
+    Ok(ctx.planned_bindings[root.as_index()].expect("the plan root was elaborated"))
 }
 
 // Body requests use complete contracts at the boundary of the plan. Only original roots
@@ -543,7 +544,7 @@ fn recorded_evidence_root(
     output_tys: &[Type],
     output_effs: &[EffType],
     ctx: &DictElaborationCtx<'_, '_, '_>,
-) -> Option<usize> {
+) -> Option<EvidenceNodeId> {
     let requested = DictionaryReq::new_trait_impl(
         trait_id,
         input_tys.to_vec(),
@@ -551,7 +552,7 @@ fn recorded_evidence_root(
         output_effs.to_vec(),
     );
     ctx.evidence_plan.roots.iter().copied().find(|index| {
-        let node = &ctx.evidence_plan.nodes[*index];
+        let node = ctx.evidence_plan.node(*index);
         !matches!(node.source, EvidencePlanSource::Public)
             && node
                 .constraint
@@ -719,7 +720,7 @@ fn evidence_binding_for_requirement(
 fn structural_evidence_binding(
     arena: &mut NodeArena,
     requirement: &DictionaryReq,
-    members: &[usize],
+    members: &[EvidenceNodeId],
     span: Location,
     ctx: &mut DictElaborationCtx<'_, '_, '_>,
 ) -> Result<EvidenceBindingId, InternalCompilationError> {
@@ -733,7 +734,8 @@ fn structural_evidence_binding(
             let mut captures = Vec::with_capacity(subscript.inst_data.dicts_req.len());
             for capture in &subscript.inst_data.dicts_req {
                 let planned = members.iter().copied().find(|member| {
-                    ctx.evidence_plan.nodes[*member]
+                    ctx.evidence_plan
+                        .node(*member)
                         .constraint
                         .dictionary_requirement_key(value_trait)
                         .is_some_and(|planned| planned.same_contract(capture))

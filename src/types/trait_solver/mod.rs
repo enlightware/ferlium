@@ -39,8 +39,8 @@ pub(crate) use canonical::{
     alpha_canonicalize_types_with_instantiation, application_key,
 };
 pub(crate) use context_reduction::{
-    DeclaredFieldUse, EvidencePlan, EvidencePlanSource, REDUCTION_WORK_LIMIT, ReducedRequirements,
-    ReductionLeaves, UniformDictionaryKey,
+    DeclaredFieldUse, EvidenceNodeId, EvidencePlan, EvidencePlanSource, REDUCTION_WORK_LIMIT,
+    ReducedRequirements, ReductionLeaves, UniformDictionaryKey,
 };
 pub(crate) use matching::{input_heads_may_match, output_effect_fits};
 pub(crate) use probe::{ConstraintAssumptions, TraitSolverProbe};
