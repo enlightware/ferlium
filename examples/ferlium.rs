@@ -844,15 +844,15 @@ fn run_cli() {
             args[0]
         );
         println!(
-            "  {} [--print-std]      Print the standard library module (interactive mode only).",
+            "  {} [--print-std]      Print the standard library module.",
             args[0]
         );
         println!(
-            "  {} [--print-std-all]  Print the standard library module with all functions (interactive mode only).",
+            "  {} [--print-std-all]  Print the standard library module with all functions.",
             args[0]
         );
         println!(
-            "  {} [--print-std-full] Print the standard library module with all functions and their HIR (interactive mode only).",
+            "  {} [--print-std-full] Print the standard library module with all functions and their HIR.",
             args[0]
         );
         println!(
@@ -880,27 +880,6 @@ fn run_cli() {
             args[0]
         );
         return;
-    }
-
-    let inspection = InspectionOptions {
-        module: args.iter().any(|arg| arg == "--print-module"),
-        mir: args.iter().any(|arg| arg == "--mir"),
-        physical_mir: args.iter().any(|arg| arg == "--physical-mir"),
-        optimization_report,
-    };
-
-    // Check if we're being used in pipe mode (stdin is not a terminal)
-    if !io::stdin().is_terminal() {
-        // Pipe mode: read from stdin, process, and exit
-        let print_annotations = args.iter().any(|arg| arg == "--print-annotations");
-        let allow_experimental = args.iter().any(|arg| arg == "--allow-experimental");
-        std::process::exit(process_pipe_input(
-            inspection,
-            print_annotations,
-            allow_experimental,
-            target,
-            optimization,
-        ));
     }
 
     // Check for print-std flags
@@ -935,6 +914,26 @@ fn run_cli() {
             );
             return;
         }
+    }
+
+    let inspection = InspectionOptions {
+        module: args.iter().any(|arg| arg == "--print-module"),
+        mir: args.iter().any(|arg| arg == "--mir"),
+        physical_mir: args.iter().any(|arg| arg == "--physical-mir"),
+        optimization_report,
+    };
+
+    // Check if we're being used in pipe mode (stdin is not a terminal)
+    if !io::stdin().is_terminal() {
+        // Pipe mode: read from stdin, process, and exit
+        let print_annotations = args.iter().any(|arg| arg == "--print-annotations");
+        std::process::exit(process_pipe_input(
+            inspection,
+            print_annotations,
+            allow_experimental,
+            target,
+            optimization,
+        ));
     }
 
     // Interactive REPL mode
