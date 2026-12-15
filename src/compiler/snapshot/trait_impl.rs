@@ -326,7 +326,7 @@ impl SnapshotTraitImpls {
         value: &TraitImpls,
         graph: &mut SnapshotTypeGraphBuilder<'_>,
     ) -> Result<Self, SnapshotError> {
-        // Trait searches use registration order, which can differ from implementation ID order.
+        // Keep the solver's candidate traversal the same after restoring the cache.
         let concrete = value
             .concrete_key_to_id
             .iter()
@@ -438,7 +438,7 @@ mod tests {
             restored.blanket_key_to_id,
             session.std_module().impls.blanket_key_to_id
         );
-        // Map equality ignores order, but impl searches stop at the first match.
+        // Map equality ignores order, so compare iteration order explicitly.
         assert!(
             restored.concrete_key_to_id.iter().eq(session
                 .std_module()

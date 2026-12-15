@@ -73,7 +73,7 @@ forward references and mutually recursive strongly connected components are rest
 Recursive types have the same identity when their infinite unfoldings agree, regardless of graph
 sharing or node order. Re-interning merges equivalent nodes and preserves every input reference;
 constructor identities, effects, mutability, and inference-variable identities remain distinct.
-Concrete and blanket implementation tables preserve registration order across snapshot restoration.
+Concrete and blanket implementation tables preserve their iteration order across snapshot restoration.
 Strings are stored as owned UTF-8 data and re-interned on load. Native literals have explicit
 portable codecs.
 
