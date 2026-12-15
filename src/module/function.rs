@@ -339,6 +339,14 @@ define_id_type!(
     EvidenceBindingId
 );
 
+impl EvidenceBindingId {
+    /// The binding of a hidden parameter: the evidence of a function starts with one binding
+    /// per parameter, in their order.
+    pub fn of_parameter(parameter: ExtraParameterId) -> Self {
+        Self::from_index(parameter.as_index())
+    }
+}
+
 define_id_type!(
     /// Known projection index into a tuple-like runtime value.
     ProjectionIndex

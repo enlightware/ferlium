@@ -28,8 +28,9 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ELocalDecl, EvidenceBindingId, FunctionId, GeneratedStructuralProjectionSpec, LocalDecl,
-        LocalDeclId, LocalFunctionId, Module, ModuleEnv, ModuleId, ParentAccessor,
+        ELocalDecl, EvidenceBindingId, ExtraParameterId, FunctionId,
+        GeneratedStructuralProjectionSpec, LocalDecl, LocalDeclId, LocalFunctionId, LocalImplId,
+        Module, ModuleEnv, ModuleId, ParentAccessor,
         PendingGeneratedStructuralProjectionSubscripts, PendingLocalClone, PendingLocalDrop,
         PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex, ProjectionKey,
         ResolvedLocalClone, ResolvedLocalDrop, ResolvedTakeLocalValueMode, SubscriptId,
@@ -39,7 +40,7 @@ use crate::{
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
         effects::EffectVar,
-        r#trait::{Trait, TraitDictionaryEntryIndex, TraitMethodIndex},
+        r#trait::{Trait, TraitDictionaryEntryIndex, TraitMethodIndex, TraitParentSlotIndex},
         trait_solver::{
             EvidenceNodeId, EvidencePlanSource, REDUCTION_WORK_LIMIT, TraitSolver,
             trait_solver_from_module,
@@ -349,11 +350,9 @@ fn replay_evidence_plan(
             } => {
                 let captures = captures
                     .into_iter()
-                    .map(|id| {
-                        ctx.planned_bindings[id.as_index()].expect("capture was elaborated first")
-                    })
+                    .map(|id| ctx.planned_bindings[id].expect("capture was elaborated first"))
                     .collect();
-                ctx.planned_bindings[node.as_index()] = Some(ctx.intern_evidence_binding(
+                ctx.planned_bindings[node] = Some(ctx.intern_evidence_binding(
                     requirement,
                     EvidenceBindingSource::ConstructedDictionary {
                         definition,
@@ -362,10 +361,10 @@ fn replay_evidence_plan(
                 ));
             }
             Work::Visit(index) => {
-                if ctx.planned_bindings[index.as_index()].is_some() {
+                if ctx.planned_bindings[index].is_some() {
                     continue;
                 }
-                let node = ctx.evidence_plan.node(index);
+                let node = &ctx.evidence_plan.nodes[index];
                 let value_trait = ctx.trait_solver.std_trait_id(VALUE_TRAIT_NAME);
                 let requirement = node
                     .constraint
@@ -373,9 +372,12 @@ fn replay_evidence_plan(
                     .expect("evidence plan nodes have a dictionary requirement");
                 let (selected, captures) = match &node.source {
                     EvidencePlanSource::Public => {
-                        ctx.planned_bindings[index.as_index()] = Some(
-                            evidence_binding_for_requirement(arena, &requirement, span, ctx)?,
-                        );
+                        ctx.planned_bindings[index] = Some(evidence_binding_for_requirement(
+                            arena,
+                            &requirement,
+                            span,
+                            ctx,
+                        )?);
                         continue;
                     }
                     EvidencePlanSource::SelfReference { .. } => {
@@ -395,7 +397,7 @@ fn replay_evidence_plan(
                         // Its evidence takes those that it captures only: a marker trait, for
                         // one, has no evidence to give.
                         let members = members.clone();
-                        ctx.planned_bindings[index.as_index()] = Some(structural_evidence_binding(
+                        ctx.planned_bindings[index] = Some(structural_evidence_binding(
                             arena,
                             &requirement,
                             &members,
@@ -434,12 +436,12 @@ fn replay_evidence_plan(
                             let captures = schema
                                 .iter()
                                 .map(|capture| {
-                                    let original = entry_plan.enumerate_nodes()
+                                    let original = entry_plan.nodes.iter_enumerated()
                                         .find_map(|(id, node)| {
                                             let requirement = node.constraint.dictionary_requirement_key(value_trait)?;
                                             (matches!(node.source, EvidencePlanSource::Public)
                                                 && requirement.same_contract(capture))
-                                                .then_some(original_ids[id.as_index()])
+                                                .then_some(original_ids[id])
                                         });
                                     original.ok_or_else(|| internal_compilation_error!(Internal {
                                         error: "Recursive Value capture is absent from its entry plan".into(),
@@ -476,7 +478,7 @@ fn replay_evidence_plan(
                                     let member = members.iter().copied()
                                         .filter(|member| *member != index)
                                         .find(|member| {
-                                            let requirement = ctx.evidence_plan.node(*member)
+                                            let requirement = ctx.evidence_plan.nodes[*member]
                                                 .constraint.dictionary_requirement_key(value_trait);
                                             requirement.as_ref() == Some(&capture)
                                         });
@@ -501,7 +503,7 @@ fn replay_evidence_plan(
                             .iter()
                             .map(|req| evidence_binding_for_requirement(arena, req, span, ctx))
                             .collect::<Result<Vec<_>, _>>()?;
-                        ctx.planned_bindings[index.as_index()] = Some(ctx.intern_evidence_binding(
+                        ctx.planned_bindings[index] = Some(ctx.intern_evidence_binding(
                             requirement,
                             EvidenceBindingSource::ConstructedDictionary {
                                 definition: TraitDictionaryId::new(
@@ -534,7 +536,7 @@ fn replay_evidence_plan(
             }
         }
     }
-    Ok(ctx.planned_bindings[root.as_index()].expect("the plan root was elaborated"))
+    Ok(ctx.planned_bindings[root].expect("the plan root was elaborated"))
 }
 
 // Body requests use complete contracts at the boundary of the plan. Only original roots
@@ -553,7 +555,7 @@ fn recorded_evidence_root(
         output_effs.to_vec(),
     );
     ctx.evidence_plan.roots.iter().copied().find(|index| {
-        let node = ctx.evidence_plan.node(*index);
+        let node = &ctx.evidence_plan.nodes[*index];
         !matches!(node.source, EvidencePlanSource::Public)
             && node
                 .constraint
@@ -684,13 +686,8 @@ fn evidence_binding_for_requirement(
     span: Location,
     ctx: &mut DictElaborationCtx<'_, '_, '_>,
 ) -> Result<EvidenceBindingId, InternalCompilationError> {
-    if let Some(index) = ctx
-        .dicts
-        .requirements
-        .iter()
-        .position(|available| available == requirement)
-    {
-        return Ok(EvidenceBindingId::from_index(index));
+    if let Some(parameter) = ctx.dicts.find(|available| available == requirement) {
+        return Ok(EvidenceBindingId::of_parameter(parameter));
     }
 
     match requirement {
@@ -735,8 +732,7 @@ fn structural_evidence_binding(
             let mut captures = Vec::with_capacity(subscript.inst_data.dicts_req.len());
             for capture in &subscript.inst_data.dicts_req {
                 let planned = members.iter().copied().find(|member| {
-                    ctx.evidence_plan
-                        .node(*member)
+                    ctx.evidence_plan.nodes[*member]
                         .constraint
                         .dictionary_requirement_key(value_trait)
                         .is_some_and(|planned| planned.same_contract(capture))
@@ -1004,7 +1000,7 @@ fn variant_payload_storage_source(
         {
             Static(storage) => VariantPayloadStorageSource::Static(storage),
             Evidence(requirement) => {
-                let index = ctx
+                let parameter = ctx
                     .dicts
                     .given_variant_payload_storage(&requirement, ctx.trait_solver)
                     .ok_or_else(|| {
@@ -1016,7 +1012,7 @@ fn variant_payload_storage_source(
                             span,
                         })
                     })?;
-                VariantPayloadStorageSource::Evidence(EvidenceBindingId::from_index(index))
+                VariantPayloadStorageSource::Evidence(EvidenceBindingId::of_parameter(parameter))
             }
         },
     )
@@ -1047,10 +1043,10 @@ fn extra_arg_kind_from_inst_data(
                     // Evidence that the function is given is taken as it is, also for a known
                     // type: an entry of a dictionary made for a known type is given the fields
                     // of that type, and not what building them again would take.
-                    if let Some(index) = ctx.dicts.given_field(ty, name) {
+                    if let Some(parameter) = ctx.dicts.given_field(ty, name) {
                         return Ok((
                             K::LoadSubscriptEvidence(hir::LoadSubscriptEvidence {
-                                extra_parameter: EvidenceBindingId::from_index(index),
+                                extra_parameter: EvidenceBindingId::of_parameter(parameter),
                             }),
                             expected_node_ty,
                             expected_arg_ty,
@@ -1495,10 +1491,10 @@ pub(crate) fn resolve_pending_parent_accessors(
     module: &mut Module,
     others: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    let mut pending = pending_parent_accessors(module, 0);
+    let mut pending = pending_parent_accessors(module, LocalImplId::from_index(0));
     while !pending.is_empty() {
         // Selection appends the dictionaries that it generates after the existing ones.
-        let generated_from = module.impls.data.len();
+        let generated_from = LocalImplId::from_index(module.impls.data.len());
         let dicts = ExtraParameters::default();
         let mut pending_functions = FxHashMap::default();
         let generated_projection_subscripts =
@@ -1536,32 +1532,37 @@ pub(crate) fn resolve_pending_parent_accessors(
         elaborate_generated_functions(module, others, &mut pending_functions, generated)?;
         let impls = Rc::make_mut(&mut module.impls.data);
         for (index, slot, evidence) in resolved {
-            impls[index].dictionary_value.parents_mut()[slot] = ParentAccessor::Static(evidence);
+            impls[index.as_index()].dictionary_value.parents_mut()[slot.as_index()] =
+                ParentAccessor::Static(evidence);
         }
         pending = pending_parent_accessors(module, generated_from);
     }
     Ok(())
 }
 
-/// The pending parent accessors of the dictionaries of `module` from index `from`: the
-/// dictionary's index, the slot's, its requirement and where to report an error.
+/// The pending parent accessors of the dictionaries of `module` from `from` on: the
+/// dictionary, the slot, its requirement and where to report an error.
 fn pending_parent_accessors(
     module: &Module,
-    from: usize,
-) -> Vec<(usize, usize, DictionaryReq, Location)> {
-    module.impls.data[from..]
+    from: LocalImplId,
+) -> Vec<(LocalImplId, TraitParentSlotIndex, DictionaryReq, Location)> {
+    module.impls.data[from.as_index()..]
         .iter()
         .enumerate()
         .flat_map(|(index, imp)| {
+            let id = LocalImplId::from_index(from.as_index() + index);
             let span = imp.source_span.unwrap_or_else(Location::new_synthesized);
             imp.dictionary_value
                 .parents()
                 .iter()
                 .enumerate()
                 .filter_map(move |(slot, parent)| match parent {
-                    ParentAccessor::Pending(requirement) => {
-                        Some((from + index, slot, requirement.clone(), span))
-                    }
+                    ParentAccessor::Pending(requirement) => Some((
+                        id,
+                        TraitParentSlotIndex::from_index(slot),
+                        requirement.clone(),
+                        span,
+                    )),
                     ParentAccessor::Capture(_) | ParentAccessor::Static(_) => None,
                 })
         })
@@ -2358,14 +2359,14 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         child: ENodeId,
         field_name: Ustr,
         access_mode: SubscriptMemberKind,
-        index: usize,
+        parameter: ExtraParameterId,
         node_ty: Type,
         node_span: Location,
     ) -> NodeKind<Elaborated> {
         use NodeKind::*;
-        let extra_parameter = EvidenceBindingId::from_index(index);
+        let extra_parameter = EvidenceBindingId::of_parameter(parameter);
         let DictionaryReq::ProjectionSubscript { subscript_ty, .. } =
-            &self.ctx.dicts.requirements[index]
+            self.ctx.dicts.requirement(parameter)
         else {
             panic!("Projection subscript dictionary index should reference projection evidence");
         };
@@ -3484,7 +3485,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 let child_ty = src[child_id].ty;
                 let access_mode = SubscriptMemberKind::for_access(field_access.access_mode)
                     .expect("the access asked of a field is known once types are solved");
-                let index = self
+                let parameter = self
                     .ctx
                     .dicts
                     .given_field(child_ty, &field_name)
@@ -3497,7 +3498,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     child,
                     field_name,
                     access_mode,
-                    index,
+                    parameter,
                     node_ty,
                     node_span,
                 )

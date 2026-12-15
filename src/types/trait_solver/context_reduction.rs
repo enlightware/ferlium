@@ -28,7 +28,8 @@ use crate::{
     module::{
         DefKind, DictionaryEntryRequirements, ModuleId, ParentAccessor, PendingModuleFunction,
         SubscriptId, TraitId, TraitImpl, TraitImplId, TraitImpls, TypeDefId, Visibility,
-        build_capturing_dictionary_value, dictionary_capture_plan, id::Id,
+        build_capturing_dictionary_value, dictionary_capture_plan,
+        id::{Id, IdVec},
         named_modules_in_environment,
     },
     std::{
@@ -160,7 +161,7 @@ impl DeclaredFieldUse {
 /// Compiler-only evidence retained until elaboration. Never part of an exported type scheme.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct EvidencePlan {
-    nodes: Vec<EvidencePlanNode>,
+    pub(crate) nodes: IdVec<EvidenceNodeId, EvidencePlanNode>,
     /// The node of each requirement that the plan reduces, in their order: a position in
     /// `roots` is that of a requirement, not a node.
     pub(crate) roots: Vec<EvidenceNodeId>,
@@ -174,54 +175,21 @@ impl EvidencePlan {
         constraint: PubTypeConstraint,
         parent: Option<EvidenceNodeId>,
     ) -> EvidenceNodeId {
-        let id = EvidenceNodeId::from_index(self.nodes.len());
         self.nodes.push(EvidencePlanNode {
             constraint,
             source: EvidencePlanSource::Pending,
             parent,
-        });
-        id
-    }
-
-    pub(crate) fn node(&self, id: EvidenceNodeId) -> &EvidencePlanNode {
-        &self.nodes[id.as_index()]
-    }
-
-    fn node_mut(&mut self, id: EvidenceNodeId) -> &mut EvidencePlanNode {
-        &mut self.nodes[id.as_index()]
-    }
-
-    pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// The nodes with their ids, in the order they were made.
-    pub(crate) fn enumerate_nodes(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = (EvidenceNodeId, &EvidencePlanNode)> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (EvidenceNodeId::from_index(index), node))
-    }
-
-    /// The nodes, mutably, with their ids, in the order they were made.
-    fn enumerate_nodes_mut(
-        &mut self,
-    ) -> impl Iterator<Item = (EvidenceNodeId, &mut EvidencePlanNode)> {
-        self.nodes
-            .iter_mut()
-            .enumerate()
-            .map(|(index, node)| (EvidenceNodeId::from_index(index), node))
+        })
     }
 
     /// The public leaves of the plan, each with the position in `roots` of the requirement that
     /// it was reduced from: the tree that owns it.
     pub(crate) fn leaf_sources(&self) -> impl Iterator<Item = (&PubTypeConstraint, usize)> {
-        self.enumerate_nodes()
+        self.nodes
+            .iter_enumerated()
             .filter(|(_, node)| matches!(node.source, EvidencePlanSource::Public))
             .filter_map(|(mut id, node)| {
-                while let Some(parent) = self.node(id).parent {
+                while let Some(parent) = self.nodes[id].parent {
                     id = parent;
                 }
                 let root = self.roots.iter().position(|root| *root == id)?;
@@ -232,23 +200,23 @@ impl EvidencePlan {
     /// Coalescing outputs can identify previously distinct applications. Check the final graph,
     /// too; only generated Value entries' explicit self edges are construction recursion.
     fn check_construction_cycles(&self) -> Result<(), InternalCompilationError> {
-        let mut states = vec![0u8; self.nodes.len()];
-        for (root, _) in self.enumerate_nodes() {
+        let mut states = IdVec::<EvidenceNodeId, u8>::from(vec![0; self.nodes.len()]);
+        for (root, _) in self.nodes.iter_enumerated() {
             let mut pending = vec![(root, false)];
             while let Some((id, finish)) = pending.pop() {
                 if finish {
-                    states[id.as_index()] = 2;
+                    states[id] = 2;
                     continue;
                 }
-                if states[id.as_index()] == 2 {
+                if states[id] == 2 {
                     continue;
                 }
-                if states[id.as_index()] == 1 {
-                    return Err(unresolved(&self.node(id).constraint));
+                if states[id] == 1 {
+                    return Err(unresolved(&self.nodes[id].constraint));
                 }
-                states[id.as_index()] = 1;
+                states[id] = 1;
                 pending.push((id, true));
-                match &self.node(id).source {
+                match &self.nodes[id].source {
                     EvidencePlanSource::Selected { captures, .. } => {
                         pending.extend(captures.iter().rev().map(|child| (*child, false)))
                     }
@@ -263,7 +231,7 @@ impl EvidencePlan {
                         pending.extend(members.iter().rev().map(|child| (*child, false)))
                     }
                     EvidencePlanSource::Pending => {
-                        return Err(unresolved(&self.node(id).constraint));
+                        return Err(unresolved(&self.nodes[id].constraint));
                     }
                     EvidencePlanSource::Public
                     | EvidencePlanSource::Ground(_)
@@ -277,15 +245,15 @@ impl EvidencePlan {
     /// Move member construction behind a generated dictionary's entry boundary. The resulting
     /// plan receives its own dictionary as an ordinary parameter, mapped to SelfDictionary by
     /// dictionary_capture_plan. Other ancestor dictionaries remain explicit outer captures.
-    /// Also returns the node of this plan that each node of the new one stands for, in order.
+    /// Also returns the node of this plan that each node of the new one stands for.
     pub(crate) fn recursive_entry_plan(
         &self,
         root: EvidenceNodeId,
-    ) -> Option<(Self, Vec<EvidenceNodeId>)> {
-        let EvidencePlanSource::GeneratedValue { members } = &self.node(root).source else {
+    ) -> Option<(Self, IdVec<EvidenceNodeId, EvidenceNodeId>)> {
+        let EvidencePlanSource::GeneratedValue { members } = &self.nodes[root].source else {
             return None;
         };
-        let mut ids = Vec::new();
+        let mut ids = IdVec::new();
         let mut indices = FxHashMap::default();
         let mut pending = members.iter().rev().copied().collect::<Vec<_>>();
         let mut recursive = false;
@@ -293,12 +261,11 @@ impl EvidencePlan {
             if indices.contains_key(&id) {
                 continue;
             }
-            indices.insert(id, EvidenceNodeId::from_index(ids.len()));
-            ids.push(id);
+            indices.insert(id, ids.push(id));
             if id == root {
                 continue;
             }
-            match &self.node(id).source {
+            match &self.nodes[id].source {
                 EvidencePlanSource::Selected { captures, .. } => {
                     pending.extend(captures.iter().rev().copied())
                 }
@@ -316,7 +283,7 @@ impl EvidencePlan {
         let nodes = ids
             .iter()
             .map(|id| {
-                let mut node = self.node(*id).clone();
+                let mut node = self.nodes[*id].clone();
                 node.parent = None;
                 if *id == root
                     || matches!(node.source, EvidencePlanSource::SelfReference { target }
@@ -1434,7 +1401,7 @@ impl TraitSolver<'_> {
             let mut deferred = Vec::new();
             let mut progress = false;
             while let Some(id) = pending.pop() {
-                let start = evidence.node_count();
+                let start = evidence.nodes.len();
                 if self
                     .reduce_evidence_node(
                         id,
@@ -1446,11 +1413,10 @@ impl TraitSolver<'_> {
                         &mut evidence,
                     )
                     // A resource limit is reported as such, at the requirement that reached it.
-                    .map_err(|error| error.locate_limit(evidence.node(id).constraint.use_site()))?
+                    .map_err(|error| error.locate_limit(evidence.nodes[id].constraint.use_site()))?
                 {
                     progress = true;
-                    let made = (start..evidence.node_count()).map(EvidenceNodeId::from_index);
-                    pending.extend(made.rev());
+                    pending.extend(evidence.nodes.ids().skip(start).rev());
                 } else {
                     deferred.push(id);
                 }
@@ -1480,7 +1446,7 @@ impl TraitSolver<'_> {
             // An output equality may expose a private type in a formerly public leaf, or the
             // head of a type that then answers the leaf. Reduce
             // that same node: incoming edges keep their identity, without a graph-wide redirect.
-            for (id, node) in evidence.enumerate_nodes_mut() {
+            for (id, node) in evidence.nodes.iter_enumerated_mut() {
                 if matches!(node.source, EvidencePlanSource::Public)
                     && (!self.is_reduction_leaf(&node.constraint, leaves, inference)?
                         || is_ground_trait_requirement(&node.constraint)
@@ -1501,7 +1467,7 @@ impl TraitSolver<'_> {
                 });
             }
             if !progress {
-                return Err(unresolved(&evidence.node(deferred[0]).constraint));
+                return Err(unresolved(&evidence.nodes[deferred[0]].constraint));
             }
             deferred.reverse();
             pending = deferred;
@@ -1564,7 +1530,7 @@ impl TraitSolver<'_> {
                 evidence.push(requirement, Some(id))
             })
             .collect();
-        evidence.node_mut(id).source = EvidencePlanSource::Structural { members };
+        evidence.nodes[id].source = EvidencePlanSource::Structural { members };
         // The answer may only bound a type of a selected impl from below, as the type of a
         // field does the type that the impl reads it at. Such a type is the least one, as
         // when the impl is matched, unless a requirement not answered yet may still bound it.
@@ -1612,13 +1578,13 @@ impl TraitSolver<'_> {
         work: &mut usize,
         evidence: &mut EvidencePlan,
     ) -> Result<bool, InternalCompilationError> {
-        let mut constraint = inference.substitute_in_constraint(&evidence.node(id).constraint)?;
+        let mut constraint = inference.substitute_in_constraint(&evidence.nodes[id].constraint)?;
         // What a type whose head is known answers is not a requirement to publish, whatever
         // the names in it.
         let by_type = self.type_answers(&constraint)?;
         if !by_type && self.is_reduction_leaf(&constraint, leaves, inference)? {
-            evidence.node_mut(id).constraint = constraint.clone();
-            evidence.node_mut(id).source = if is_ground_trait_requirement(&constraint) {
+            evidence.nodes[id].constraint = constraint.clone();
+            evidence.nodes[id].source = if is_ground_trait_requirement(&constraint) {
                 let PubTypeConstraint::HaveTrait {
                     trait_id,
                     input_tys,
@@ -1654,7 +1620,7 @@ impl TraitSolver<'_> {
             value.set_origin(constraint.origin());
             constraint = value;
         }
-        evidence.node_mut(id).constraint = constraint.clone();
+        evidence.nodes[id].constraint = constraint.clone();
         if *work == 0 {
             return Err(internal_compilation_error!(CompilerLimitExceeded(
                 CompilerLimit {
@@ -1665,17 +1631,17 @@ impl TraitSolver<'_> {
                 }
             )));
         }
-        let mut ancestor = evidence.node(id).parent;
+        let mut ancestor = evidence.nodes[id].parent;
         let mut crosses_generated_value = false;
         while let Some(parent) = ancestor {
             let generated = matches!(
-                evidence.node(parent).source,
+                evidence.nodes[parent].source,
                 EvidencePlanSource::GeneratedValue { .. }
             );
-            if inference.substitute_in_constraint(&evidence.node(parent).constraint)? == constraint
+            if inference.substitute_in_constraint(&evidence.nodes[parent].constraint)? == constraint
             {
                 if generated {
-                    evidence.node_mut(id).source =
+                    evidence.nodes[id].source =
                         EvidencePlanSource::SelfReference { target: parent };
                     return Ok(true);
                 }
@@ -1690,7 +1656,7 @@ impl TraitSolver<'_> {
                 break;
             }
             crosses_generated_value |= generated;
-            ancestor = evidence.node(parent).parent;
+            ancestor = evidence.nodes[parent].parent;
         }
         let PubTypeConstraint::HaveTrait {
             trait_id,
@@ -1735,7 +1701,7 @@ impl TraitSolver<'_> {
                 storage.set_origin(constraint.origin());
                 members.push(evidence.push(storage, Some(id)));
             }
-            evidence.node_mut(id).source = EvidencePlanSource::GeneratedValue { members };
+            evidence.nodes[id].source = EvidencePlanSource::GeneratedValue { members };
             *work -= 1;
             return Ok(true);
         }
@@ -1751,7 +1717,7 @@ impl TraitSolver<'_> {
                     .into_iter()
                     .map(|index| children[index])
                     .collect();
-                evidence.node_mut(id).source = EvidencePlanSource::Selected {
+                evidence.nodes[id].source = EvidencePlanSource::Selected {
                     application: SelectedEvidence {
                         dictionary: application.dictionary,
                         substitution: application.substitution,
@@ -1790,7 +1756,7 @@ impl TraitSolver<'_> {
                         constraint.use_site(),
                     )?;
                 }
-                evidence.node_mut(id).source = EvidencePlanSource::Ground(selected);
+                evidence.nodes[id].source = EvidencePlanSource::Ground(selected);
                 *work -= 1;
                 Ok(true)
             }

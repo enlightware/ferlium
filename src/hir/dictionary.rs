@@ -6,18 +6,21 @@ use std::fmt;
 use ustr::Ustr;
 
 use crate::{
-    FxHashMap, FxHashSet, Location,
+    FxHashMap, FxHashSet, Location, define_id_type,
     format::FormatWith,
     module::{
         EvidenceBindingId, ExtraParameterId, LocalFunctionId, LocalSubscriptId, ModuleEnv,
         PendingGeneratedStructuralProjectionSubscripts, SubscriptId, TraitDictionaryId, TraitId,
-        TraitImplId, id::Id,
+        TraitImplId,
+        id::{Id, IdVec},
     },
     std::value::{TypeLayoutEnv, VariantPayloadStorageDecision, variant_payload_storage_decision},
     types::{
         effects::{EffType, EffectVar},
         r#trait::{Trait, TraitParentSlotIndex},
-        trait_solver::{EvidencePlan, TraitSolver, alpha_canonicalize_dictionary_requirements},
+        trait_solver::{
+            EvidenceNodeId, EvidencePlan, TraitSolver, alpha_canonicalize_dictionary_requirements,
+        },
         r#type::{SubscriptType, Type, TypeFormatEnv, TypeVar},
         type_like::{TypeLike, instantiate_effect_types_in_place, instantiate_types_in_place},
         type_mapper::TypeMapper,
@@ -450,21 +453,36 @@ impl ExtraParameters {
 }
 
 impl ExtraParameters {
+    /// What the parameter `parameter` gives evidence of.
+    pub fn requirement(&self, parameter: ExtraParameterId) -> &DictionaryReq {
+        &self.requirements[parameter.as_index()]
+    }
+
+    /// The first parameter whose requirement `matches` accepts.
+    pub(crate) fn find(
+        &self,
+        matches: impl Fn(&DictionaryReq) -> bool,
+    ) -> Option<ExtraParameterId> {
+        self.requirements
+            .iter()
+            .position(matches)
+            .map(ExtraParameterId::from_index)
+    }
+
     /// The parameter that gives the function the evidence of `requirement`, if it is given
     /// it. Evidence that a function is given is taken as it is, whatever the type: that of a
     /// type that is open here, and that of a known type, as an entry of a dictionary made for
     /// a known type is given what its implementation requires at that type.
-    pub fn given(&self, requirement: &DictionaryReq) -> Option<usize> {
+    pub fn given(&self, requirement: &DictionaryReq) -> Option<ExtraParameterId> {
         match requirement {
             DictionaryReq::ProjectionSubscript {
                 field,
                 subscript_ty,
                 ..
             } => self.given_field(subscript_ty.receiver_ty(), field),
-            DictionaryReq::VariantPayloadIndirection { .. } => self
-                .requirements
-                .iter()
-                .position(|given| given == requirement),
+            DictionaryReq::VariantPayloadIndirection { .. } => {
+                self.find(|given| given == requirement)
+            }
             DictionaryReq::TraitImpl {
                 trait_id,
                 input_tys,
@@ -476,13 +494,13 @@ impl ExtraParameters {
 
     /// As [`Self::given`], for the field `field` of `receiver_ty`. A type variable stands
     /// for its representation, if the function has one for it.
-    pub fn given_field(&self, receiver_ty: Type, field: &str) -> Option<usize> {
+    pub fn given_field(&self, receiver_ty: Type, field: &str) -> Option<ExtraParameterId> {
         let open = receiver_ty.data().as_variable().copied();
         let receiver_ty = match open {
             Some(var) => Type::variable(*self.repr_map.get(&var).unwrap_or(&var)),
             None => receiver_ty,
         };
-        self.requirements.iter().position(|requirement| {
+        self.find(|requirement| {
             matches!(
                 requirement,
                 DictionaryReq::ProjectionSubscript {
@@ -502,8 +520,8 @@ impl ExtraParameters {
         &self,
         requirement: &DictionaryReq,
         env: &impl TypeLayoutEnv,
-    ) -> Option<usize> {
-        self.requirements.iter().position(|given| {
+    ) -> Option<ExtraParameterId> {
+        self.find(|given| {
             let DictionaryReq::VariantPayloadIndirection {
                 variant_ty,
                 tag,
@@ -533,7 +551,7 @@ impl ExtraParameters {
         trait_id: TraitId,
         input_tys: &[Type],
         output_tys: &[Type],
-    ) -> Option<usize> {
+    ) -> Option<ExtraParameterId> {
         self.given_trait_impl_matching(trait_id, &|inputs, _| inputs == input_tys)
             .or_else(|| {
                 self.given_trait_impl_matching(trait_id, &|inputs, outputs| {
@@ -548,8 +566,8 @@ impl ExtraParameters {
         &self,
         trait_id: TraitId,
         same: &dyn Fn(&[Type], &[Type]) -> bool,
-    ) -> Option<usize> {
-        self.requirements.iter().position(|requirement| {
+    ) -> Option<ExtraParameterId> {
+        self.find(|requirement| {
             matches!(
                 requirement,
                 DictionaryReq::TraitImpl {
@@ -563,26 +581,32 @@ impl ExtraParameters {
     }
 }
 
+define_id_type!(
+    /// A node of a [`ParentWalk`], in the order the walk reaches them.
+    ParentNodeId
+);
+
 /// A requirement that a [`ParentWalk`] reaches, and how.
 #[derive(Debug)]
-pub(crate) struct ParentNode {
+pub(crate) struct ParentNode<R> {
     pub requirement: DictionaryReq,
-    pub reached: Reached,
+    pub reached: Reached<R>,
 }
 
+/// How a [`ParentWalk`] reaches a node: `R` is how the caller names its roots.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Reached {
-    /// A root, with the caller's index.
-    Root(usize),
+pub(crate) enum Reached<R> {
+    /// A root, as the caller names it.
+    Root(R),
     /// Parent slot `index` of the dictionary of the earlier node `holder`.
     Slot {
-        holder: usize,
+        holder: ParentNodeId,
         index: TraitParentSlotIndex,
     },
 }
 
 /// A walk over the roots that are trait dictionaries, then the requirements that their
-/// dictionaries hold in their parent slots, transitively, breadth first. It yields the index of
+/// dictionaries hold in their parent slots, transitively, breadth first. It yields the id of
 /// each node as it reaches it, and adds the slots of a node only when the earlier nodes are
 /// yielded. A requirement of the trait
 /// and the input types of an earlier node, which determine its outputs, is not added again, so
@@ -591,24 +615,21 @@ pub(crate) enum Reached {
 ///
 /// Contract reduction (which implied requirements the slots hold) and evidence lookup (from which
 /// slot to read one) both walk the slots with this, so that they reach the same requirements.
-pub(crate) struct ParentWalk<'t, D: Fn(TraitId) -> &'t Trait> {
-    nodes: Vec<ParentNode>,
+pub(crate) struct ParentWalk<'t, R, D: Fn(TraitId) -> &'t Trait> {
+    nodes: IdVec<ParentNodeId, ParentNode<R>>,
     /// The next node to yield.
-    next: usize,
+    next: ParentNodeId,
     /// The next node whose slots to add.
-    holder: usize,
+    holder: ParentNodeId,
     trait_def: D,
 }
 
-impl<'t, D: Fn(TraitId) -> &'t Trait> ParentWalk<'t, D> {
-    pub(crate) fn new(
-        roots: impl IntoIterator<Item = (usize, DictionaryReq)>,
-        trait_def: D,
-    ) -> Self {
+impl<'t, R: Copy, D: Fn(TraitId) -> &'t Trait> ParentWalk<'t, R, D> {
+    pub(crate) fn new(roots: impl IntoIterator<Item = (R, DictionaryReq)>, trait_def: D) -> Self {
         let mut walk = Self {
-            nodes: Vec::new(),
-            next: 0,
-            holder: 0,
+            nodes: IdVec::new(),
+            next: ParentNodeId::from_index(0),
+            holder: ParentNodeId::from_index(0),
             trait_def,
         };
         for (root, requirement) in roots {
@@ -620,12 +641,12 @@ impl<'t, D: Fn(TraitId) -> &'t Trait> ParentWalk<'t, D> {
     }
 
     /// All the nodes, once the walk has reached them.
-    pub(crate) fn into_all_nodes(mut self) -> Vec<ParentNode> {
+    pub(crate) fn into_all_nodes(mut self) -> IdVec<ParentNodeId, ParentNode<R>> {
         while self.next().is_some() {}
         self.nodes
     }
 
-    fn push(&mut self, requirement: DictionaryReq, reached: Reached) {
+    fn push(&mut self, requirement: DictionaryReq, reached: Reached<R>) {
         if !self
             .nodes
             .iter()
@@ -639,11 +660,11 @@ impl<'t, D: Fn(TraitId) -> &'t Trait> ParentWalk<'t, D> {
     }
 }
 
-impl<'t, D: Fn(TraitId) -> &'t Trait> Iterator for ParentWalk<'t, D> {
-    type Item = usize;
+impl<'t, R: Copy, D: Fn(TraitId) -> &'t Trait> Iterator for ParentWalk<'t, R, D> {
+    type Item = ParentNodeId;
 
-    fn next(&mut self) -> Option<usize> {
-        while self.next == self.nodes.len() {
+    fn next(&mut self) -> Option<ParentNodeId> {
+        while self.next == self.nodes.next_id() {
             let DictionaryReq::TraitImpl {
                 trait_id,
                 input_tys,
@@ -656,14 +677,15 @@ impl<'t, D: Fn(TraitId) -> &'t Trait> Iterator for ParentWalk<'t, D> {
             let slots =
                 (self.trait_def)(*trait_id).parent_slots(input_tys, output_tys, output_effs);
             let holder = self.holder;
-            self.holder += 1;
+            self.holder = ParentNodeId::from_index(holder.as_index() + 1);
             for (index, requirement) in slots.into_iter().enumerate() {
                 let index = TraitParentSlotIndex::from_index(index);
                 self.push(requirement, Reached::Slot { holder, index });
             }
         }
-        self.next += 1;
-        Some(self.next - 1)
+        let next = self.next;
+        self.next = ParentNodeId::from_index(next.as_index() + 1);
+        Some(next)
     }
 }
 
@@ -743,7 +765,7 @@ pub struct ModuleInstData {
 /// Shared context for dictionary and value-dispatch elaboration.
 pub struct DictElaborationCtx<'d, 'sr, 'sm> {
     pub(crate) evidence_plan: EvidencePlan,
-    pub(crate) planned_bindings: Vec<Option<EvidenceBindingId>>,
+    pub(crate) planned_bindings: IdVec<EvidenceNodeId, Option<EvidenceBindingId>>,
     /// The dictionaries for the current expression being elaborated.
     pub dicts: &'d ExtraParameters,
     /// The dictionaries for the current module, if compiling a module.
@@ -773,7 +795,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
     ) -> Self {
         let mut this = Self {
             evidence_plan: Default::default(),
-            planned_bindings: Vec::new(),
+            planned_bindings: IdVec::new(),
             dicts,
             module_inst_data,
             trait_solver,
@@ -789,7 +811,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
 
     pub(crate) fn set_evidence_plan(&mut self, mut plan: EvidencePlan) {
         plan.default_unquantified_effects(&self.retained_effect_vars);
-        self.planned_bindings = vec![None; plan.node_count()];
+        self.planned_bindings = IdVec::from(vec![None; plan.nodes.len()]);
         self.evidence_plan = plan;
     }
 
@@ -930,12 +952,12 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
         // The slots are walked once, and only if a parameter does not answer exactly.
         let mut slots = None;
         for same in [&exact as &dyn Fn(&[Type], &[Type]) -> bool, &erased] {
-            if let Some(index) = self.dicts.given_trait_impl_matching(trait_id, same) {
-                return Some(EvidenceBindingId::from_index(index));
+            if let Some(parameter) = self.dicts.given_trait_impl_matching(trait_id, same) {
+                return Some(EvidenceBindingId::of_parameter(parameter));
             }
             let nodes = slots.get_or_insert_with(|| self.parent_nodes());
             // The walk is breadth first: the first slot that holds it is on a shortest path.
-            let found = nodes.iter().position(|node| {
+            let found = nodes.position(|node| {
                 matches!((node.reached, &node.requirement), (
                     Reached::Slot { .. },
                     DictionaryReq::TraitImpl {
@@ -959,21 +981,27 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
     ///
     /// The slots are walked as contract reduction (`held_by_dictionaries`) walks them, so this
     /// finds every requirement that reduction leaves to them.
-    fn parent_nodes(&self) -> Vec<ParentNode> {
+    fn parent_nodes(&self) -> IdVec<ParentNodeId, ParentNode<ExtraParameterId>> {
         ParentWalk::new(
             self.dicts
                 .requirements
                 .iter()
                 .enumerate()
                 .filter(|(_, requirement)| matches!(requirement, DictionaryReq::TraitImpl { .. }))
-                .map(|(index, requirement)| (index, requirement.clone())),
+                .map(|(index, requirement)| {
+                    (ExtraParameterId::from_index(index), requirement.clone())
+                }),
             |id| self.trait_solver.trait_def(id),
         )
         .into_all_nodes()
     }
 
     /// Bind the path of parent slots from its parameter down to `nodes[found]`.
-    fn bind_parent_path(&mut self, nodes: &[ParentNode], found: usize) -> EvidenceBindingId {
+    fn bind_parent_path(
+        &mut self,
+        nodes: &IdVec<ParentNodeId, ParentNode<ExtraParameterId>>,
+        found: ParentNodeId,
+    ) -> EvidenceBindingId {
         let mut path = Vec::new();
         let mut node = found;
         let parameter = loop {
@@ -985,7 +1013,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
                 }
             }
         };
-        let mut binding = EvidenceBindingId::from_index(parameter);
+        let mut binding = EvidenceBindingId::of_parameter(parameter);
         for (node, index) in path.into_iter().rev() {
             binding = self.intern_evidence_binding(
                 nodes[node].requirement.clone(),

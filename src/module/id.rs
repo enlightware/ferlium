@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt, hash::Hash, mem::swap};
+use std::{fmt, hash::Hash, marker::PhantomData, mem::swap};
 
 #[doc(hidden)]
 pub use nonmax::NonMaxU32 as IdRepr;
@@ -191,6 +191,23 @@ mod tests {
     fn defined_id_types_reject_indices_larger_than_u32() {
         TestId::from_index(u32::MAX as usize + 1);
     }
+
+    #[test]
+    fn id_vecs_are_indexed_and_enumerated_by_their_ids() {
+        let mut values = IdVec::<TestId, &str>::new();
+        let first = values.push("a");
+        let second = values.push("b");
+        assert_eq!((first.as_index(), second.as_index()), (0, 1));
+        values[second] = "c";
+        assert_eq!(values[first], "a");
+        assert_eq!(values.next_id(), TestId::from_index(2));
+        assert_eq!(values.position(|value| *value == "c"), Some(second));
+        assert_eq!(
+            values.iter_enumerated().collect::<Vec<_>>(),
+            [(first, &"a"), (second, &"c")]
+        );
+        assert_eq!(values.ids().rev().collect::<Vec<_>>(), [second, first]);
+    }
 }
 
 /// A helper struct for collections indexed by an ID type, providing both vector storage and name-to-ID mapping.
@@ -328,5 +345,147 @@ impl<N: Clone + Eq + Hash, I: Id, T> NamedIndexed<N, I, T> {
 impl<N: Clone + Eq + Hash, I: Id, T> Default for NamedIndexed<N, I, T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A vector indexed by an id type: what it holds for each id, in the order of the ids.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdVec<I: Id, T> {
+    data: Vec<T>,
+    _id: PhantomData<fn(I) -> I>,
+}
+
+impl<I: Id, T> IdVec<I, T> {
+    pub fn new() -> Self {
+        Self::from(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Adds `value` at the next id, which it returns.
+    pub fn push(&mut self, value: T) -> I {
+        let id = I::from_index(self.data.len());
+        self.data.push(value);
+        id
+    }
+
+    pub fn get(&self, id: I) -> Option<&T> {
+        self.data.get(id.as_index())
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.data.last()
+    }
+
+    /// The values, for code that does not tell them by their ids.
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    /// The id of the first value that `predicate` accepts.
+    pub fn position(&self, predicate: impl FnMut(&T) -> bool) -> Option<I> {
+        self.data.iter().position(predicate).map(I::from_index)
+    }
+
+    /// The id that the next value pushed gets.
+    pub fn next_id(&self) -> I {
+        I::from_index(self.data.len())
+    }
+
+    /// The ids, in order.
+    pub fn ids(&self) -> impl DoubleEndedIterator<Item = I> + ExactSizeIterator + use<I, T> {
+        (0..self.data.len()).map(I::from_index)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.data.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.data.iter_mut()
+    }
+
+    /// The values with their ids, in order.
+    pub fn iter_enumerated(&self) -> impl DoubleEndedIterator<Item = (I, &T)> {
+        self.data
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (I::from_index(index), value))
+    }
+
+    /// The values, mutably, with their ids, in order.
+    pub fn iter_enumerated_mut(&mut self) -> impl DoubleEndedIterator<Item = (I, &mut T)> {
+        self.data
+            .iter_mut()
+            .enumerate()
+            .map(|(index, value)| (I::from_index(index), value))
+    }
+}
+
+impl<I: Id, T> Default for IdVec<I, T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<I: Id, T> From<Vec<T>> for IdVec<I, T> {
+    fn from(data: Vec<T>) -> Self {
+        Self {
+            data,
+            _id: PhantomData,
+        }
+    }
+}
+
+impl<I: Id, T> FromIterator<T> for IdVec<I, T> {
+    fn from_iter<It: IntoIterator<Item = T>>(iter: It) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl<I: Id, T> std::ops::Index<I> for IdVec<I, T> {
+    type Output = T;
+
+    fn index(&self, id: I) -> &T {
+        &self.data[id.as_index()]
+    }
+}
+
+impl<I: Id, T> std::ops::IndexMut<I> for IdVec<I, T> {
+    fn index_mut(&mut self, id: I) -> &mut T {
+        &mut self.data[id.as_index()]
+    }
+}
+
+impl<'a, I: Id, T> IntoIterator for &'a IdVec<I, T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.iter()
+    }
+}
+
+impl<'a, I: Id, T> IntoIterator for &'a mut IdVec<I, T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.iter_mut()
+    }
+}
+
+impl<I: Id, T> IntoIterator for IdVec<I, T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter()
     }
 }

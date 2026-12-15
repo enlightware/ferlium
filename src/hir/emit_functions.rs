@@ -23,10 +23,13 @@ use crate::{
         },
         lints::report_needless_returns_in_tail,
     },
+    define_id_type,
     format::FormatWith,
     hir::{
         self, NodeArena, StaticCalleeMetadata,
-        dictionary::{DictionaryReq, LateFunctionInstData, ModuleInstData, ParentWalk, Reached},
+        dictionary::{
+            DictionaryReq, LateFunctionInstData, ModuleInstData, ParentNodeId, ParentWalk, Reached,
+        },
         elaboration::elaborate_generated_functions,
         emit_hir::{
             ImplStubData, PendingModuleFunctions, PubTypeConstraintPtr,
@@ -50,7 +53,8 @@ use crate::{
         ModuleCheckpoint, ModuleEnv, ModuleFunction, ModuleFunctionSpans, PendingFunctionBody,
         PendingModuleFunction, ProjectionKey, QualifiedNameEnv, SubscriptId,
         SubscriptMemberFunctionKind, SubscriptMemberKind, SubscriptSignature, TraitId, Visibility,
-        WrittenWhereClause, YieldProvenance, id::Id,
+        WrittenWhereClause, YieldProvenance,
+        id::{Id, IdVec},
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -539,8 +543,8 @@ struct SharedSubscriptSignature {
     annotation_subst: InstSubst,
     explicit_root_tys: Vec<Type>,
     declaration: GroupFunctionDeclaration,
-    /// The index of the first body of the subscript among the functions of the group.
-    first: usize,
+    /// The first body of the subscript among the functions of the group.
+    first: GroupMemberId,
     /// The arguments and the result that the bodies are inferred against, when the group has its
     /// shapes.
     baseline: Option<(Vec<SubscriptArgType>, Type)>,
@@ -548,8 +552,8 @@ struct SharedSubscriptSignature {
 
 struct DivergingReturnDefaultingInputs<'ctx, I> {
     ast_functions: I,
-    local_fns: &'ctx [LocalFunctionId],
-    function_explicit_root_tys: &'ctx [Vec<Type>],
+    local_fns: &'ctx ByMember<LocalFunctionId>,
+    function_explicit_root_tys: &'ctx ByMember<Vec<Type>>,
     recursive_function_ids: &'ctx FxHashSet<FunctionId>,
     associated_lambdas: &'ctx FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     pending_functions: &'ctx mut PendingModuleFunctions,
@@ -598,8 +602,8 @@ fn unconstrained_diverging_returns<'func>(
     output: &Module,
     ty_inf: &mut UnifiedTypeInference,
     ast_functions: impl Iterator<Item = EmitFunctionInput<'func>>,
-    local_fns: &[LocalFunctionId],
-    function_explicit_root_tys: &[Vec<Type>],
+    local_fns: &ByMember<LocalFunctionId>,
+    function_explicit_root_tys: &ByMember<Vec<Type>>,
     recursive_function_ids: &FxHashSet<FunctionId>,
     pending_functions: &PendingModuleFunctions,
 ) -> Result<Vec<(LocalFunctionId, TypeVar)>, InternalCompilationError> {
@@ -884,8 +888,9 @@ fn held_by_dictionaries(
         .enumerate()
         .filter_map(|(index, requirement)| Some((index, requirement.trait_requirement()?)));
     let nodes = ParentWalk::new(roots, |id| env.trait_def(id)).into_all_nodes();
-    // A held requirement is reported where the written one that holds it is.
-    let mut roots = Vec::with_capacity(nodes.len());
+    // A held requirement is reported where the written one that holds it is: the root of each
+    // node.
+    let mut roots = IdVec::<ParentNodeId, _>::new();
     let mut held = Vec::new();
     for node in nodes {
         let root = match node.reached {
@@ -985,7 +990,7 @@ enum Emitted {
     /// The methods of a trait implementation, in the module, and what its impl is made of.
     TraitImpl(Box<EmitTraitOutput>),
     /// The shapes of the functions of a group; what the module got is to be undone.
-    Shapes(Vec<GroupContract>),
+    Shapes(ByMember<GroupContract>),
 }
 
 /// How [`emit_functions`] treats a group.
@@ -999,8 +1004,8 @@ pub(super) enum GroupMode<'a> {
     /// its functions having effects of its own. Then settle the contracts of the group over
     /// copies of that inference, and emit its functions in the slots reserved for them.
     Settle {
-        shapes: &'a [GroupContract],
-        slots: &'a [LocalFunctionId],
+        shapes: &'a ByMember<GroupContract>,
+        slots: &'a ByMember<LocalFunctionId>,
         /// Whether a function of the group is public.
         exported: bool,
     },
@@ -1096,9 +1101,22 @@ fn baseline_signature(
         .map(&mut BitmapInstantiationMapper::new(&subst))
 }
 
-/// A reference between two functions of a group: the index of the function whose body makes
-/// it, the index of the function it names, the type that function has there, and the site.
-type GroupReferenceIn = (usize, usize, FnType, Location);
+define_id_type!(
+    /// A function of a recursive group, in the order of the group.
+    GroupMemberId
+);
+
+/// What each function of a recursive group has.
+type ByMember<T> = IdVec<GroupMemberId, T>;
+
+define_id_type!(
+    /// A reference between two functions of a group, in the order the bodies make them.
+    GroupReferenceId
+);
+
+/// A reference between two functions of a group: the function whose body makes it, the function
+/// it names, the type that function has there, and the site.
+type GroupReferenceIn = (GroupMemberId, GroupMemberId, FnType, Location);
 
 /// The settling of the contracts of a group over one joint inference of its bodies.
 ///
@@ -1128,10 +1146,10 @@ struct Settlement {
     written_functions: Vec<LocalFunctionId>,
     warning_count: usize,
     /// The signature of each function in the baseline.
-    signatures: Vec<FnType>,
+    signatures: ByMember<FnType>,
     /// The requirements of each function in the baseline: those that its types reach, but for
     /// those that only other functions make.
-    own_requirements: Vec<Vec<PubTypeConstraint>>,
+    own_requirements: ByMember<Vec<PubTypeConstraint>>,
     /// The first type variable that the round in progress made.
     round_start: TypeVar,
     /// The types of the group that reduction made, as the type of `x.a` when a body reads
@@ -1143,37 +1161,37 @@ struct Settlement {
     /// starts: its own, and an instance of those of each function that it names. A function with
     /// a complete `where` clause has those that it publishes once the round reduced them, see
     /// [`Self::take_reduced`].
-    requirements: Vec<Vec<PubTypeConstraint>>,
+    requirements: ByMember<Vec<PubTypeConstraint>>,
     /// The rank of each of these requirements.
-    requirement_ranks: Vec<Vec<usize>>,
+    requirement_ranks: ByMember<Vec<usize>>,
     /// The contract of each function: the types and the requirements of the baseline, with the
     /// effects of a round. So a type that a round makes the same as another does not reach the
     /// next round.
-    contracts: Vec<GroupContract>,
-    references: Vec<GroupReferenceIn>,
+    contracts: ByMember<GroupContract>,
+    references: IdVec<GroupReferenceId, GroupReferenceIn>,
     /// The number of rounds that ended.
     rounds_done: usize,
     /// The number of rounds that may change a contract.
     round_bound: usize,
     /// The module before the round in progress.
     checkpoint: Option<ModuleCheckpoint>,
-    /// For each function, the index of the first body of its definition: itself, but for a body
-    /// of a subscript after the first. The bodies of a subscript are one definition: they have
+    /// For each function, the first body of its definition: itself, but for a body of a
+    /// subscript after the first. The bodies of a subscript are one definition: they have
     /// one signature and one set of requirements, those of the first body, which gets the
     /// instances for the references that any of them makes; each has the effect that it
     /// performs.
-    units: Vec<usize>,
+    units: ByMember<GroupMemberId>,
     /// For the first body of each definition, the error for which the round in progress leaves
     /// the definition out: it gets no instance of a contract, and what follows from the effects
     /// of the round is not drawn for it.
-    left_out: Vec<Option<InternalCompilationError>>,
+    left_out: ByMember<Option<InternalCompilationError>>,
     /// For each function, its name, its written type generics and their types.
-    written_types: Vec<(ast::UstrSpan, Vec<ast::UstrSpan>, Vec<Type>)>,
+    written_types: ByMember<(ast::UstrSpan, Vec<ast::UstrSpan>, Vec<Type>)>,
     /// For each function, what names its generics give.
-    generics: Vec<FunctionGenerics>,
+    generics: ByMember<FunctionGenerics>,
     /// For each reference, the effect that the round in progress gave to each effect variable
     /// of the contract of the function that it names.
-    reference_effects: Vec<EffectsInstSubst>,
+    reference_effects: IdVec<GroupReferenceId, EffectsInstSubst>,
     /// The number of trait applications that the baseline answered other than by a given.
     answered_applications: usize,
     /// For each requirement of the contracts of the round in progress, effects left out, the
@@ -1219,7 +1237,7 @@ impl Settlement {
         output: &mut Module,
         others: &Modules,
         warnings: &mut Vec<CompilationWarning>,
-        functions: &[LocalFunctionId],
+        functions: &ByMember<LocalFunctionId>,
         solver_arena: &mut NodeArena,
     ) -> Result<bool, InternalCompilationError> {
         if let Some(checkpoint) = self.checkpoint.take() {
@@ -1236,7 +1254,8 @@ impl Settlement {
             .iter()
             .map(|requirements| vec![0; requirements.len()])
             .collect();
-        self.reference_effects = vec![EffectsInstSubst::default(); self.references.len()];
+        self.reference_effects =
+            IdVec::from(vec![EffectsInstSubst::default(); self.references.len()]);
         self.alike.clear();
         for contract in &self.contracts {
             for requirement in &contract.scheme.constraints {
@@ -1246,10 +1265,11 @@ impl Settlement {
                     .or_default() += 1;
             }
         }
-        let last = (0..functions.len())
+        let last = functions
+            .ids()
             .rev()
             .find(|index| self.units[*index] == *index && !self.is_left_out(*index));
-        for (index, function) in functions.iter().enumerate() {
+        for (index, function) in functions.iter_enumerated() {
             if self.units[index] != index || self.is_left_out(index) {
                 continue;
             }
@@ -1279,7 +1299,7 @@ impl Settlement {
                 return Ok(false);
             }
         }
-        for (index, unit) in self.units.iter().enumerate() {
+        for (index, unit) in self.units.iter_enumerated() {
             if *unit != index {
                 self.requirements[index] = self.requirements[*unit].clone();
                 self.requirement_ranks[index] = self.requirement_ranks[*unit].clone();
@@ -1295,7 +1315,7 @@ impl Settlement {
     /// Each takes the least rank of those that it was reduced from.
     fn take_reduced(
         &mut self,
-        index: usize,
+        index: GroupMemberId,
         reduced: &[(PubTypeConstraint, Vec<PubTypeConstraint>)],
         ty_inf: &mut UnifiedTypeInference,
     ) -> Result<(), InternalCompilationError> {
@@ -1405,13 +1425,13 @@ impl Settlement {
     fn function_of_error(
         &self,
         error: &InternalCompilationError,
-        functions: &[LocalFunctionId],
+        functions: &ByMember<LocalFunctionId>,
         pending_functions: &PendingModuleFunctions,
-    ) -> Option<usize> {
+    ) -> Option<GroupMemberId> {
         let CompilationErrorImpl::InvalidEffectInclusion { source_span, .. } = &**error else {
             return None;
         };
-        functions.iter().enumerate().find_map(|(index, function)| {
+        functions.iter_enumerated().find_map(|(index, function)| {
             let unit = self.units[index];
             let spans = pending_functions.get(function)?.spans.as_ref()?;
             (!self.is_left_out(unit) && spans.span.contains(*source_span)).then_some(unit)
@@ -1420,7 +1440,7 @@ impl Settlement {
 
     /// Whether the round in progress leaves out the definition that the function at `index`
     /// is a body of.
-    fn is_left_out(&self, index: usize) -> bool {
+    fn is_left_out(&self, index: GroupMemberId) -> bool {
         self.left_out[self.units[index]].is_some()
     }
 
@@ -1428,7 +1448,7 @@ impl Settlement {
     /// progress, for `error`.
     fn leave_out(
         &mut self,
-        index: usize,
+        index: GroupMemberId,
         error: InternalCompilationError,
         ty_inf: &mut UnifiedTypeInference,
     ) {
@@ -1439,7 +1459,7 @@ impl Settlement {
     /// the inference of the round in progress, which a later round does not keep.
     fn name_error(
         &self,
-        index: usize,
+        index: GroupMemberId,
         error: InternalCompilationError,
         ty_inf: &mut UnifiedTypeInference,
     ) -> InternalCompilationError {
@@ -1451,7 +1471,7 @@ impl Settlement {
     #[allow(clippy::too_many_arguments)]
     fn give_instances(
         &mut self,
-        index: usize,
+        index: GroupMemberId,
         function: LocalFunctionId,
         ty_inf: &mut UnifiedTypeInference,
         pending_functions: &mut PendingModuleFunctions,
@@ -1459,7 +1479,7 @@ impl Settlement {
         others: &Modules,
         solver_arena: &mut NodeArena,
     ) -> Result<(), InternalCompilationError> {
-        for (reference, (owner, callee, fn_ty, span)) in self.references.iter().enumerate() {
+        for (reference, (owner, callee, fn_ty, span)) in self.references.iter_enumerated() {
             if self.units[*owner] != index {
                 continue;
             }
@@ -1530,12 +1550,12 @@ impl Settlement {
     /// elaboration then fails.
     fn recorded_reference_effects(
         &self,
-        numbered: &[Vec<EffectVar>],
-        normalized: &[EffectsInstSubst],
-        quantifier_counts: &[usize],
+        numbered: &ByMember<Vec<EffectVar>>,
+        normalized: &ByMember<EffectsInstSubst>,
+        quantifier_counts: &ByMember<usize>,
         ty_inf: &mut UnifiedTypeInference,
-    ) -> Vec<FxHashMap<Location, Vec<EffType>>> {
-        let mut recorded = vec![FxHashMap::default(); numbered.len()];
+    ) -> ByMember<FxHashMap<Location, Vec<EffType>>> {
+        let mut recorded = IdVec::from(vec![FxHashMap::default(); numbered.len()]);
         let mut ambiguous = FxHashSet::default();
         for ((owner, callee, _, span), given) in self.references.iter().zip(&self.reference_effects)
         {
@@ -1628,18 +1648,18 @@ impl Settlement {
     fn end_round(
         &mut self,
         ty_inf: &mut UnifiedTypeInference,
-        written_effects: &[Vec<EffectVar>],
+        written_effects: &ByMember<Vec<EffectVar>>,
         first: ast::UstrSpan,
-        mut errors: Vec<Option<InternalCompilationError>>,
-    ) -> Result<Option<Vec<Vec<EffectVar>>>, InternalCompilationError> {
+        mut errors: ByMember<Option<InternalCompilationError>>,
+    ) -> Result<Option<ByMember<Vec<EffectVar>>>, InternalCompilationError> {
         for (error, left_out) in errors.iter_mut().zip(&mut self.left_out) {
             if let Some(left_out) = left_out.take() {
                 *error = Some(left_out);
             }
         }
-        let mut next = Vec::new();
-        let mut numbered = Vec::new();
-        for (index, written_effects) in written_effects.iter().enumerate() {
+        let mut next = IdVec::new();
+        let mut numbered = IdVec::new();
+        for (index, written_effects) in written_effects.iter_enumerated() {
             let (contract, effects) = round_contract(
                 &self.signatures[index],
                 &self.requirements[index],
@@ -1686,7 +1706,7 @@ impl Settlement {
     /// also make such effects one.
     fn does_not_settle(
         &self,
-        next: &[GroupContract],
+        next: &ByMember<GroupContract>,
         first: ast::UstrSpan,
         ty_inf: &mut UnifiedTypeInference,
     ) -> InternalCompilationError {
@@ -1740,23 +1760,23 @@ impl Settlement {
 /// this can determine types: the requirements that name something private are replaced, in the
 /// inference too, by the public ones that give their evidence, and the bodies record how.
 ///
-/// `units` has, for each function, the index of the first body of its definition, whose
+/// `units` has, for each function, the first body of its definition, whose
 /// requirements are those of all its bodies.
 #[allow(clippy::too_many_arguments)]
 fn baseline_requirements<'a>(
     output: &mut Module,
     others: &Modules,
     inputs: impl Iterator<Item = EmitFunctionInput<'a>>,
-    functions: &[LocalFunctionId],
-    units: &[usize],
-    written_roots: &[Vec<Type>],
-    written_leaves: &[Option<Vec<PubTypeConstraint>>],
+    functions: &ByMember<LocalFunctionId>,
+    units: &ByMember<GroupMemberId>,
+    written_roots: &ByMember<Vec<Type>>,
+    written_leaves: &ByMember<Option<Vec<PubTypeConstraint>>>,
     exported: bool,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     ty_inf: &mut UnifiedTypeInference,
     solver_arena: &mut NodeArena,
-) -> Result<(Vec<FnType>, Vec<Vec<PubTypeConstraint>>), InternalCompilationError> {
+) -> Result<(ByMember<FnType>, ByMember<Vec<PubTypeConstraint>>), InternalCompilationError> {
     let signatures = |output: &Module, ty_inf: &mut UnifiedTypeInference| {
         functions
             .iter()
@@ -1764,10 +1784,10 @@ fn baseline_requirements<'a>(
                 let ty = &output.functions[id.as_index()].definition.ty_scheme.ty;
                 ty_inf.substitute_in_fn_type(ty)
             })
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<IdVec<_, _>, _>>()
     };
     ty_inf.normalize_remaining_constraints()?;
-    let mut own_requirements = Vec::new();
+    let mut own_requirements = IdVec::new();
     for ((unit, signature), roots) in units
         .iter()
         .zip(signatures(output, ty_inf)?)
@@ -1793,13 +1813,12 @@ fn baseline_requirements<'a>(
 
     // The requirements that were replaced, and for each function those that replace them.
     let mut replaced = FxHashSet::default();
-    let mut added = vec![Vec::new(); functions.len()];
-    for (index, ((((input, id), roots), requirements), added)) in inputs
-        .zip(functions)
+    let mut added = IdVec::<GroupMemberId, _>::from(vec![Vec::new(); functions.len()]);
+    for ((((input, (index, id)), roots), requirements), added) in inputs
+        .zip(functions.iter_enumerated())
         .zip(written_roots)
         .zip(&mut own_requirements)
         .zip(&mut added)
-        .enumerate()
     {
         // A function with a complete clause solves its requirements itself when it is published.
         if units[index] != index || written_leaves[index].is_some() {
@@ -1847,7 +1866,7 @@ fn baseline_requirements<'a>(
         );
         *requirements = reduced;
     }
-    for (index, unit) in units.iter().enumerate() {
+    for (index, unit) in units.iter_enumerated() {
         if *unit == index {
             continue;
         }
@@ -1870,7 +1889,7 @@ fn baseline_requirements<'a>(
             .collect();
         ty_inf.replace_remaining_constraints(kept);
         // A function with a complete clause keeps what another function replaced, as its own.
-        for ((index, id), added) in functions.iter().enumerate().zip(&mut added) {
+        for ((index, id), added) in functions.iter_enumerated().zip(&mut added) {
             if written_leaves[index].is_some() && units[index] == index {
                 added.extend(
                     own_requirements[index]
@@ -2190,12 +2209,12 @@ fn distinct_written_type_vars(
 
 /// The shapes of the functions of a group, from the types that its joint inference found.
 fn group_shapes(
-    fn_tys: &[FnType],
-    declarations: &[GroupFunctionDeclaration],
-    written_type_roots: &[Vec<Type>],
+    fn_tys: &ByMember<FnType>,
+    declarations: &ByMember<GroupFunctionDeclaration>,
+    written_type_roots: &ByMember<Vec<Type>>,
     ty_inf: &mut UnifiedTypeInference,
-) -> Result<Vec<GroupContract>, InternalCompilationError> {
-    let mut shapes = Vec::new();
+) -> Result<ByMember<GroupContract>, InternalCompilationError> {
+    let mut shapes = IdVec::new();
     for ((fn_ty, declaration), roots) in fn_tys.iter().zip(declarations).zip(written_type_roots) {
         let resolved_roots = ty_inf.substitute_in_types(roots)?;
         let written_types =
@@ -2221,12 +2240,12 @@ fn discovered_shapes<'func>(
     output: &Module,
     ty_inf: &mut UnifiedTypeInference,
     ast_functions: impl Iterator<Item = EmitFunctionInput<'func>>,
-    local_fns: &[LocalFunctionId],
-    function_explicit_root_tys: &[Vec<Type>],
+    local_fns: &ByMember<LocalFunctionId>,
+    function_explicit_root_tys: &ByMember<Vec<Type>>,
     recursive_function_ids: &FxHashSet<FunctionId>,
     pending_functions: &PendingModuleFunctions,
-    group_declarations: &[GroupFunctionDeclaration],
-) -> Result<Vec<GroupContract>, InternalCompilationError> {
+    group_declarations: &ByMember<GroupFunctionDeclaration>,
+) -> Result<ByMember<GroupContract>, InternalCompilationError> {
     // A return that only diverges becomes `never` here, where the whole group is seen: a body
     // inferred alone must keep the types of its shape.
     for (id, ret_var) in unconstrained_diverging_returns(
@@ -2253,7 +2272,7 @@ fn discovered_shapes<'func>(
                 .ty
                 .clone()
         })
-        .collect::<Vec<_>>();
+        .collect::<IdVec<_, _>>();
     group_shapes(
         &fn_tys,
         group_declarations,
@@ -2484,7 +2503,7 @@ where
     };
 
     // Each function has its slot before the bodies are inferred against the shapes.
-    let mut ids = Vec::new();
+    let mut ids = IdVec::new();
     let bottoms = shapes.iter().map(GroupContract::bottom).collect::<Vec<_>>();
     for (input, contract) in ast_functions().zip(&bottoms) {
         let function = input.function;
@@ -2537,7 +2556,7 @@ where
 ///
 /// A group whose contracts do not settle within the bound is refused. Its requirements can keep
 /// growing, when an output of a requirement is an input of the one that the next round adds.
-fn max_refinement_rounds(shapes: &[GroupContract]) -> usize {
+fn max_refinement_rounds(shapes: &ByMember<GroupContract>) -> usize {
     const PRIMITIVE_EFFECTS: usize = 3;
     const WAYS_TO_WEAKEN_A_ROW: usize = PRIMITIVE_EFFECTS + 2;
     let changes = shapes
@@ -2731,30 +2750,30 @@ where
 
 /// The functions of a group and what their declarations give, in the order of the group.
 struct GroupDeclarations {
-    local_fns: Vec<LocalFunctionId>,
-    /// For each function, the index of the first body of its definition: itself, but for a body
-    /// of a subscript after the first.
-    units: Vec<usize>,
+    local_fns: ByMember<LocalFunctionId>,
+    /// For each function, the first body of its definition: itself, but for a body of a
+    /// subscript after the first.
+    units: ByMember<GroupMemberId>,
     /// The function that the requirements of each body are of.
-    owners: Vec<LocalFunctionId>,
+    owners: ByMember<LocalFunctionId>,
     /// What the annotations of each function make of its generics.
-    function_annotation_substs: Vec<InstSubst>,
+    function_annotation_substs: ByMember<InstSubst>,
     /// The signature that its trait declares for a default method.
-    declared_signatures: Vec<Option<TypeScheme<FnType>>>,
+    declared_signatures: ByMember<Option<TypeScheme<FnType>>>,
     /// For each function with a complete `where` clause, what the clause gives.
-    complete_clauses: Vec<Option<CompleteClause>>,
-    function_explicit_root_tys: Vec<Vec<Type>>,
+    complete_clauses: ByMember<Option<CompleteClause>>,
+    function_explicit_root_tys: ByMember<Vec<Type>>,
     /// The variable of each written effect generic of each function.
-    function_written_effects: Vec<Vec<EffectVar>>,
-    function_attrs: Vec<FunctionAttributes>,
-    function_kinds: Vec<EmitFunctionKind>,
-    group_declarations: Vec<GroupFunctionDeclaration>,
+    function_written_effects: ByMember<Vec<EffectVar>>,
+    function_attrs: ByMember<FunctionAttributes>,
+    function_kinds: ByMember<EmitFunctionKind>,
+    group_declarations: ByMember<GroupFunctionDeclaration>,
     /// The group's instance of each type variable of its shapes.
     group_instance: FxHashMap<TypeVar, Type>,
     /// When the bodies of a group are inferred against their shapes: the signature of each
     /// body, and the scheme through which the bodies name each function.
-    body_tys: Vec<FnType>,
-    reference_schemes: Vec<TypeScheme<FnType>>,
+    body_tys: ByMember<FnType>,
+    reference_schemes: ByMember<TypeScheme<FnType>>,
 }
 
 /// The bodies of a group once inferred.
@@ -2762,8 +2781,8 @@ struct GroupBodies {
     pending_functions: PendingModuleFunctions,
     /// The functions emitted for the closures of each function.
     associated_lambdas: FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
-    /// The references between the functions of the group, by the indices of these functions.
-    group_references: Vec<GroupReferenceIn>,
+    /// The references between the functions of the group.
+    group_references: IdVec<GroupReferenceId, GroupReferenceIn>,
     recursive_function_ids: FxHashSet<FunctionId>,
 }
 
@@ -3127,29 +3146,29 @@ where
         )),
         _ => None,
     };
-    let mut group_declarations = Vec::new();
-    let mut body_tys: Vec<FnType> = Vec::new();
+    let mut group_declarations = IdVec::new();
+    let mut body_tys: ByMember<FnType> = IdVec::new();
     // When the bodies of a group are inferred jointly against their shapes: the group's
     // instance of the type variables of the shapes, and the scheme through which each function
     // is named.
     let mut group_instance: FxHashMap<TypeVar, Type> = FxHashMap::default();
-    let mut reference_schemes: Vec<TypeScheme<FnType>> = Vec::new();
+    let mut reference_schemes: ByMember<TypeScheme<FnType>> = IdVec::new();
     // Populate the function table
-    let mut local_fns = Vec::new();
-    let mut function_annotation_substs = Vec::new();
-    let mut declared_signatures = Vec::new();
-    let mut complete_clauses: Vec<Option<CompleteClause>> = Vec::new();
-    let mut function_explicit_root_tys = Vec::new();
+    let mut local_fns = IdVec::new();
+    let mut function_annotation_substs = IdVec::new();
+    let mut declared_signatures = IdVec::new();
+    let mut complete_clauses: ByMember<Option<CompleteClause>> = IdVec::new();
+    let mut function_explicit_root_tys = IdVec::new();
     // The variable of each written effect generic of each function.
-    let mut function_written_effects: Vec<Vec<EffectVar>> = Vec::new();
-    let mut function_attrs = Vec::new();
-    let mut function_kinds = Vec::new();
+    let mut function_written_effects: ByMember<Vec<EffectVar>> = IdVec::new();
+    let mut function_attrs = IdVec::new();
+    let mut function_kinds = IdVec::new();
     let mut subscript_signatures: FxHashMap<LocalSubscriptId, SharedSubscriptSignature> =
         FxHashMap::default();
     let mut subscript_attachments: Vec<Vec<SubscriptMemberAttachment>> = Vec::new();
-    // For each function, the index of the first body of its definition: itself, but for a body
-    // of a subscript after the first.
-    let mut units: Vec<usize> = Vec::new();
+    // For each function, the first body of its definition: itself, but for a body of a
+    // subscript after the first.
+    let mut units: ByMember<GroupMemberId> = IdVec::new();
     for input in ast_functions() {
         let ast::ModuleFunction {
             visibility,
@@ -3203,7 +3222,7 @@ where
             _ => None,
         };
         // The bodies of a subscript are one definition: what they require is of the first.
-        let unit = cached_subscript_signature.map_or(local_fns.len(), |shared| shared.first);
+        let unit = cached_subscript_signature.map_or(local_fns.next_id(), |shared| shared.first);
         let mut annotation_subst = cached_subscript_signature
             .map(|shared| shared.annotation_subst.clone())
             .unwrap_or_else(|| impl_annotation_subst.cloned().unwrap_or_default());
@@ -3280,7 +3299,7 @@ where
                         .last()
                         .expect("the first body of a subscript has its declaration")
                         .clone(),
-                    first: local_fns.len(),
+                    first: local_fns.next_id(),
                     baseline: None,
                 }
             });
@@ -3320,7 +3339,9 @@ where
                 None
             }
             // The bodies of a subscript share the requirements of the first.
-            WhereClauseKind::Complete if unit != local_fns.len() => complete_clauses[unit].clone(),
+            WhereClauseKind::Complete if unit != local_fns.next_id() => {
+                complete_clauses[unit].clone()
+            }
             // A given is seen by every body of the inference, so in a group of several
             // functions, the implied requirements are published.
             WhereClauseKind::Complete => Some(CompleteClause::declare(
@@ -3364,7 +3385,7 @@ where
         );
         if let GroupMode::Settle { shapes, .. } = mode {
             // The shape gives the types, and the places of the effects to infer.
-            let shape = &shapes[local_fns.len()];
+            let shape = &shapes[local_fns.next_id()];
             let mut baseline = || {
                 let signature = baseline_signature(
                     shape,
@@ -3508,7 +3529,7 @@ where
         .with_result_convention(return_convention);
         let descr = ModuleFunction::placeholder(definition, Some(spans));
         let id = if let GroupMode::Settle { slots, .. } = mode {
-            let id = slots[local_fns.len()];
+            let id = slots[local_fns.next_id()];
             output.functions[id.as_index()] = descr;
             id
         } else if let Some(placeholder_ids) = trait_ctx
@@ -3551,7 +3572,7 @@ where
     let owners = units
         .iter()
         .map(|unit| local_fns[*unit])
-        .collect::<Vec<_>>();
+        .collect::<IdVec<_, _>>();
 
     if let GroupMode::Settle { shapes, .. } = mode {
         // Every reference to a function of the group has the group's instance of its types.
@@ -3602,7 +3623,6 @@ where
                 .collect::<Vec<_>>();
             subscript.set_shaped_signature(args, ret, |function| {
                 let index = local_fns
-                    .iter()
                     .position(|id| *id == function)
                     .expect("the bodies of a subscript are of one group");
                 body_tys[index].effects.clone()
@@ -3663,7 +3683,7 @@ where
     } = declarations;
     // The references that each body makes to the functions of the group, as a range of those
     // of the inference.
-    let mut body_references = Vec::new();
+    let mut body_references = IdVec::new();
     // Associated lambdas for functions emitted while lowering closure expressions.
     let mut associated_lambdas: FxHashMap<LocalFunctionId, Vec<LocalFunctionId>> =
         FxHashMap::default();
@@ -3679,12 +3699,11 @@ where
         .collect::<FxHashSet<_>>();
 
     // Second pass, infer types and emit function bodies.
-    for (function_index, ((((input, id), annotation_subst), attrs), kind)) in ast_functions()
-        .zip(local_fns.iter())
+    for ((((input, (function_index, id)), annotation_subst), attrs), kind) in ast_functions()
+        .zip(local_fns.iter_enumerated())
         .zip(function_annotation_substs.iter())
         .zip(function_attrs.iter())
         .zip(function_kinds.iter().copied())
-        .enumerate()
     {
         let constraint_scope = ty_inf.constraint_scope_start();
         let first_reference = ty_inf.group_references().len();
@@ -3900,22 +3919,19 @@ where
         ty_inf.own_constraints_since(constraint_scope, owners[function_index]);
         body_references.push(first_reference..ty_inf.group_references().len());
     }
-    // The references between the functions of the group, by the indices of these functions.
+    // The references between the functions of the group.
     let group_references = body_references
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .flat_map(|(owner, references)| {
             ty_inf.group_references()[references.clone()]
                 .iter()
                 .map(move |reference| (owner, reference))
         })
         .filter_map(|(owner, reference)| {
-            let callee = local_fns
-                .iter()
-                .position(|id| reference.function.function == *id)?;
+            let callee = local_fns.position(|id| reference.function.function == *id)?;
             Some((owner, callee, reference.fn_ty.clone(), reference.span))
         })
-        .collect::<Vec<GroupReferenceIn>>();
+        .collect::<IdVec<GroupReferenceId, GroupReferenceIn>>();
     // From here on, each function is its body's rigid instance, as in ordinary emission.
     for (id, ty) in local_fns.iter().zip(body_tys) {
         output.functions[id.as_index()].definition.ty_scheme =
@@ -4162,7 +4178,11 @@ where
         }
         default_unconstrained_types_to_never(
             ty_inf,
-            function_bodies(&local_fns, &associated_lambdas, &pending_functions),
+            function_bodies(
+                local_fns.as_slice(),
+                &associated_lambdas,
+                &pending_functions,
+            ),
             protected,
             ModuleEnv::new(output, others),
         )?;
@@ -4310,17 +4330,17 @@ where
     record_field_uses(
         &mut pending_functions,
         &associated_lambdas,
-        &local_fns,
+        local_fns.as_slice(),
         ty_inf,
     );
     substitute_and_canonicalize_functions(
         output,
         &mut pending_functions,
         &associated_lambdas,
-        &local_fns,
+        local_fns.as_slice(),
         ty_inf,
     )?;
-    check_declared_effects_not_combined(output, &associated_lambdas, &local_fns, ty_inf)?;
+    check_declared_effects_not_combined(output, &associated_lambdas, local_fns.as_slice(), ty_inf)?;
 
     // Resolve input and output types and output effects.
     ty_inf.substitute_in_types_in_place(&mut trait_output.input_tys)?;
@@ -4371,7 +4391,7 @@ where
     }
 
     // Store the functions in the trait output.
-    trait_output.functions = local_fns.clone();
+    trait_output.functions = local_fns.as_slice().to_vec();
 
     // Compute quantifiers from input types and constraints.
     let mut head_tys = trait_output.input_tys.clone();
@@ -4632,7 +4652,7 @@ where
         )?;
     }
 
-    refresh_debug_info_for_functions(output, &associated_lambdas, &local_fns);
+    refresh_debug_info_for_functions(output, &associated_lambdas, local_fns.as_slice());
     for (input, id) in ast_functions().zip(&local_fns) {
         if input.forward_default.is_some() {
             output.functions[id.as_index()].spans = None;
@@ -4714,14 +4734,18 @@ where
     }
     default_unconstrained_types_to_never(
         ty_inf,
-        function_bodies(local_fns, &associated_lambdas, &pending_functions),
+        function_bodies(
+            local_fns.as_slice(),
+            &associated_lambdas,
+            &pending_functions,
+        ),
         protected,
         ModuleEnv::new(output, others),
     )?;
 
     // A field that inference found to be a subscript of the group is a reference to its bodies.
     for (owner, reference) in ty_inf.take_field_references() {
-        let index = |function: LocalFunctionId| local_fns.iter().position(|id| *id == function);
+        let index = |function: LocalFunctionId| local_fns.position(|id| *id == function);
         let (Some(owner), Some(callee)) =
             (owner.and_then(index), index(reference.function.function))
         else {
@@ -4759,11 +4783,11 @@ where
                 bottom.scheme.ty_quantifiers = Vec::new();
                 Ok(bottom)
             })
-            .collect::<Result<Vec<_>, InternalCompilationError>>()?;
+            .collect::<Result<IdVec<_, _>, InternalCompilationError>>()?;
         let written_leaves = complete_clauses
             .iter()
             .map(|complete| complete.as_ref().map(|complete| complete.leaves.clone()))
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let (signatures, own_requirements) = baseline_requirements(
             output,
             others,
@@ -4783,8 +4807,8 @@ where
             reduced_types: FxHashMap::default(),
             signatures,
             own_requirements,
-            requirements: Vec::new(),
-            requirement_ranks: Vec::new(),
+            requirements: IdVec::new(),
+            requirement_ranks: IdVec::new(),
             baseline: ty_inf.clone(),
             pending_functions: pending_functions.clone(),
             written_functions: local_fns
@@ -4814,7 +4838,7 @@ where
                         .collect(),
                 })
                 .collect(),
-            reference_effects: Vec::new(),
+            reference_effects: IdVec::new(),
             answered_applications: ty_inf.answered_applications(),
             alike: FxHashMap::default(),
         })
@@ -4891,7 +4915,7 @@ where
                     let scheme = &output.functions[id.as_index()].definition.ty_scheme;
                     scheme.eff_quantifiers.len()
                 })
-                .collect::<Vec<_>>();
+                .collect::<IdVec<_, _>>();
             settlement.recorded_reference_effects(
                 &function_leading_effects,
                 &function_effect_substs,
@@ -4899,7 +4923,7 @@ where
                 ty_inf,
             )
         }
-        None => vec![FxHashMap::default(); local_fns.len()],
+        None => IdVec::from(vec![FxHashMap::default(); local_fns.len()]),
     };
     elaborate_functions(
         output,
@@ -4925,9 +4949,9 @@ fn determine_function_types(
     output: &mut Module,
     solver_arena: &mut NodeArena,
     others: &Modules,
-    local_fns: &[LocalFunctionId],
-    owners: &[LocalFunctionId],
-    function_explicit_root_tys: &[Vec<Type>],
+    local_fns: &ByMember<LocalFunctionId>,
+    owners: &ByMember<LocalFunctionId>,
+    function_explicit_root_tys: &ByMember<Vec<Type>>,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     ty_inf: &mut UnifiedTypeInference,
@@ -5076,7 +5100,7 @@ fn find_effects_and_publish<'a, F, I>(
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
     recursive_function_ids: &FxHashSet<FunctionId>,
     ty_inf: &mut UnifiedTypeInference,
-) -> Result<Option<Vec<Option<InternalCompilationError>>>, InternalCompilationError>
+) -> Result<Option<ByMember<Option<InternalCompilationError>>>, InternalCompilationError>
 where
     I: Iterator<Item = EmitFunctionInput<'a>>,
     F: Fn() -> I,
@@ -5106,19 +5130,19 @@ where
     // judged: they are as its signature has them.
     let mut observable = FxHashSet::default();
     if let Some(settlement) = &*settlement {
-        for (index, written) in function_written_effects.iter().enumerate() {
+        for (index, written) in function_written_effects.iter_enumerated() {
             if settlement.is_left_out(index) {
                 observable.extend(written.iter().copied());
             }
         }
     }
-    if let Err(error) = minimize_body_effects(output, local_fns, observable, ty_inf) {
+    if let Err(error) = minimize_body_effects(output, local_fns.as_slice(), observable, ty_inf) {
         // A written effect generic that no requirement determines in this round may be
         // determined by one that a later contract brings: its function is left out.
         let function = match &*error {
-            CompilationErrorImpl::AmbiguousEffectGeneric { span, .. } => {
-                ast_functions().position(|input| input.function.span.contains(*span))
-            }
+            CompilationErrorImpl::AmbiguousEffectGeneric { span, .. } => ast_functions()
+                .position(|input| input.function.span.contains(*span))
+                .map(GroupMemberId::from_index),
             _ => None,
         };
         match (&mut *settlement, function) {
@@ -5140,9 +5164,9 @@ where
     // still look pure can make two applications one that later rounds keep apart. So
     // what follows from them is checked function by function, and a function for which
     // it fails keeps its contract for this round, see [`Settlement::end_round`].
-    let mut round_errors: Vec<Option<InternalCompilationError>> =
+    let mut round_errors: ByMember<Option<InternalCompilationError>> =
         local_fns.iter().map(|_| None).collect();
-    let is_left_out = |settlement: &Option<Settlement>, index: usize| {
+    let is_left_out = |settlement: &Option<Settlement>, index: GroupMemberId| {
         settlement
             .as_ref()
             .is_some_and(|settlement| settlement.is_left_out(index))
@@ -5158,7 +5182,8 @@ where
             // or for which this changes a type of the group, is left out, and the round
             // starts again: the group has one instance of its types, so the other functions
             // would fail with it.
-            let kept = (0..owners.len())
+            let kept = owners
+                .ids()
                 .filter(|index| !settlement.is_left_out(*index))
                 .collect::<Vec<_>>();
             let mut applications = requirements(ty_inf)?
@@ -5199,15 +5224,20 @@ where
     }
 
     // Substitute everything using ty_inf (single pass, includes all defaults).
-    record_field_uses(pending_functions, associated_lambdas, local_fns, ty_inf);
+    record_field_uses(
+        pending_functions,
+        associated_lambdas,
+        local_fns.as_slice(),
+        ty_inf,
+    );
     substitute_and_canonicalize_functions(
         output,
         pending_functions,
         associated_lambdas,
-        local_fns,
+        local_fns.as_slice(),
         ty_inf,
     )?;
-    for (index, (id, round_error)) in local_fns.iter().zip(&mut round_errors).enumerate() {
+    for ((index, id), round_error) in local_fns.iter_enumerated().zip(&mut round_errors) {
         if is_left_out(&*settlement, index) {
             continue;
         }
@@ -5291,14 +5321,13 @@ where
         .collect::<FxHashSet<_>>();
     // For each function: filter constraints, check unbounds, finalize type scheme.
     let mut used_constraints: FxHashSet<PubTypeConstraintPtr> = FxHashSet::default();
-    for (index, (((((input, id), explicit_root_tys), declared), of_others), round_error)) in
+    for (((((input, (index, id)), explicit_root_tys), declared), of_others), round_error) in
         ast_functions()
-            .zip(local_fns.iter())
+            .zip(local_fns.iter_enumerated())
             .zip(function_explicit_root_tys.iter())
             .zip(declared_signatures)
             .zip(&requirements_of_others)
             .zip(&mut round_errors)
-            .enumerate()
     {
         if round_error.is_some() || is_left_out(&*settlement, index) {
             continue;
@@ -5488,7 +5517,12 @@ where
         }
     }
 
-    default_output_effects_in_functions(output, pending_functions, associated_lambdas, local_fns);
+    default_output_effects_in_functions(
+        output,
+        pending_functions,
+        associated_lambdas,
+        local_fns.as_slice(),
+    );
 
     // Safety check: make sure that there are no unused constraints.
     let module_env = ModuleEnv::new(output, others);
@@ -5502,7 +5536,9 @@ where
         .collect::<Vec<_>>();
     // A function that failed in this round did not take its requirements.
     let all_published = round_errors.iter().all(Option::is_none)
-        && (0..local_fns.len()).all(|index| !is_left_out(&*settlement, index));
+        && local_fns
+            .ids()
+            .all(|index| !is_left_out(&*settlement, index));
     if !unused_constraints.is_empty() && all_published {
         let module_env = ModuleEnv::new(output, others);
         let constraints = unused_constraints
@@ -5547,7 +5583,7 @@ fn reduce_published_requirements<'a, F, I>(
     others: &Modules,
     ast_functions: &F,
     settlement: &mut Option<Settlement>,
-    round_errors: &[Option<InternalCompilationError>],
+    round_errors: &ByMember<Option<InternalCompilationError>>,
     declarations: &GroupDeclarations,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
@@ -5569,12 +5605,11 @@ where
     // unreduced private requirement. A group that settles has them already.
     let exports_group = group_is_exported(ast_functions());
     let mut published_requirements_changed = false;
-    for (index, ((((input, id), explicit_roots), complete), declared)) in ast_functions()
-        .zip(local_fns)
+    for ((((input, (index, id)), explicit_roots), complete), declared) in ast_functions()
+        .zip(local_fns.iter_enumerated())
         .zip(function_explicit_root_tys)
         .zip(complete_clauses)
         .zip(declared_signatures)
-        .enumerate()
     {
         // A group that settles has the public form of its requirements already, but for its
         // functions with a complete clause, and those that the round published.
@@ -5732,7 +5767,7 @@ where
             output,
             pending_functions,
             associated_lambdas,
-            local_fns,
+            local_fns.as_slice(),
             ty_inf,
         )?;
         for id in local_fns {
@@ -5783,17 +5818,17 @@ fn number_schemes<'a, F, I>(
     output: &mut Module,
     others: &Modules,
     ast_functions: &F,
-    local_fns: &[LocalFunctionId],
-    units: &[usize],
-    function_written_effects: &[Vec<EffectVar>],
-    function_leading_effects: &[Vec<EffectVar>],
+    local_fns: &ByMember<LocalFunctionId>,
+    units: &ByMember<GroupMemberId>,
+    function_written_effects: &ByMember<Vec<EffectVar>>,
+    function_leading_effects: &ByMember<Vec<EffectVar>>,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
 ) -> Result<
     (
-        Vec<Vec<TypeVar>>,
-        Vec<EffectsInstSubst>,
-        Vec<Vec<EffectVar>>,
+        ByMember<Vec<TypeVar>>,
+        ByMember<EffectsInstSubst>,
+        ByMember<Vec<EffectVar>>,
     ),
     InternalCompilationError,
 >
@@ -5801,10 +5836,10 @@ where
     I: Iterator<Item = EmitFunctionInput<'a>>,
     F: Fn() -> I,
 {
-    let mut function_ty_origins = Vec::new();
+    let mut function_ty_origins = IdVec::new();
     let mut published_subscripts = FxHashMap::default();
-    let mut function_effect_substs = Vec::new();
-    let mut function_effect_origins = Vec::new();
+    let mut function_effect_substs = IdVec::new();
+    let mut function_effect_origins = IdVec::new();
     for (((input, id), written_effects), unit) in ast_functions()
         .zip(local_fns.iter())
         .zip(function_written_effects)
@@ -5941,13 +5976,13 @@ fn elaborate_functions(
     output: &mut Module,
     others: &Modules,
     warnings: &mut Vec<CompilationWarning>,
-    local_fns: &[LocalFunctionId],
-    function_kinds: &[EmitFunctionKind],
+    local_fns: &ByMember<LocalFunctionId>,
+    function_kinds: &ByMember<EmitFunctionKind>,
     pending_functions: &mut PendingModuleFunctions,
     associated_lambdas: &FxHashMap<LocalFunctionId, Vec<LocalFunctionId>>,
-    function_ty_origins: Vec<Vec<TypeVar>>,
-    function_effect_origins: Vec<Vec<EffectVar>>,
-    reference_effects: Vec<FxHashMap<Location, Vec<EffType>>>,
+    function_ty_origins: ByMember<Vec<TypeVar>>,
+    function_effect_origins: ByMember<Vec<EffectVar>>,
+    reference_effects: ByMember<FxHashMap<Location, Vec<EffType>>>,
     effects_per_reference: bool,
 ) -> Result<(), InternalCompilationError> {
     let mut module_inst_data = ModuleInstData::default();
@@ -5994,7 +6029,7 @@ fn elaborate_functions(
         )?;
     }
 
-    refresh_debug_info_for_functions(output, associated_lambdas, local_fns);
+    refresh_debug_info_for_functions(output, associated_lambdas, local_fns.as_slice());
     Ok(())
 }
 
