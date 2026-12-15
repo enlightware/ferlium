@@ -3,9 +3,12 @@ WASM_BROWSER_ALL_SUITES := ferlium language script_api
 WASM_BROWSER_SUITES ?= $(WASM_BROWSER_ALL_SUITES)
 WASM_BINDGEN_TEST_RUNNER ?= wasm-bindgen-test-runner
 WASM_BINDGEN_TEST_TIMEOUT ?= 600
+# wasm-bindgen restarts a stalled WebDriver after 10 seconds if the startup budget allows it.
+WASM_BINDGEN_TEST_DRIVER_TIMEOUT ?= 30
 
 WASM_BROWSER_TEST_ENV = WASM_BINDGEN_USE_BROWSER=1 \
 	WASM_BINDGEN_TEST_TIMEOUT=$(WASM_BINDGEN_TEST_TIMEOUT) \
+	WASM_BINDGEN_TEST_DRIVER_TIMEOUT=$(WASM_BINDGEN_TEST_DRIVER_TIMEOUT) \
 	WASM_BINDGEN_TEST_WEBDRIVER_JSON="$(CURDIR)/wasm-tests/webdriver.json"
 
 # Keep debug assertions, but omit DWARF and lightly optimize the large browser test binaries.
