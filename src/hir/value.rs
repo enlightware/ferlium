@@ -17,7 +17,9 @@ use ustr::Ustr;
 use crate::{
     FxHashSet,
     containers::{B, IntoSVec2, SVec2, b},
-    format::write_with_separator,
+    format::{
+        FormatWith, write_identifier, write_with_separator, write_with_separator_and_format_fn,
+    },
     hir::function::NativeTrivialCopy,
     module::{FunctionId, ModuleEnv, SubscriptId, TraitDictionaryId},
     std::string::{StaticStr, String as NativeString},
@@ -835,6 +837,48 @@ impl LiteralValue {
         match self {
             Self::Native(value) => LiteralNativeValue::as_any(value.as_ref()).downcast_ref::<T>(),
             Self::Tuple(_) | Self::VariantTag(_) => None,
+        }
+    }
+}
+
+/// Render a pattern in source syntax. Records and tuples share the same
+/// literal representation, so each nested value needs its own type.
+impl FormatWith<Type> for LiteralValue {
+    fn fmt_with(&self, f: &mut fmt::Formatter<'_>, ty: &Type) -> fmt::Result {
+        let Self::Tuple(values) = self else {
+            return self.fmt(f);
+        };
+        match &*ty.data() {
+            TypeKind::Record(fields) if fields.len() == values.len() => {
+                f.write_str("{ ")?;
+                write_with_separator_and_format_fn(
+                    fields.iter().zip(values.iter()),
+                    ", ",
+                    |((name, ty), value), f| {
+                        write_identifier(f, name.as_str())?;
+                        f.write_str(": ")?;
+                        value.fmt_with(f, ty)
+                    },
+                    f,
+                )?;
+                f.write_str(" }")
+            }
+            TypeKind::Tuple(types) if types.len() == values.len() => {
+                f.write_str("(")?;
+                write_with_separator(
+                    values
+                        .iter()
+                        .zip(types)
+                        .map(|(value, ty)| value.format_with(ty)),
+                    ", ",
+                    f,
+                )?;
+                if types.len() == 1 {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+            _ => self.fmt(f),
         }
     }
 }

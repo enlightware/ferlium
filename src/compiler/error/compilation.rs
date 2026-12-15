@@ -464,6 +464,29 @@ pub enum MissingRequirement {
     Description(String),
 }
 
+pub(crate) fn missing_variants_message(ty: &str, missing: &[Ustr]) -> String {
+    let noun = if missing.len() == 1 {
+        "variant"
+    } else {
+        "variants"
+    };
+    let tags = missing.iter().map(|tag| format!("`{tag}`")).join(", ");
+    format!("Non-exhaustive match on `{ty}`. Missing {noun} {tags}")
+}
+
+pub(crate) fn missing_value_message(ty: &str, missing: &str, has_more: bool) -> String {
+    let description = if has_more {
+        "Missing values include"
+    } else {
+        "Missing value"
+    };
+    format!("Non-exhaustive match on `{ty}`. {description} `{missing}`")
+}
+
+pub(crate) fn wildcard_arm_message(ty: &str) -> String {
+    format!("Non-exhaustive match on `{ty}`. Add a `_` arm to cover the remaining values")
+}
+
 /// Say what effect arguments `subject` gives to `type_name`, and how to give them to a function
 /// type instead, if `function_type_span` shows that this is what the source may mean.
 pub(crate) fn effect_arguments_message(
@@ -1677,10 +1700,18 @@ pub enum CompilationErrorImpl<S: Scope> {
         second_occurrence: Location,
         match_span: Location,
     },
+    MissingMatchVariants {
+        span: Location,
+        ty: S::Type,
+        missing: Vec<Ustr>,
+    },
     NonExhaustivePattern {
         span: Location,
         ty: S::Type,
-        // TODO: have a generic way to talk about the non-covered values
+        /// One uncovered value formatted as a Ferlium pattern.
+        missing: String,
+        /// Whether any other values are uncovered.
+        has_more: bool,
     },
     TypeValuesCannotBeEnumerated {
         span: Location,
@@ -2954,21 +2985,29 @@ impl FormatWith<SourceTable> for CompilationError {
             EmptyMatchBody { span } => {
                 write!(f, "Match body cannot be empty in {}", fmt_span(span))
             }
-            NonExhaustivePattern { span, ty } => {
+            MissingMatchVariants { span, ty, missing } => {
                 write!(
                     f,
-                    "Non-exhaustive patterns for type `{}`, all possible values must be covered in {}",
-                    ty,
+                    "{} in {}",
+                    missing_variants_message(ty, missing),
+                    fmt_span(span)
+                )
+            }
+            NonExhaustivePattern {
+                span,
+                ty,
+                missing,
+                has_more,
+            } => {
+                write!(
+                    f,
+                    "{} in {}",
+                    missing_value_message(ty, missing, *has_more),
                     fmt_span(span)
                 )
             }
             TypeValuesCannotBeEnumerated { span, ty } => {
-                write!(
-                    f,
-                    "Values of type `{}` cannot be enumerated in {}, but all possible values must be known for exhaustive match coverage analysis",
-                    ty,
-                    fmt_span(span)
-                )
+                write!(f, "{} in {}", wildcard_arm_message(ty), fmt_span(span))
             }
             MutablePathsOverlap {
                 a_span,
@@ -3864,10 +3903,26 @@ impl CompilationError {
             EmptyMatchBody { span: cond_span } => {
                 compilation_error!(EmptyMatchBody { span: cond_span })
             }
-            NonExhaustivePattern { span, ty } => compilation_error!(NonExhaustivePattern {
+            MissingMatchVariants { span, ty, missing } => {
+                compilation_error!(MissingMatchVariants {
+                    span,
+                    ty: ty.format_with(&display).to_string(),
+                    missing,
+                })
+            }
+            NonExhaustivePattern {
                 span,
-                ty: ty.format_with(&display).to_string(),
-            }),
+                ty,
+                missing,
+                has_more,
+            } => {
+                compilation_error!(NonExhaustivePattern {
+                    missing,
+                    has_more,
+                    span,
+                    ty: ty.format_with(&display).to_string(),
+                })
+            }
             TypeValuesCannotBeEnumerated { span, ty } => {
                 compilation_error!(TypeValuesCannotBeEnumerated {
                     span,

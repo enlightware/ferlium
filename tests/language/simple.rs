@@ -905,11 +905,54 @@ fn match_expr() {
     );
     session
         .fail_compilation("match testing::some_int(0) { None => 0 }")
-        .expect_type_mismatch("Option<int>", "None");
+        .expect_missing_match_variants("testing::Option<int>", &["Some"]);
     session
         .fail_compilation("match testing::some_int(0) { Some(x) => 0 }")
-        .expect_type_mismatch("Option<int>", "Some (C)");
+        .expect_missing_match_variants("testing::Option<int>", &["None"]);
     // TODO: add more complex literals (tuples, array) once optimisation is in place
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_coverage_preserves_inferred_inputs_and_payload_errors() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run("fn f(x) { match x { Some(n) => n } } f(Some(42))"),
+        int(42)
+    );
+    session
+        .fail_compilation("fn f(x: A | B | C) { match x { B => 1 } }")
+        .expect_missing_match_variants("A | B | C", &["A", "C"]);
+    session
+        .fail_compilation(
+            "enum Empty {} enum E { A, B(Empty), C } fn f(e: E) { match e { A => 1 } }",
+        )
+        .expect_missing_match_variants("E", &["C"]);
+    for source in [
+        "fn f(x: Option<int>) { match x { Some(n) => n, Other => 0 } }",
+        "fn f(x: Option<int>) { match x { Some(a, b) => a, None => 0 } }",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(error.is_type_mismatch(), "{error:?}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_coverage_uses_the_enum_known_when_lowering_the_arms() {
+    let mut session = TestSession::new();
+    let program = |arms: &str| {
+        format!(
+            "enum Empty {{}} enum E {{ A, B(Empty), C }} let g = |e| match e {{ {arms} }}; g(E::C)"
+        )
+    };
+    session
+        .fail_compilation(&program("A => 1"))
+        .expect_missing_match_variants("E", &["B", "C"]);
+    session
+        .fail_compilation(&program("A => 1, C => 2"))
+        .expect_missing_match_variants("E", &["B"]);
+    assert_val_eq!(session.run(&program("A => 1, B(_b) => 0, C => 2")), int(2));
 }
 
 #[test]
@@ -989,7 +1032,7 @@ fn match_omits_uninhabited_named_enum_variants() {
                 }
             }
         "# })
-        .expect_type_mismatch("A (int) | B (bool)", "A (B)");
+        .expect_missing_match_variants("E", &["B"]);
 }
 
 /// Whether a matched type has values is decided over the types it reaches, each once: here a ring
@@ -1021,7 +1064,7 @@ fn match_on_a_recursive_type_reaching_its_members_twice_is_prompt() {
     let expect_go_arm = |second_case: &str| {
         TestSession::new()
             .fail_compilation(&program(second_case))
-            .expect_type_mismatch("Go (T) | Stop (int)", "Stop (B)");
+            .expect_missing_match_variants("Choice", &["Go"]);
     };
     expect_go_arm("B(int)");
     // `B(T)` has no value only if `T` has none, which is what is asked: the recursion proves
@@ -1143,6 +1186,27 @@ fn match_records() {
         session.run("match { x: false } { { x: true } => 1, _ => 0 }"),
         int(0)
     );
+
+    for (source, expected, more) in [
+        (
+            "match { x: true } { { x: true } => 1 }",
+            "{ x: false }",
+            false,
+        ),
+        (
+            "match { y: true, x: false } { { x: false, y: false } => 1 }",
+            "{ x: false, y: true }",
+            true,
+        ),
+    ] {
+        let (_, _, missing, has_more) = session
+            .fail_compilation(source)
+            .into_inner()
+            .into_non_exhaustive_pattern()
+            .unwrap();
+        assert_eq!(missing, expected);
+        assert_eq!(has_more, more);
+    }
 
     // Exhaustive matching on a single bool field
     assert_val_eq!(

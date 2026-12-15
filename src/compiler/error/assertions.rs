@@ -66,6 +66,17 @@ impl CompilationError {
         }
     }
 
+    pub fn expect_missing_match_variants(&self, ty: &str, tags: &[&str]) {
+        let (_, actual_ty, missing) = self
+            .as_missing_match_variants()
+            .unwrap_or_else(|| panic!("expected missing match variants, got {self:?}"));
+        assert_eq!(actual_ty, ty);
+        assert_eq!(
+            missing.iter().map(|tag| tag.as_str()).collect::<Vec<_>>(),
+            tags
+        );
+    }
+
     pub fn expect_type_mismatch(&self, cur_ty: &str, exp_ty: &str) {
         use CompilationErrorImpl::*;
         match self.deref() {

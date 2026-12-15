@@ -39,7 +39,9 @@ use crate::{
         addressor_place_base_argument_index,
         borrow_checker::{BorrowContext, argument_snapshots},
         function::{ArgConvention, CallableDefinition, arg_convention},
-        hir_syn, node_is_place_reference, node_is_stable_place_reference,
+        hir_syn,
+        r#match::VariantMatch,
+        node_is_place_reference, node_is_stable_place_reference,
         node_is_stable_storage_place_reference, node_may_be_place_reference,
         place_resolution_may_create_temp,
         value::LiteralValue,
@@ -156,6 +158,7 @@ pub(crate) struct GroupReference {
 #[derive(Default, Debug)]
 pub struct TypeInference {
     pub(crate) pattern_names: PatternNames,
+    pub(crate) variant_matches: Vec<VariantMatch>,
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
     pub(super) given_constraints: Vec<PubTypeConstraint>,
     /// The givens that are the implementation being inferred, given to its methods; or for a

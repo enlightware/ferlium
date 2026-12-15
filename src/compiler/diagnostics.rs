@@ -262,6 +262,7 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | VariantNameConflictsWithType { span, .. }
         | ReservedName { span, .. }
         | EmptyMatchBody { span }
+        | MissingMatchVariants { span, .. }
         | NonExhaustivePattern { span, .. }
         | TypeValuesCannotBeEnumerated { span, .. }
         | TraitImplForAnonymousStructuralType {

@@ -12,6 +12,7 @@ use crate::{
     types::mutability::MutVal,
     types::never::reject_reserved_name,
     types::r#type::TypeKind,
+    types::type_properties::TypeDefEnv,
 };
 use itertools::{Itertools, multiunzip};
 use ustr::ustr;
@@ -36,7 +37,7 @@ use crate::{
 /// these rules, computed over the types `ty` reaches, each once, as a walk along paths would go
 /// through each path, and types that hold another twice have exponentially many.
 /// A variant with a case that plainly has a value is settled without the types it reaches.
-fn is_definitely_uninhabited(ty: Type, env: &TypingEnv) -> bool {
+pub(crate) fn is_definitely_uninhabited(ty: Type, env: &impl TypeDefEnv) -> bool {
     /// Whether `ty` has a value by its own structure: a type that is no `!` and holds no other
     /// type that could lack values, or a product of such types.
     fn is_plainly_inhabited(ty: Type) -> bool {
@@ -94,7 +95,10 @@ fn is_definitely_uninhabited(ty: Type, env: &TypingEnv) -> bool {
             ),
             TypeKind::Named(named) => (
                 Rule::AnyChild,
-                vec![named.instantiated_shape(&env.module_env)],
+                vec![
+                    env.type_def(named.def)
+                        .instantiated_shape_with_effects(&named.params, &named.effect_params),
+                ],
             ),
         };
         pending.extend(children.iter().copied());
@@ -146,6 +150,15 @@ fn is_definitely_uninhabited(ty: Type, env: &TypingEnv) -> bool {
     uninhabited[index[&ty]]
 }
 
+/// Origin of the subtype constraint for a match without a wildcard.
+#[derive(Debug)]
+pub(crate) struct VariantMatch {
+    pub match_span: Location,
+    pub alternatives_span: Location,
+    pub condition_ty: Type,
+    pub variant_ty: Type,
+}
+
 impl TypeInference {
     fn fresh_named_type_instance(&mut self, type_def: TypeDefId, env: &TypingEnv) -> Type {
         let type_def_data = env.module_env.type_def(type_def);
@@ -185,7 +198,7 @@ impl TypeInference {
         for (tag, payload) in variants {
             if let Some(covered_payload) = covered_payloads.get(&tag) {
                 result.push((tag, *covered_payload));
-            } else if is_definitely_uninhabited(payload, env) {
+            } else if is_definitely_uninhabited(payload, &env.module_env) {
                 result.push((tag, payload));
             } else {
                 return None;
@@ -220,7 +233,7 @@ impl TypeInference {
                 let (condition_node_id, _) = self.infer_expr(env, cond_expr)?;
                 let condition_node = &env.ir_arena[condition_node_id];
                 let cond_eff = condition_node.effects.clone();
-                if is_definitely_uninhabited(condition_node.ty, env) {
+                if is_definitely_uninhabited(condition_node.ty, &env.module_env) {
                     return Ok(self.diverging_prefix_result(env, [condition_node_id], cond_eff));
                 }
                 return Err(internal_compilation_error!(EmptyMatchBody {
@@ -236,7 +249,7 @@ impl TypeInference {
         let condition_ty = condition_node.ty;
         let condition_span = condition_node.span;
         let cond_eff = condition_node.effects.clone();
-        if is_definitely_uninhabited(condition_node.ty, env) {
+        if is_definitely_uninhabited(condition_node.ty, &env.module_env) {
             return Ok(self.diverging_prefix_result(env, [condition_node_id], cond_eff));
         }
 
@@ -619,6 +632,12 @@ impl TypeInference {
                     )
                     .unwrap_or(variant_inner_tys);
                 let variant_ty = Type::variant(variant_inner_tys);
+                self.variant_matches.push(VariantMatch {
+                    match_span,
+                    alternatives_span,
+                    condition_ty,
+                    variant_ty,
+                });
                 self.add_sub_type_constraint(
                     pattern_ty,
                     sp(cond_expr),

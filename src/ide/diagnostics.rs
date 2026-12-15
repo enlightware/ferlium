@@ -15,8 +15,9 @@ use crate::{
         PRIVATE_NAME_HINT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
         WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
         format_output_effect_mismatches, generic_fixed_by_impl_message,
-        impl_effect_restriction_message, output_effect_not_chosen_message, overlap_effects_hint,
-        undeclared_requirement_message,
+        impl_effect_restriction_message, missing_value_message, missing_variants_message,
+        output_effect_not_chosen_message, overlap_effects_hint, undeclared_requirement_message,
+        wildcard_arm_message,
     },
     module::id::Id,
     parser::location::SourceTable,
@@ -1029,20 +1030,16 @@ pub(super) fn compilation_error_to_data(
             span,
             "Match body cannot be empty".to_string(),
         )],
-        NonExhaustivePattern { span, ty } => {
-            vec![error_data_from_location(
-                span,
-                format!(
-                    "Non-exhaustive patterns for type `{ty}`, all possible values must be covered"
-                ),
-            )]
+        MissingMatchVariants { span, ty, missing } => {
+            vec![error_data_from_location(span, missing_variants_message(ty, missing))]
+        }
+        NonExhaustivePattern { span, ty, missing, has_more } => {
+            vec![error_data_from_location(span, missing_value_message(ty, missing, *has_more))]
         }
         TypeValuesCannotBeEnumerated { span, ty } => {
             vec![error_data_from_location(
                 span,
-                format!(
-                    "Values of type `{ty}` cannot be enumerated, but all possible values must be known for exhaustive match coverage analysis"
-                ),
+                wildcard_arm_message(ty),
             )]
         }
         MutablePathsOverlap {

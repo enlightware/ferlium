@@ -33,7 +33,12 @@ use crate::{
         InternalCompilationError, InvalidRecordFieldContext, InvalidSubscriptUseKind,
         MutabilityMustBeContext, MutabilityMustBeWhat, WrittenNames,
     },
-    hir::{NodeArena, value::LiteralValue},
+    format::FormatWith,
+    hir::{
+        NodeArena,
+        r#match::{VariantMatch, is_definitely_uninhabited},
+        value::LiteralValue,
+    },
     internal_compilation_error,
     module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId, id::Id},
     parser::location::Location,
@@ -1590,6 +1595,7 @@ impl UnifiedTypeInference {
             mut_unification_table,
             mut_constraints,
             ty_coverage_constraints,
+            variant_matches,
             mut effects,
             applications_per_function,
             group_subscripts,
@@ -1822,6 +1828,9 @@ impl UnifiedTypeInference {
                 return Err(unified_ty_inf.name_error(mutability_error));
             }
             (Err(error), _) | (Ok(_), Some(error)) => {
+                let error = unified_ty_inf
+                    .missing_match_variants(&error, &variant_matches, trait_solver)
+                    .unwrap_or(error);
                 return Err(unified_ty_inf.name_error(error));
             }
             (Ok(remaining_constraints), None) => remaining_constraints,
@@ -1834,6 +1843,64 @@ impl UnifiedTypeInference {
         Ok(unified_ty_inf)
     }
 
+    /// A closed match infers its input from the arms. Only refine a failed
+    /// relation when the arms form a strict subset of the actual tags.
+    /// As in unification, compare tags before checking payloads.
+    fn missing_match_variants(
+        &mut self,
+        error: &InternalCompilationError,
+        matches: &[VariantMatch],
+        solver: &TraitSolver<'_>,
+    ) -> Option<InternalCompilationError> {
+        let CompilationErrorImpl::TypeMismatch {
+            current_ty,
+            expected_ty,
+            expected_span,
+            ..
+        } = &**error
+        else {
+            return None;
+        };
+        let site = matches
+            .iter()
+            .find(|m| m.alternatives_span == *expected_span)?;
+        // A nested payload mismatch can have the very same source spans.
+        if self.normalize_type(*expected_ty).ok()? != self.normalize_type(site.variant_ty).ok()? {
+            return None;
+        }
+        let condition = self.normalize_type(site.condition_ty).ok()?;
+        // Lowering can omit uninhabited cases only when the enum is
+        // already known there. Solving can reveal its name later.
+        let can_omit = site.condition_ty.data().is_named();
+        let mut covered = expected_ty
+            .data()
+            .as_variant()?
+            .iter()
+            .map(|(tag, _)| *tag)
+            .collect::<FxHashSet<_>>();
+        let actual = current_ty.data().as_variant()?.clone();
+        let mut missing = Vec::new();
+        for (tag, payload) in actual {
+            if !covered.remove(&tag) && !(can_omit && is_definitely_uninhabited(payload, solver)) {
+                missing.push(tag);
+            }
+        }
+        // An unknown tag needs the original type mismatch, even if a tag is also missing.
+        if missing.is_empty() || !covered.is_empty() {
+            return None;
+        }
+        let ty = if condition.data().is_named() {
+            condition
+        } else {
+            *current_ty
+        };
+        Some(internal_compilation_error!(MissingMatchVariants {
+            span: site.match_span,
+            ty,
+            missing
+        }))
+    }
+
     /// Coverage needs the selected scrutinee type, including upper-only bounds
     /// such as a generic input matched against boolean literals. Keep these
     /// immutable checks until publication has resolved those bounds.
@@ -1843,10 +1910,13 @@ impl UnifiedTypeInference {
             let all_values = ty.data().all_values().ok_or_else(|| {
                 internal_compilation_error!(TypeValuesCannotBeEnumerated { span, ty })
             })?;
-            if all_values.iter().any(|value| !values.contains(value)) {
+            let mut uncovered = all_values.iter().filter(|value| !values.contains(value));
+            if let Some(value) = uncovered.next() {
                 return Err(internal_compilation_error!(NonExhaustivePattern {
                     span,
-                    ty
+                    ty,
+                    missing: value.format_with(&ty).to_string(),
+                    has_more: uncovered.next().is_some(),
                 }));
             }
         }

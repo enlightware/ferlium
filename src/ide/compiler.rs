@@ -1253,6 +1253,52 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_matches_highlight_the_whole_match() {
+        let mut compiler = build("1");
+        for (prefix, expression, message) in [
+            (
+                "fn f(é: Option<int>) { ",
+                "match é { Some(n) => n }",
+                "Non-exhaustive match on `Option<int>`. Missing variant `None`",
+            ),
+            (
+                "fn f(é: bool) { ",
+                "match é { true => 1 }",
+                "Non-exhaustive match on `bool`. Missing value `false`",
+            ),
+            (
+                "fn f(é: {a: bool, b: bool}) { ",
+                "match é { {a: true, b: true} => 1 }",
+                "Non-exhaustive match on `{ a: bool, b: bool }`. Missing values include `{ a: false, b: false }`",
+            ),
+            (
+                "fn f(é: ({a: bool}, bool)) { ",
+                "match é { ({a: false}, false) => 1 }",
+                "Non-exhaustive match on `({ a: bool }, bool)`. Missing values include `({ a: false }, true)`",
+            ),
+            (
+                "fn f(é: int) { ",
+                "match é { 1 => 42 }",
+                "Non-exhaustive match on `int`. Add a `_` arm to cover the remaining values",
+            ),
+        ] {
+            let source = format!("{prefix}{expression} }}");
+            let report = compiler.compile_report(&source);
+            assert!(!report.succeeded);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{:?}", report.diagnostics)
+            };
+            assert_eq!(error.severity, DiagnosticSeverity::Error);
+            assert_eq!(error.text, message);
+            assert_eq!(error.from as usize, prefix.chars().count());
+            assert_eq!(
+                error.to as usize,
+                (prefix.to_owned() + expression).chars().count()
+            );
+        }
+    }
+
+    #[test]
     fn denied_capitalization_reports_only_the_unresolved_name() {
         use crate::{LintLevel, LintLevels};
         let mut session = CompilerSession::new();
