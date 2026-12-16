@@ -62,8 +62,8 @@ use crate::{
     format::FormatWith,
     hir::{dictionary::DictionaryReq, function::ArgConvention},
     mir::{
-        self, Function, Instantiation, Operation, OperationKind, ParameterId, ParameterKind,
-        ResultTransport, ValueId,
+        self, Function, FunctionBodies, Instantiation, Operation, OperationKind, ParameterId,
+        ParameterKind, ResultTransport, ValueId,
         debug_location::InlineRebase,
         edit::FunctionEdit,
         operation::{SourceFallibility, accepts_value_argument},
@@ -376,7 +376,7 @@ pub(crate) struct Specializations {
     ///
     /// A component is published only once all its members are done, so a body read here never
     /// depends on the order within a recursive component, which reads its own members raw.
-    finished: Vec<Option<Function>>,
+    finished: FunctionBodies,
     created: Vec<Specialization>,
     /// Each specialization as it was created, before it was optimized.
     ///
@@ -441,7 +441,7 @@ impl Specializations {
         Self {
             limit_error: RefCell::new(None),
             module,
-            finished: vec![None; function_count],
+            finished: IdVec::from_elem(None, function_count),
             created: Vec::new(),
             raw: Vec::new(),
             cache: FxHashMap::default(),
@@ -473,7 +473,7 @@ impl Specializations {
 
     /// The optimized body of a declared function of this module, once its component is finished.
     pub(crate) fn finished_body(&self, id: LocalFunctionId) -> Option<&Function> {
-        self.finished.get(id.as_index())?.as_ref()
+        self.finished.get(id)?.as_ref()
     }
 
     /// Publishes the optimized bodies of one component of the call graph.
@@ -493,12 +493,12 @@ impl Specializations {
             .get_mut()
             .retain(|callee, _| !raw(callee));
         for (id, body) in bodies {
-            self.finished[id.as_index()] = Some(body);
+            self.finished[id] = Some(body);
         }
     }
 
     /// The optimized declared bodies, aligned with the module's function table.
-    pub(crate) fn take_finished(&mut self) -> Vec<Option<Function>> {
+    pub(crate) fn take_finished(&mut self) -> FunctionBodies {
         mem::take(&mut self.finished)
     }
 
@@ -4672,7 +4672,7 @@ fn use_it(x: int) { with_zero(x) }",
                     };
                     let own = FunctionId {
                         module: std_id,
-                        function: LocalFunctionId::from_index(artifacts.bodies().len()),
+                        function: artifacts.bodies().next_id(),
                     };
                     specialize(body, scheme, &key, own, session.module_env()).unwrap();
                     specialized += 1;

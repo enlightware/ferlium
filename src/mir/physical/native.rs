@@ -13,7 +13,7 @@ use crate::{
         NativeContractError, NativeEntry, NativeFailureConvention, NativeLayout, NativeParameter,
         NativeResult, NativeSignature,
     },
-    mir::{Function, OperationKind, terminator::TerminatorKind},
+    mir::{FunctionBodies, OperationKind, terminator::TerminatorKind},
     module::{ConcreteTraitImplKey, FunctionId, ModuleEnv},
     std::{
         buffer::buffer_element_type,
@@ -103,7 +103,7 @@ impl NativeRequirements {
     }
 
     pub(super) fn collect(
-        bodies: &[Option<Function>],
+        bodies: &FunctionBodies,
         signatures: &FxHashMap<FunctionId, NativeSignature>,
         env: ModuleEnv<'_>,
     ) -> Result<Self, NativeRequirementError> {
@@ -436,7 +436,7 @@ mod tests {
         CompilerSession, Location,
         hir::native_functions::NativeFnN,
         mir::{Operation, builder::FunctionBuilder, terminator::Terminator},
-        module::{Module, Path},
+        module::{Module, Path, id::IdVec},
         std::{buffer::buffer_type, math::int_type, string::String as NativeString},
         types::{
             effects::no_effects,
@@ -445,14 +445,14 @@ mod tests {
     };
     use std::convert::identity;
 
-    fn body_with_storage(ty: Type) -> Vec<Option<Function>> {
+    fn body_with_storage(ty: Type) -> FunctionBodies {
         let mut builder =
             FunctionBuilder::new("native_storage".into(), CallResultConvention::Value);
         let block = builder.add_block();
         let span = Location::new_synthesized();
         builder.append_operation(block, Operation::alloca(span, ty));
         builder.set_terminator(block, Terminator::ret(span));
-        vec![Some(builder.finish_unverified())]
+        IdVec::from([Some(builder.finish_unverified())])
     }
 
     #[test]
@@ -563,7 +563,7 @@ mod tests {
             .signature()
             .clone();
         let requirements = NativeRequirements::collect(
-            &[],
+            &FunctionBodies::new(),
             &FxHashMap::from_iter([(id, signature)]),
             ModuleEnv::new(&module, session.raw_modules()),
         )

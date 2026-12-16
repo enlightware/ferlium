@@ -14,9 +14,7 @@ use crate::{
         Function, Operation, OperationKind, Value, ValueId, terminator::TerminatorKind,
         value::StaticEvidence,
     },
-    module::{
-        FunctionId, LocalFunctionId, ModuleId, SubscriptId, TraitDictionaryId, TraitId, id::Id,
-    },
+    module::{FunctionId, ModuleId, SubscriptId, TraitDictionaryId, TraitId, id::Id},
     types::{
         r#trait::TraitDictionaryEntryIndex,
         r#type::{CallResultConvention, Type},
@@ -417,12 +415,12 @@ pub(crate) fn resolve_physical_program<'a>(
                         .iter()
                         .map(|s| Descriptor::Subscript(s.id())),
                 )
-                .chain((0..module.entry_count()).map(|i| {
-                    Descriptor::Function(FunctionId::new(
-                        module.module(),
-                        LocalFunctionId::from_index(i),
-                    ))
-                }))
+                .chain(
+                    module
+                        .bodies()
+                        .ids()
+                        .map(|id| Descriptor::Function(FunctionId::new(module.module(), id))),
+                )
         })
         .collect::<Box<[_]>>();
     program.descriptor_ids = descriptors
@@ -509,9 +507,9 @@ fn verify_module(
             }
         }
     }
-    for (index, body) in module.entries.iter().enumerate() {
+    for (id, body) in module.entries.iter_enumerated() {
         let Some(body) = body else { continue };
-        let owner = FunctionId::new(module.module(), LocalFunctionId::from_index(index));
+        let owner = FunctionId::new(module.module(), id);
         verify_function_body(program, owner, body)?;
     }
     Ok(())

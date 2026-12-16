@@ -6,8 +6,8 @@
 use crate::{
     FxHashSet,
     compiler::MirArtifacts,
-    mir::Function,
-    module::{FunctionId, ModuleEnv, id::Id},
+    mir::{Function, FunctionBodies},
+    module::{FunctionId, ModuleEnv},
 };
 
 use super::{
@@ -27,11 +27,11 @@ use super::{
 /// finished before its callers read it, so inlining copies an optimized body rather than one each
 /// caller has to optimize again. Within a cycle, a callee not finished yet is read as expanded.
 pub(crate) fn optimize(
-    mut bodies: Vec<Option<Function>>,
+    mut bodies: FunctionBodies,
     semantic: &MirArtifacts,
     env: ModuleEnv<'_>,
     known: &KnownCallees,
-) -> Vec<Option<Function>> {
+) -> FunctionBodies {
     let module = env.current.module_id();
     // Expansion adds edges the raw graph lacks, such as calls to generated helpers.
     let components = CallGraph::of_module(&bodies, env.current).components_callees_first();
@@ -48,7 +48,7 @@ pub(crate) fn optimize(
     let strings = StringFunctions::resolve(env);
     let materializer = fold::StringMaterializer::resolve(env, strings.static_constructor());
     for id in components.into_iter().flatten() {
-        let Some(body) = &bodies[id.as_index()] else {
+        let Some(body) = &bodies[id] else {
             continue;
         };
         let stage = OptimizationStage::Physical {
@@ -57,7 +57,7 @@ pub(crate) fn optimize(
             semantic,
         };
         let optimized = optimize_body(body, stage, env, known, &summary, &materializer);
-        bodies[id.as_index()] = Some(optimized);
+        bodies[id] = Some(optimized);
     }
     bodies
 }
@@ -503,11 +503,9 @@ mod tests {
             .unwrap();
         let program = session.prepare_physical_program(module).unwrap();
         let artifacts = program.module(module).unwrap();
-        let mut bodies: Vec<_> = (0..artifacts.entry_count())
-            .map(|index| artifacts.get(LocalFunctionId::from_index(index)).cloned())
-            .collect();
+        let mut bodies = artifacts.bodies().clone();
         // `compute` reads `p.0` and calls `first` on it; rebuild it calling `first` twice.
-        let template = bodies[compute.as_index()].take().unwrap();
+        let template = bodies[compute].take().unwrap();
         let operations = template.block(BlockId::from_index(0)).operations();
         let address = operations
             .iter()
@@ -562,12 +560,12 @@ mod tests {
             )
             .unwrap();
         builder.set_terminator(block, Terminator::ret_value(call.span, sum));
-        bodies[compute.as_index()] = Some(builder.finish_physical(env));
+        bodies[compute] = Some(builder.finish_physical(env));
         let semantic = session
             .mir_artifacts_for(module, MirOptimization::Enabled)
             .unwrap();
         let optimized = optimize(bodies, semantic, env, session.known_callees());
-        let body = optimized[compute.as_index()].as_ref().unwrap();
+        let body = optimized[compute].as_ref().unwrap();
         let calls = body
             .blocks()
             .flat_map(|block| body.block(block).operations())
@@ -644,11 +642,9 @@ mod tests {
             .unwrap();
         let program = session.prepare_physical_program(module).unwrap();
         let artifacts = program.module(module).unwrap();
-        let mut bodies: Vec<_> = (0..artifacts.entry_count())
-            .map(|index| artifacts.get(LocalFunctionId::from_index(index)).cloned())
-            .collect();
+        let mut bodies = artifacts.bodies().clone();
         // `compute` calls `pair` into a local and reads its second field; rebuild it as above.
-        let template = bodies[compute.as_index()].take().unwrap();
+        let template = bodies[compute].take().unwrap();
         let operations = template.block(BlockId::from_index(0)).operations();
         let call = operations
             .iter()
@@ -726,12 +722,12 @@ mod tests {
             .append_operation(join, sum.with_value_result())
             .unwrap();
         builder.set_terminator(join, Terminator::ret_value(span, sum));
-        bodies[compute.as_index()] = Some(builder.finish_physical(env));
+        bodies[compute] = Some(builder.finish_physical(env));
         let semantic = session
             .mir_artifacts_for(module, MirOptimization::Enabled)
             .unwrap();
         let optimized = optimize(bodies, semantic, env, session.known_callees());
-        let body = optimized[compute.as_index()].as_ref().unwrap();
+        let body = optimized[compute].as_ref().unwrap();
         let count = |kind: OperationKindDiscriminant| {
             body.blocks()
                 .flat_map(|block| body.block(block).operations())

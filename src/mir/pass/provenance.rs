@@ -23,8 +23,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::dataflow::{CallOperands, Root, call_operands};
 use crate::{
     mir::{
-        self, Function, Operation, OperationKind, ParameterId, ParameterKind, ValueId,
-        const_eval::effects_allow_const_eval, role::ValueRoles, terminator::TerminatorKind,
+        self, Function, FunctionBodies, Operation, OperationKind, ParameterId, ParameterKind,
+        ValueId, const_eval::effects_allow_const_eval, role::ValueRoles,
+        terminator::TerminatorKind,
     },
     module::{
         FunctionId, LocalFunctionId, ModuleEnv, ModuleId,
@@ -107,7 +108,7 @@ impl AddressorSummaries {
     /// `external` answers for a callee in another module, whose summary was computed when *that*
     /// module's artifacts were built — dependencies are always built first, so the answer is there.
     pub(crate) fn of_module(
-        bodies: &[Option<Function>],
+        bodies: &FunctionBodies,
         components: &[Vec<LocalFunctionId>],
         module: ModuleId,
         env: ModuleEnv<'_>,
@@ -122,7 +123,7 @@ impl AddressorSummaries {
             while changed {
                 changed = false;
                 for &id in component {
-                    let summary = match &bodies[id.as_index()] {
+                    let summary = match &bodies[id] {
                         Some(body) => summarize(body, module, &of, external),
                         // No body: a native, which declares the facts instead.
                         None => declared(id, env),

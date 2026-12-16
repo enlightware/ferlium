@@ -30,7 +30,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     compiler::Specialization,
-    mir::Function,
+    mir::FunctionBodies,
     module::{FunctionId, ModuleId},
 };
 
@@ -44,7 +44,7 @@ use super::{
 /// `functions` is the module's HIR-declared prefix and `specializations` the bodies the optimizer
 /// appended past it, which together are every body that can name one.
 pub(crate) fn share_identical_specialization_bodies(
-    functions: &mut [Option<Function>],
+    functions: &mut FunctionBodies,
     specializations: Vec<Specialization>,
     module: ModuleId,
 ) -> Vec<Specialization> {

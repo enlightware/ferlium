@@ -20,8 +20,8 @@ use crate::{
         value::VariantPayloadStorage,
     },
     mir::{
-        self, BasicBlock, DebugLocation, Function, InlineSite, InlineSites, Operation,
-        OperationKind, Parameter, ParameterKind, ResultTransport,
+        self, BasicBlock, DebugLocation, Function, FunctionBodies, InlineSite, InlineSites,
+        Operation, OperationKind, Parameter, ParameterKind, ResultTransport,
         operation::{ProductProjectionMetadata, VariantMetadata},
         pass::OptimizationStats,
         terminator::{Terminator, TerminatorKind},
@@ -569,10 +569,7 @@ impl SnapshotMirArtifacts {
         ))
     }
 
-    fn materialize_functions(
-        &self,
-        types: &[Type],
-    ) -> Result<Vec<Option<Function>>, SnapshotError> {
+    fn materialize_functions(&self, types: &[Type]) -> Result<FunctionBodies, SnapshotError> {
         self.functions
             .iter()
             .map(|function| {
@@ -591,7 +588,7 @@ impl SnapshotMirArtifacts {
 }
 
 fn validate_declared_bodies(
-    functions: &[Option<Function>],
+    functions: &FunctionBodies,
     module: &Module,
 ) -> Result<(), SnapshotError> {
     if functions.len() != module.function_count() {
@@ -615,7 +612,7 @@ fn validate_declared_bodies(
 }
 
 fn verify_functions(
-    functions: &[Option<Function>],
+    functions: &FunctionBodies,
     specializations: &[Specialization],
     module: &Module,
     modules: &Modules,

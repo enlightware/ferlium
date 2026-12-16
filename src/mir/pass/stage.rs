@@ -5,8 +5,8 @@
 
 use crate::{
     compiler::{CompilerSession, MirArtifacts, MirOptimization},
-    mir::Function,
-    module::{FunctionId, ModuleEnv, ModuleId, id::Id},
+    mir::{Function, FunctionBodies},
+    module::{FunctionId, ModuleEnv, ModuleId},
 };
 
 use super::{Specializations, provenance::AddressorSummary};
@@ -17,7 +17,7 @@ pub(crate) enum OptimizationStage<'a> {
     Semantic(SemanticCallees<'a>),
     Physical {
         module: ModuleId,
-        bodies: &'a [Option<Function>],
+        bodies: &'a FunctionBodies,
         semantic: &'a MirArtifacts,
     },
 }
@@ -40,7 +40,7 @@ impl<'a> OptimizationStage<'a> {
             // Foreign bodies are deliberately opaque until an immutable expanded dependency view
             // is available. Reading already optimized dependencies would make this stage asymmetric.
             Self::Physical { module, bodies, .. } if callee.module == module => {
-                bodies.get(callee.function.as_index())?.as_ref()
+                bodies.get(callee.function)?.as_ref()
             }
             Self::Physical { .. } => None,
         }

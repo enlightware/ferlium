@@ -24,7 +24,7 @@ pub mod value;
 pub(crate) mod verify;
 
 pub use debug_location::{DebugLocation, InlineSite, InlineSiteId, InlineSites};
-pub use function::{BasicBlock, BlockId, Function, Parameter, ParameterKind};
+pub use function::{BasicBlock, BlockId, Function, FunctionBodies, Parameter, ParameterKind};
 pub use operation::{
     CallMetadata, ClosureSignature, Instantiation, Operation, OperationKind, OperationResult,
 };

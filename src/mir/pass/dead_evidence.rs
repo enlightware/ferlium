@@ -32,7 +32,10 @@ use std::mem;
 
 use crate::{
     compiler::Specialization,
-    mir::{self, Function, ParameterKind, edit::FunctionEdit, terminator::TerminatorKind},
+    mir::{
+        self, Function, FunctionBodies, ParameterKind, edit::FunctionEdit,
+        terminator::TerminatorKind,
+    },
     module::{ModuleId, id::Id},
 };
 
@@ -41,7 +44,7 @@ use crate::{
 /// `functions` is the module's HIR-declared prefix and `specializations` the bodies the optimizer
 /// appended past it, which together are every body that can hold such a call.
 pub(crate) fn drop_dead_specialization_evidence(
-    functions: &mut [Option<Function>],
+    functions: &mut FunctionBodies,
     specializations: Vec<Specialization>,
     module: ModuleId,
 ) -> Vec<Specialization> {

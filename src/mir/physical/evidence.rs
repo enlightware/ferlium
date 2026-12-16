@@ -7,7 +7,7 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     mir::{
-        Function, Operation, OperationKind, Value, terminator::TerminatorKind,
+        Function, FunctionBodies, Operation, OperationKind, Value, terminator::TerminatorKind,
         value::StaticEvidence,
     },
     module::{SubscriptId, TraitDictionaryId},
@@ -20,7 +20,7 @@ pub(super) struct PhysicalEvidenceReferences {
 }
 
 impl PhysicalEvidenceReferences {
-    pub(super) fn collect(functions: &[Option<Function>]) -> Self {
+    pub(super) fn collect(functions: &FunctionBodies) -> Self {
         let mut references = Self::default();
         for function in functions.iter().flatten() {
             references.collect_function(function);

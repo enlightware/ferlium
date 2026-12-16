@@ -1704,8 +1704,10 @@ impl CompilerSession {
             .modules()
             .iter()
             .map(|module| {
-                (0..module.entry_count())
-                    .filter_map(|index| module.get(LocalFunctionId::from_index(index)))
+                module
+                    .bodies()
+                    .iter()
+                    .flatten()
                     .map(|body| {
                         body.operation_count()
                             + body

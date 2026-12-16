@@ -16,7 +16,7 @@
 
 use crate::{
     compiler::Specialization,
-    mir::{Function, edit::FunctionEdit},
+    mir::{Function, FunctionBodies, edit::FunctionEdit},
     module::{FunctionId, LocalFunctionId, ModuleId, id::Id},
 };
 
@@ -32,7 +32,7 @@ pub(super) struct SpecializationTable {
 
 impl SpecializationTable {
     /// `functions` is the module's HIR-declared prefix, which the specializations follow.
-    pub(super) fn new(module: ModuleId, functions: &[Option<Function>]) -> Self {
+    pub(super) fn new(module: ModuleId, functions: &FunctionBodies) -> Self {
         Self {
             module,
             first_index: functions.len(),
@@ -69,7 +69,7 @@ impl SpecializationTable {
 /// all of them, and the walk is what decides whether one is held. Rewritten bodies are verified with
 /// every other final artifact once the whole-module cleanup completes.
 pub(super) fn rewrite(
-    functions: &mut [Option<Function>],
+    functions: &mut FunctionBodies,
     specializations: Vec<Specialization>,
     table: SpecializationTable,
     survives: impl Fn(usize) -> Option<usize>,

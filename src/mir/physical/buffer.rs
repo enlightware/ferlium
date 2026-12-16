@@ -19,16 +19,12 @@ pub(super) fn entries(env: ModuleEnv<'_>) -> FxHashMap<FunctionId, BufferPrimiti
         .module_by_id(STD_MODULE_ID)
         .expect("physical lowering requires std");
     std.functions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, function)| {
+        .iter_enumerated()
+        .filter_map(|(id, function)| {
             let CallableOrigin::BufferPrimitive(primitive) = function.origin else {
                 return None;
             };
-            Some((
-                FunctionId::new(STD_MODULE_ID, LocalFunctionId::from_index(index)),
-                primitive,
-            ))
+            Some((FunctionId::new(STD_MODULE_ID, id), primitive))
         })
         .collect()
 }

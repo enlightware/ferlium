@@ -18,7 +18,7 @@ use crate::{
     containers::B,
     hir::function::ArgConvention,
     mir::{
-        self, Function, Operation, OperationKind, ParameterKind,
+        self, Function, FunctionBodies, Operation, OperationKind, ParameterKind,
         edit::FunctionEdit,
         function::BasicBlock,
         operation::accepts_value_argument,
@@ -38,7 +38,7 @@ impl SharedMembers {
     /// `components` are the functions of the module, callees first, and `external` tells of the
     /// members of other modules.
     pub(crate) fn of_module(
-        bodies: &[Option<Function>],
+        bodies: &FunctionBodies,
         components: &[Vec<LocalFunctionId>],
         env: ModuleEnv<'_>,
         external: &dyn Fn(FunctionId) -> Option<FunctionId>,
@@ -66,7 +66,7 @@ impl SharedMembers {
         let mut shared = Self::default();
         for (ref_member, mut_member) in pairs {
             let body = |id: LocalFunctionId| {
-                let body = bodies[id.as_index()].as_ref()?;
+                let body = bodies[id].as_ref()?;
                 (body.result_convention() == CallResultConvention::ADDRESSOR_PLACE).then_some(body)
             };
             let (Some(ref_body), Some(mut_body)) = (body(ref_member), body(mut_member)) else {

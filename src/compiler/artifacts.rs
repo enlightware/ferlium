@@ -254,7 +254,7 @@ pub(crate) struct Specialization {
 pub(crate) struct MirArtifacts {
     /// Failed construction is private and cannot be installed or written to a snapshot.
     limit_error: Option<CompilerLimit>,
-    functions: Vec<Option<mir::Function>>,
+    functions: mir::FunctionBodies,
     specializations: Vec<Specialization>,
     /// Specializations the optimizer built and then found nothing calling.
     ///
@@ -332,7 +332,7 @@ impl MirArtifacts {
                 );
             }
         }
-        let functions: Vec<Option<mir::Function>> = module
+        let functions: mir::FunctionBodies = module
             .function_ids()
             .map(|id| {
                 let function = module
@@ -349,7 +349,7 @@ impl MirArtifacts {
     }
 
     /// Raw artifacts over `functions`, with the summaries derived from them.
-    fn raw(functions: Vec<Option<mir::Function>>, module: &Module, modules: &Modules) -> Self {
+    fn raw(functions: mir::FunctionBodies, module: &Module, modules: &Modules) -> Self {
         let env = ModuleEnv::new(module, modules);
         let module_id = module.module_id();
         let call_components = CallGraph::of_module(&functions, module).components_callees_first();
@@ -604,7 +604,7 @@ impl MirArtifacts {
     /// Reconstruct raw artifacts from portable function bodies.
     #[cfg(feature = "std-snapshot")]
     pub(crate) fn from_snapshot_raw(
-        functions: Vec<Option<mir::Function>>,
+        functions: mir::FunctionBodies,
         module: &Module,
         modules: &Modules,
     ) -> Self {
@@ -614,7 +614,7 @@ impl MirArtifacts {
     /// Reconstruct optimized artifacts, retaining semantic summaries from their raw prerequisite.
     #[cfg(feature = "std-snapshot")]
     pub(crate) fn from_snapshot_optimized(
-        functions: Vec<Option<mir::Function>>,
+        functions: mir::FunctionBodies,
         specializations: Vec<Specialization>,
         pruned_specializations: usize,
         optimization_stats: OptimizationStats,
@@ -636,8 +636,27 @@ impl MirArtifacts {
     pub(crate) fn get(&self, id: LocalFunctionId) -> Option<&mir::Function> {
         match self.specialization(id) {
             Some(specialization) => Some(&specialization.body),
-            None => self.functions.get(id.as_index())?.as_ref(),
+            None => self.functions.get(id)?.as_ref(),
         }
+    }
+
+    /// Each specialization with its id: specializations extend the table past the functions the
+    /// source declared.
+    pub(crate) fn enumerate_specializations(
+        &self,
+    ) -> impl Iterator<Item = (LocalFunctionId, &Specialization)> {
+        let first = self.functions.len();
+        self.specializations
+            .iter()
+            .enumerate()
+            .map(move |(index, specialization)| {
+                (LocalFunctionId::from_index(first + index), specialization)
+            })
+    }
+
+    /// The id that follows every entry, functions and specializations.
+    pub(crate) fn next_entry_id(&self) -> LocalFunctionId {
+        LocalFunctionId::from_index(self.entry_count())
     }
 
     /// The specialization `id` names, if it names one rather than a function the source declared.
@@ -652,7 +671,7 @@ impl MirArtifacts {
     /// Deliberately excludes specializations: this is what pairs the two artifact stages up, and
     /// only the HIR-declared prefix exists in both. A caller that wants specializations too has to
     /// ask for them, which is what stops them being silently dropped from a zip.
-    pub(crate) fn bodies(&self) -> &[Option<mir::Function>] {
+    pub(crate) fn bodies(&self) -> &mir::FunctionBodies {
         &self.functions
     }
 
@@ -680,8 +699,8 @@ impl MirArtifacts {
     }
 
     /// Clone the dense callable table consumed by physical lowering.
-    pub(crate) fn cloned_entries(&self) -> Vec<Option<mir::Function>> {
-        let mut entries = Vec::with_capacity(self.entry_count());
+    pub(crate) fn cloned_entries(&self) -> mir::FunctionBodies {
+        let mut entries = mir::FunctionBodies::with_capacity(self.entry_count());
         entries.extend(self.functions.iter().cloned());
         entries.extend(
             self.specializations

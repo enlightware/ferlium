@@ -1007,7 +1007,7 @@ mod tests {
             physical::{prepare_physical_mir, program::resolve_physical_program},
             terminator::Terminator,
         },
-        module::{LocalFunctionId, Path},
+        module::Path,
         std::{math::int_type, value::VALUE_CLONE_METHOD_INDEX},
         types::{
             effects::no_effects,
@@ -1123,10 +1123,8 @@ mod tests {
         body.append_operation(block, Operation::stack_restore(span, marker));
         body.set_terminator(block, Terminator::ret(span));
         let artifacts = original.module(module).unwrap();
-        let mut functions = (0..artifacts.entry_count())
-            .map(|i| artifacts.get(LocalFunctionId::from_index(i)).cloned())
-            .collect::<Vec<_>>();
-        functions[entry.function.as_index()] = Some(body.finish_physical(env));
+        let mut functions = artifacts.bodies().clone();
+        functions[entry.function] = Some(body.finish_physical(env));
         let replacement = prepare_physical_mir(
             functions,
             artifacts.direct_entries().clone(),

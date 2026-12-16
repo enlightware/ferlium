@@ -876,8 +876,8 @@ mod tests {
             value::{LiteralValue, Value},
         },
         mir::{
-            self, Function, Operation, ParameterKind, builder::FunctionBuilder, edit::FunctionEdit,
-            pass::dce, profile::MirInstructionCounts, terminator::Terminator,
+            self, Function, FunctionBodies, Operation, ParameterKind, builder::FunctionBuilder,
+            edit::FunctionEdit, pass::dce, profile::MirInstructionCounts, terminator::Terminator,
             verify::verify_physical_function,
         },
         module::ModuleEnv,
@@ -1003,7 +1003,7 @@ mod tests {
         let semantic = MirArtifacts::build(env.current, env.modules);
         let stage = OptimizationStage::Physical {
             module: env.current.module_id(),
-            bodies: &[],
+            bodies: &FunctionBodies::new(),
             semantic: &semantic,
         };
         let span = Location::new_synthesized();

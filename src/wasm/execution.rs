@@ -569,7 +569,7 @@ mod tests {
             physical::{prepare_physical_mir, program::resolve_physical_program},
             terminator::Terminator,
         },
-        module::{LocalFunctionId, Module, Path, id::Id},
+        module::{Module, Path},
         std::math::int_type,
         types::{
             effects::{PrimitiveEffect, effect},
@@ -661,10 +661,8 @@ mod tests {
 
         let original = session.prepare_physical_program(module).unwrap();
         let artifacts = original.module(module).unwrap();
-        let mut entries = (0..artifacts.entry_count())
-            .map(|index| artifacts.get(LocalFunctionId::from_index(index)).cloned())
-            .collect::<Vec<_>>();
-        entries[entry.function.as_index()] = Some(body.finish(env));
+        let mut entries = artifacts.bodies().clone();
+        entries[entry.function] = Some(body.finish(env));
         let replacement = prepare_physical_mir(
             entries,
             artifacts.direct_entries().clone(),

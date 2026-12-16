@@ -19,7 +19,7 @@
 
 use crate::{
     graph::{self, Node},
-    mir::{self, Function, terminator::TerminatorKind, value::StaticEvidence},
+    mir::{self, Function, FunctionBodies, terminator::TerminatorKind, value::StaticEvidence},
     module::{LocalFunctionId, Module, ModuleId, TraitDictionaryEntry, TraitDictionaryId, id::Id},
     types::r#trait::TraitDictionaryEntryIndex,
 };
@@ -71,7 +71,7 @@ impl CallGraph {
     ///
     /// A call with no statically known callee contributes no edge, which is why this graph alone
     /// cannot answer reachability. A consumer needing that has to add its own conservatism.
-    pub(crate) fn of_module(functions: &[Option<Function>], module: &Module) -> Self {
+    pub(crate) fn of_module(functions: &FunctionBodies, module: &Module) -> Self {
         let nodes = functions
             .iter()
             .map(|function| CallNode {

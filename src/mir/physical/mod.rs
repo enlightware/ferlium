@@ -35,8 +35,8 @@ use crate::{
         value::{LiteralValue, VariantPayloadStorage},
     },
     mir::{
-        BlockId, DebugLocation, Function, Operation, OperationKind, ParameterId, ParameterKind,
-        ResultTransport, Value, ValueId,
+        BlockId, DebugLocation, Function, FunctionBodies, Operation, OperationKind, ParameterId,
+        ParameterKind, ResultTransport, Value, ValueId,
         builder::FunctionBuilder,
         edit::FunctionEdit,
         pass::{
@@ -424,7 +424,7 @@ impl Error for BackendReadinessError {}
 /// Physical MIR whose readiness invariants have been checked.
 pub(crate) struct BackendReadyMirArtifacts {
     module: ModuleId,
-    entries: Vec<Option<Function>>,
+    entries: FunctionBodies,
     direct_entries: DirectEntries,
     /// Derived after every physical transformation. Any later pass that changes function or
     /// evidence-catalog references must rebuild this map before execution.
@@ -476,7 +476,12 @@ impl BackendReadyMirArtifacts {
     }
 
     pub(crate) fn get(&self, id: LocalFunctionId) -> Option<&Function> {
-        self.entries.get(id.as_index())?.as_ref()
+        self.entries.get(id)?.as_ref()
+    }
+
+    /// The body of every entry, by its id.
+    pub(crate) fn bodies(&self) -> &FunctionBodies {
+        &self.entries
     }
 
     pub(crate) fn native_optional_payload(&self, function: FunctionId) -> Option<Type> {
@@ -580,33 +585,30 @@ fn expand_physical_mir(
     env: ModuleEnv<'_>,
     known: &KnownCallees,
     optimize_pre_expansion: bool,
-) -> Result<Vec<Option<Function>>, BackendReadinessError> {
+) -> Result<FunctionBodies, BackendReadinessError> {
     assert_eq!(
         env.current.module_id(),
         module,
         "physical lowering needs the source module's environment"
     );
     let mut entries = semantic.cloned_entries();
-    let helper_base = FunctionId::new(module, LocalFunctionId::from_index(entries.len()));
+    let helper_base = FunctionId::new(module, entries.next_id());
     let mut lowerer = PhysicalLowerer::new(helper_base, env, known);
     let buffer_entries = buffer::entries(env);
-    for (index, specialization) in semantic.specializations().iter().enumerate() {
-        let local = LocalFunctionId::from_index(semantic.len() + index);
+    for (local, specialization) in semantic.enumerate_specializations() {
         lowerer
             .originals
             .insert(FunctionId::new(module, local), specialization.original);
     }
     // Populate retained addressors first so later projections reuse their original identities.
-    for (index, entry) in entries.iter_mut().enumerate() {
+    for (local, entry) in entries.iter_enumerated_mut() {
         if entry.is_some() {
             continue;
         }
-        if let Some(source) = env
-            .current
-            .get_function_by_id(LocalFunctionId::from_index(index))
+        if let Some(source) = env.current.get_function_by_id(local)
             && let CallableOrigin::StructuralFieldAddressor { field_index } = source.origin
         {
-            let function = FunctionId::new(module, LocalFunctionId::from_index(index));
+            let function = FunctionId::new(module, local);
             let signature = &source.definition.ty_scheme.ty;
             let [receiver] = signature.args.as_slice() else {
                 return Err(BackendReadinessError::InvalidProductProjection { function });
@@ -624,7 +626,7 @@ fn expand_physical_mir(
                 aggregate_ty: receiver.ty,
                 field_index,
             };
-            let mut body = build_product_addressor(&key, &spec, index, known, env);
+            let mut body = build_product_addressor(&key, &spec, local.as_index(), known, env);
             body.name = env
                 .current
                 .get_function_name_by_id(function.function)
@@ -652,9 +654,8 @@ fn expand_physical_mir(
             *entry = Some(body);
         }
     }
-    for (index, entry) in entries.iter_mut().enumerate() {
+    for (local, entry) in entries.iter_enumerated_mut() {
         if let Some(body) = entry.take() {
-            let local = LocalFunctionId::from_index(index);
             let function = FunctionId::new(module, local);
             let original = semantic
                 .specialization(local)
@@ -716,13 +717,8 @@ fn expand_physical_mir(
                     body
                 },
             );
-        } else if let Some(&kind) =
-            buffer_entries.get(&FunctionId::new(module, LocalFunctionId::from_index(index)))
-        {
-            *entry = Some(lowerer.lower_buffer_entry(
-                FunctionId::new(module, LocalFunctionId::from_index(index)),
-                kind,
-            )?);
+        } else if let Some(&kind) = buffer_entries.get(&FunctionId::new(module, local)) {
+            *entry = Some(lowerer.lower_buffer_entry(FunctionId::new(module, local), kind)?);
         }
     }
     entries.extend(lowerer.helpers.into_iter().map(Some));
@@ -732,14 +728,13 @@ fn expand_physical_mir(
 /// Forget the result on every failing exit, after all of the exit's cleanup: releasing a variant
 /// payload reads its shell's tag. Forgetting an absent result is harmless and costs no code.
 fn clear_result_on_failure(body: Function) -> Function {
-    let Some(index) = body
+    let Some(result) = body
         .parameters()
-        .iter()
         .position(|parameter| parameter.kind == ParameterKind::Return)
     else {
         return body;
     };
-    let result = Value::Parameter(ParameterId::from_index(index));
+    let result = Value::Parameter(result);
     let mut edit = FunctionEdit::new(body);
     let exits = edit
         .blocks()
@@ -761,13 +756,13 @@ fn clear_result_on_failure(body: Function) -> Function {
 
 /// Rebuild process-local bindings and derived catalogs, then verify lowered or restored bodies.
 pub(crate) fn prepare_physical_mir(
-    entries: Vec<Option<Function>>,
+    entries: FunctionBodies,
     direct_entries: DirectEntries,
     semantic: &MirArtifacts,
     env: ModuleEnv<'_>,
 ) -> Result<BackendReadyMirArtifacts, BackendReadinessError> {
     let module = env.current.module_id();
-    let helper_base = FunctionId::new(module, LocalFunctionId::from_index(semantic.entry_count()));
+    let helper_base = FunctionId::new(module, semantic.next_entry_id());
     let buffer_entries = buffer::entries(env);
     let references = PhysicalEvidenceReferences::collect(&entries);
     let dictionaries =
@@ -777,9 +772,9 @@ pub(crate) fn prepare_physical_mir(
         collect_native_signatures(&entries, &dictionaries, &subscripts, env, &buffer_entries)?;
     let native_requirements = NativeRequirements::collect(&entries, &native_signatures, env)
         .map_err(BackendReadinessError::NativeRequirement)?;
-    for (index, body) in entries.iter().enumerate() {
+    for (local, body) in entries.iter_enumerated() {
         if let Some(body) = body {
-            let id = FunctionId::new(module, LocalFunctionId::from_index(index));
+            let id = FunctionId::new(module, local);
             let original = semantic
                 .specialization(id.function)
                 .map_or(id, |specialization| specialization.original);
@@ -812,7 +807,7 @@ pub(crate) fn prepare_physical_mir(
 /// their matching runtime bindings.
 // TODO: Verify indirect script-call failure transport once machine signatures are available.
 fn collect_native_signatures(
-    entries: &[Option<Function>],
+    entries: &FunctionBodies,
     dictionaries: &PhysicalDictionaryCatalog,
     subscripts: &PhysicalSubscriptCatalog,
     env: ModuleEnv<'_>,
@@ -879,7 +874,7 @@ fn collect_native_signatures(
         if buffer_entries.contains_key(&function) {
             if function.module == env.current.module_id()
                 && entries
-                    .get(function.function.as_index())
+                    .get(function.function)
                     .and_then(Option::as_ref)
                     .is_none()
             {
@@ -2937,9 +2932,8 @@ fn verify_physical_mir(
     verify_dictionary_catalog(artifacts)?;
     verify_subscript_catalog(artifacts)?;
     let module = artifacts.module;
-    for index in 0..artifacts.entry_count() {
-        let function = LocalFunctionId::from_index(index);
-        let Some(body) = artifacts.get(function) else {
+    for (function, body) in artifacts.bodies().iter_enumerated() {
+        let Some(body) = body else {
             continue;
         };
         let function_id = FunctionId::new(module, function);
@@ -3680,7 +3674,7 @@ mod tests {
         hir::native_functions::NativeOptionalFnN,
         module::{
             Module, ModuleEnv, Path, SubscriptDefinition, SubscriptMember, SubscriptSignature,
-            TraitDictionaryEntry, Visibility, YieldProvenance,
+            TraitDictionaryEntry, Visibility, YieldProvenance, id::IdVec,
         },
         std::{
             STD_MODULE_ID, buffer::expected_primitives, math::int_type, option::option_type,
@@ -4213,7 +4207,7 @@ mod tests {
             let subscripts =
                 PhysicalSubscriptCatalog::from_module(module_id, module, env, &references);
             collect_native_signatures(
-                &[None],
+                &IdVec::from([None]),
                 &dictionaries,
                 &subscripts,
                 env,
@@ -4825,7 +4819,7 @@ mod tests {
             ),
         );
         builder.set_terminator(entry, Terminator::ret(span));
-        let entries = [Some(builder.finish_unverified())];
+        let entries = IdVec::from([Some(builder.finish_unverified())]);
         let references = PhysicalEvidenceReferences::collect(&entries);
         let source = session.expect_fresh_module(module);
         let env = ModuleEnv::new(source, session.raw_modules());
@@ -4833,7 +4827,7 @@ mod tests {
         let subscripts = PhysicalSubscriptCatalog::from_module(module, source, env, &references);
         let physical = BackendReadyMirArtifacts {
             module,
-            entries: entries.into(),
+            entries,
             direct_entries: DirectEntries::default(),
             native_requirements: NativeRequirements::default(),
             dictionaries,

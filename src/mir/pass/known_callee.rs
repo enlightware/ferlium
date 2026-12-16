@@ -584,8 +584,8 @@ impl KnownCallees {
                 .iter()
                 .map(|(known, function, _)| (*function, *known)),
         );
-        by_id.extend(resolver.std_module.functions.iter().enumerate().filter_map(
-            |(index, function)| {
+        by_id.extend(resolver.std_module.functions.iter_enumerated().filter_map(
+            |(id, function)| {
                 let CallableOrigin::BufferPrimitive(primitive) = function.origin else {
                     return None;
                 };
@@ -593,7 +593,7 @@ impl KnownCallees {
                     return None;
                 }
                 Some((
-                    FunctionId::new(STD_MODULE_ID, LocalFunctionId::from_index(index)),
+                    FunctionId::new(STD_MODULE_ID, id),
                     KnownCallee::Buffer(primitive),
                 ))
             },

@@ -16,7 +16,7 @@ use crate::{
         value::{Constant, ConstantId},
     },
     module::{
-        FunctionId, ModuleEnv,
+        FunctionId, LocalFunctionId, ModuleEnv,
         id::{Id, IdVec},
     },
     std::value::TypeLayoutEnv,
@@ -109,6 +109,9 @@ impl BasicBlock {
         (self.operations, self.terminator)
     }
 }
+
+/// The body of each function of a module, by its id; a function without a script body has none.
+pub type FunctionBodies = IdVec<LocalFunctionId, Option<Function>>;
 
 /// A canonical Ferlium MIR function.
 ///

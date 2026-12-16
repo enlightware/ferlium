@@ -27,7 +27,7 @@
 
 use crate::{
     compiler::Specialization,
-    mir::Function,
+    mir::FunctionBodies,
     module::{FunctionId, ModuleId},
 };
 
@@ -40,7 +40,7 @@ use super::specialization_table::{self, SpecializationTable};
 /// it is the difference between the bodies the optimizer built and the bodies it kept, which no
 /// other output states once the discarded ones are gone.
 pub(crate) fn drop_unreachable_specializations(
-    functions: &mut [Option<Function>],
+    functions: &mut FunctionBodies,
     specializations: Vec<Specialization>,
     module: ModuleId,
 ) -> (Vec<Specialization>, usize) {
@@ -60,7 +60,7 @@ pub(crate) fn drop_unreachable_specializations(
 
 /// Which specializations the declared bodies reach, directly or through another specialization.
 fn reachable(
-    functions: &[Option<Function>],
+    functions: &FunctionBodies,
     specializations: &[Specialization],
     table: SpecializationTable,
 ) -> Vec<bool> {
@@ -99,7 +99,7 @@ mod tests {
     /// assertions run inside rather than taking a copy — `Specialization` is deliberately not
     /// `Clone`.
     fn with_optimized_linalg(
-        check: impl FnOnce(ModuleId, &[Option<Function>], &[Specialization], usize),
+        check: impl FnOnce(ModuleId, &FunctionBodies, &[Specialization], usize),
     ) {
         let mut session = CompilerSession::new();
         session.set_mir_optimization(MirOptimization::Enabled);

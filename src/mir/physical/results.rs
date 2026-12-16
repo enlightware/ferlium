@@ -11,8 +11,8 @@ use crate::{
     containers::b,
     hir::{function::ArgConvention, value::LiteralValue},
     mir::{
-        BasicBlock, BlockId, DebugLocation, Function, Operation, OperationKind, Parameter,
-        ParameterId, ParameterKind, Value,
+        BasicBlock, BlockId, DebugLocation, Function, FunctionBodies, Operation, OperationKind,
+        Parameter, ParameterId, ParameterKind, Value,
         edit::FunctionEdit,
         operation::CallMetadata,
         results::{is_zero_sized_result, zero_sized_result},
@@ -53,24 +53,23 @@ pub(super) fn callable_targets(operation: &Operation) -> impl Iterator<Item = Fu
 /// Semantic bodies already use NoValue. Preserve the uniform callable entry, including for
 /// specializations used through evidence or callback thunks. Untyped physical helpers are direct-only.
 pub(super) fn select(
-    mut entries: Vec<Option<Function>>,
+    mut entries: FunctionBodies,
     env: ModuleEnv<'_>,
-) -> (Vec<Option<Function>>, DirectEntries) {
+) -> (FunctionBodies, DirectEntries) {
     let module = env.current.module_id();
     let mut direct = DirectEntries::default();
-    let count = entries.len();
-    for index in 0..count {
-        let local = LocalFunctionId::from_index(index);
-        if entries[index]
+    // The adapters' implementations are appended, so only the original entries are visited.
+    for local in entries.ids() {
+        if entries[local]
             .as_ref()
             .is_none_or(|body| body.result_convention() != CallResultConvention::NoValue)
         {
             continue;
         }
-        let implementation = LocalFunctionId::from_index(entries.len());
-        let body = entries[index].take().unwrap();
+        let implementation = entries.next_id();
+        let body = entries[local].take().unwrap();
         let Some(result_ty) = body.direct_result_type() else {
-            entries[index] = Some(body);
+            entries[local] = Some(body);
             continue;
         };
         let mut parameters = body.parameters().clone();
@@ -78,7 +77,7 @@ pub(super) fn select(
             ty: result_ty,
             kind: ParameterKind::Return,
         });
-        entries[index] = Some(build_adapter(
+        entries[local] = Some(build_adapter(
             body.name,
             parameters,
             FunctionId::new(module, implementation),

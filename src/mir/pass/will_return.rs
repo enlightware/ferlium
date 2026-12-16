@@ -17,7 +17,10 @@
 use std::{collections::VecDeque, mem};
 
 use crate::{
-    mir::{BlockId, Function, Operation, OperationKind, Value, terminator::TerminatorKind},
+    mir::{
+        BlockId, Function, FunctionBodies, Operation, OperationKind, Value,
+        terminator::TerminatorKind,
+    },
     module::{
         FunctionId, LocalFunctionId, ModuleId,
         id::{Id, IdVec},
@@ -54,7 +57,7 @@ impl WillReturnSummaries {
     /// `Proven` through the monotone fixed point. A bodyless local function is native and therefore
     /// inherits the host termination contract.
     pub(crate) fn of_module(
-        bodies: &[Option<Function>],
+        bodies: &FunctionBodies,
         components: &[Vec<LocalFunctionId>],
         module: ModuleId,
         external: &dyn Fn(FunctionId) -> WillReturn,
@@ -68,7 +71,7 @@ impl WillReturnSummaries {
                     if of[id.as_index()] == WillReturn::Proven {
                         continue;
                     }
-                    let derived = match &bodies[id.as_index()] {
+                    let derived = match &bodies[id] {
                         Some(body) => derive(body, module, &of, external),
                         None => WillReturn::Proven,
                     };

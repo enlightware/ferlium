@@ -410,10 +410,7 @@ fn physical_operations(
     mut visit: impl FnMut(&Operation) -> bool,
 ) -> bool {
     for module in program.modules() {
-        for index in 0..module.entry_count() {
-            let Some(body) = module.get(LocalFunctionId::from_index(index)) else {
-                continue;
-            };
+        for body in module.bodies().iter().flatten() {
             for block in body.blocks() {
                 let block = body.block(block);
                 if block.operations().iter().any(&mut visit) {
@@ -952,10 +949,7 @@ fn exported_function_operators<'a>(bytes: &'a [u8], name: &str) -> Vec<Operator<
 
 fn calls_borrowed_subscript_member(program: &ResolvedPhysicalProgram<'_>) -> bool {
     for module in program.modules() {
-        for index in 0..module.entry_count() {
-            let Some(body) = module.get(LocalFunctionId::from_index(index)) else {
-                continue;
-            };
+        for body in module.bodies().iter().flatten() {
             let borrowed = body
                 .blocks()
                 .flat_map(|block| {
@@ -1080,10 +1074,7 @@ fn wasm_codegen_subscript_call_clone_and_stack_reclamation() {
     with_raw_program(&session, entry, |program| {
         let mut dynamic_after_yield = false;
         for module in program.modules() {
-            for index in 0..module.entry_count() {
-                let Some(body) = module.get(LocalFunctionId::from_index(index)) else {
-                    continue;
-                };
+            for body in module.bodies().iter().flatten() {
                 for block in body.blocks() {
                     let TerminatorKind::Yield { resume, .. } = body.block(block).terminator().kind
                     else {
@@ -4015,10 +4006,8 @@ fn wasm_codegen_cleanup_failures_and_immediate_propagation() {
             .iter()
             .find(|module| module.module() == entry.module)
             .unwrap();
-        let mut entries = (0..module.entry_count())
-            .map(|index| module.get(LocalFunctionId::from_index(index)).cloned())
-            .collect::<Vec<_>>();
-        let body = entries[entry.function.as_index()].take().unwrap();
+        let mut entries = module.bodies().clone();
+        let body = entries[entry.function].take().unwrap();
         let FunctionParts {
             name,
             result_convention: convention,
@@ -4047,7 +4036,7 @@ fn wasm_codegen_cleanup_failures_and_immediate_propagation() {
             Vec::new(),
             Terminator::propagate_error(Location::new_synthesized()),
         ));
-        entries[entry.function.as_index()] = Some(crate::mir::Function::new(
+        entries[entry.function] = Some(crate::mir::Function::new(
             name,
             convention,
             direct_result_type,

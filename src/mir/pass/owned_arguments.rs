@@ -37,9 +37,9 @@ use crate::{
     containers::{DenseBitSet, b},
     hir::function::ArgConvention,
     mir::{
-        self, BlockId, CallMetadata, Function, Operation, OperationKind, ParameterId,
-        ParameterKind, ValueId, dominance::Dominance, edit::FunctionEdit, role::ValueRoles,
-        terminator::TerminatorKind,
+        self, BlockId, CallMetadata, Function, FunctionBodies, Operation, OperationKind,
+        ParameterId, ParameterKind, ValueId, dominance::Dominance, edit::FunctionEdit,
+        role::ValueRoles, terminator::TerminatorKind,
     },
     module::{
         FunctionId, LocalFunctionId, ModuleEnv, ModuleId,
@@ -92,7 +92,7 @@ struct VariantFactory<'a> {
 /// are derived from that stable snapshot; generated bodies are accumulated separately, so one
 /// cannot change a later admission decision.
 pub(crate) fn forward_owned_arguments(
-    functions: &mut [Option<Function>],
+    functions: &mut FunctionBodies,
     specializations: &mut Vec<Specialization>,
     module: ModuleId,
     env: ModuleEnv<'_>,
@@ -141,15 +141,11 @@ pub(crate) fn forward_owned_arguments(
     // cloning every one before finding out whether any caller changes.
     let (mut rewritten, generated_specializations) = {
         let mut sources = functions
-            .iter()
-            .enumerate()
-            .map(|(index, body)| {
+            .iter_enumerated()
+            .map(|(function, body)| {
                 body.as_ref().map(|body| SourceBody {
                     body,
-                    original: FunctionId {
-                        module,
-                        function: LocalFunctionId::from_index(index),
-                    },
+                    original: FunctionId { module, function },
                     is_specialization: false,
                 })
             })

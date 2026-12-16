@@ -19,7 +19,9 @@ use crate::{
         physical::{BackendReadyMirArtifacts, prepare_physical_mir},
     },
     module::{
-        FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleId, function::CallableOrigin, id::Id,
+        FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleId,
+        function::CallableOrigin,
+        id::{Id, IdVec},
     },
     types::r#type::{ArgumentId, BareNativeTypeB, TypeKind},
 };
@@ -32,7 +34,7 @@ pub(crate) struct CompiledPhysicalMirSnapshot {
     build_fingerprint: String,
     parent_checksum: CacheChecksum,
     types: SnapshotTypeGraph,
-    functions: Vec<Option<SnapshotMirFunction>>,
+    functions: IdVec<LocalFunctionId, Option<SnapshotMirFunction>>,
     direct_entries: Vec<(LocalFunctionId, LocalFunctionId)>,
     native: NativeBindings,
     /// The module's whole inline table once this stage was built; see [`InlineSites::restore`].
@@ -49,10 +51,11 @@ impl CompiledPhysicalMirSnapshot {
         let catalog = NativeTypeCatalog::std();
         let name = |native: &BareNativeTypeB| catalog.canonical_name(native);
         let mut graph = SnapshotTypeGraphBuilder::new(&name);
-        let functions = (0..artifacts.entry_count())
-            .map(|index| {
-                artifacts
-                    .get(LocalFunctionId::from_index(index))
+        let functions = artifacts
+            .bodies()
+            .iter()
+            .map(|body| {
+                body.as_ref()
                     .map(|body| SnapshotMirFunction::capture(body, &mut graph))
                     .transpose()
             })
@@ -105,9 +108,8 @@ impl CompiledPhysicalMirSnapshot {
                 "physical snapshot omits entry slots".into(),
             ));
         }
-        for (index, body) in self.functions.iter().enumerate() {
-            let id = LocalFunctionId::from_index(index);
-            let requires_body = index >= optimized.entry_count()
+        for (id, body) in self.functions.iter_enumerated() {
+            let requires_body = id.as_index() >= optimized.entry_count()
                 || optimized.get(id).is_some()
                 || module.get_function_by_id(id).is_some_and(|function| {
                     matches!(
@@ -379,7 +381,7 @@ mod tests {
         );
         for (function, primitive) in expected_primitives(module) {
             let mut malformed = decoded.clone();
-            malformed.functions[function.as_index()] = None;
+            malformed.functions[function] = None;
             assert!(
                 matches!(restore(&malformed), Err(SnapshotError::InvalidMir(message))
                     if message.contains("required body")),
@@ -393,7 +395,7 @@ mod tests {
             Err(SnapshotError::InvalidMir(_))
         ));
         let mut malformed = decoded;
-        malformed.functions.clear();
+        malformed.functions = IdVec::new();
         assert!(matches!(
             restore(&malformed),
             Err(SnapshotError::InvalidMir(_))
