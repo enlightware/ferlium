@@ -16,7 +16,7 @@ use crate::{
     FxHashMap,
     ast::{self, PatternType, PropertyAccess},
     containers::iterable_to_string,
-    format::FormatWith,
+    format::{FormatWith, escape_identifier},
     module::{
         GenericNames, GenericScope, ImplHeader, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId,
         TypeDefId, id::Id, path::Path,
@@ -462,6 +462,14 @@ pub enum MissingRequirement {
     WhereClause(String),
     /// A description that has no source form.
     Description(String),
+}
+
+pub fn undeclared_assignment_message(name: Ustr, needs_mut: bool) -> String {
+    let name = escape_identifier(&name);
+    let binding = if needs_mut { "let mut" } else { "let" };
+    format!(
+        "Cannot assign to undeclared variable `{name}`. Use `{binding} {name} = …;` to declare it"
+    )
 }
 
 pub(crate) fn missing_variants_message(ty: &str, missing: &[Ustr]) -> String {
@@ -1367,6 +1375,11 @@ pub enum CompilationErrorImpl<S: Scope> {
         /// The last type argument and the effects after it, if that argument is a function type.
         function_type_span: Option<Location>,
     },
+    UndeclaredAssignment {
+        name: Ustr,
+        span: Location,
+        needs_mut: bool,
+    },
     MutabilityMustBe {
         source_span: Location,
         reason_span: Location,
@@ -2170,6 +2183,18 @@ impl FormatWith<SourceTable> for CompilationError {
                     fmt_span(expected_span),
                     got,
                     fmt_span(got_span)
+                )
+            }
+            UndeclaredAssignment {
+                name,
+                span,
+                needs_mut,
+            } => {
+                write!(
+                    f,
+                    "{} in {}",
+                    undeclared_assignment_message(*name, *needs_mut),
+                    fmt_span(span)
                 )
             }
             MutabilityMustBe {
@@ -3298,6 +3323,17 @@ impl CompilationError {
                 got,
                 got_span,
             }),
+            UndeclaredAssignment {
+                name,
+                span,
+                needs_mut,
+            } => {
+                compilation_error!(UndeclaredAssignment {
+                    name,
+                    span,
+                    needs_mut
+                })
+            }
             MutabilityMustBe {
                 source_span,
                 reason_span,

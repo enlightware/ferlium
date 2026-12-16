@@ -16,8 +16,8 @@ use crate::{
         WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
         format_output_effect_mismatches, generic_fixed_by_impl_message,
         impl_effect_restriction_message, missing_value_message, missing_variants_message,
-        output_effect_not_chosen_message, overlap_effects_hint, undeclared_requirement_message,
-        wildcard_arm_message,
+        output_effect_not_chosen_message, overlap_effects_hint, undeclared_assignment_message,
+        undeclared_requirement_message, wildcard_arm_message,
     },
     module::id::Id,
     parser::location::SourceTable,
@@ -326,6 +326,14 @@ pub(super) fn compilation_error_to_data(
                 format!("Expected {expected} arguments, but {got} are provided here"),
             ),
         ],
+        UndeclaredAssignment {
+            name,
+            span,
+            needs_mut,
+        } => vec![error_data_from_location(
+            span,
+            undeclared_assignment_message(*name, *needs_mut),
+        )],
         MutabilityMustBe {
             source_span,
             reason_span,

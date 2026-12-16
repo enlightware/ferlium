@@ -549,6 +549,36 @@ fn mutability() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn undeclared_assignment() {
+    let mut session = TestSession::new();
+    for source in [
+        "x = 5",
+        "x += 5",
+        "x.a = 5",
+        "x[0] = 5",
+        "x.0 = 5",
+        "x.a += 5",
+        "fn f() { x = 5 }",
+        "r#match = 1",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(error.is_undeclared_assignment(), "{error:?}");
+    }
+    for source in ["let x = 1; x = 5", "fn x() { 1 } x = 5", "struct X; X = 5"] {
+        session
+            .fail_compilation(source)
+            .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
+    }
+    assert_val_eq!(session.run("let x = 5; x"), int(5));
+    assert_val_eq!(session.run("let mut x = 0; x += 5; x"), int(5));
+    assert_val_eq!(
+        session.run("let mut x = { a: [0] }; x.a[0] += 5; x.a[0]"),
+        int(5)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn ordinary_assignment_checks_destination_even_when_rhs_diverges() {
     for source in [
         "fn f() -> int { let x = 1; x = { return 1 }; 0 }",

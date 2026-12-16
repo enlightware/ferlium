@@ -91,6 +91,35 @@ fn repr_trait_id(env: &TypingEnv<'_>) -> TraitId {
     env.module_env.expect_std_trait_id(REPR_TRAIT_NAME)
 }
 
+enum IdentifierUse {
+    Value,
+    AssignmentTarget { needs_mut: bool },
+}
+
+/// Only unresolved names used as values can introduce structural variants.
+fn implicit_variant_tag(
+    env: &mut TypingEnv,
+    path: &ast::Path,
+    path_span: Location,
+    usage: IdentifierUse,
+) -> Result<Ustr, InternalCompilationError> {
+    let &[(name, span)] = path.segments.as_slice() else {
+        return Err(internal_compilation_error!(InvalidVariantConstructor {
+            span: path_span
+        }));
+    };
+    reject_reserved_name(name, span)?;
+    if let IdentifierUse::AssignmentTarget { needs_mut } = usage {
+        return Err(internal_compilation_error!(UndeclaredAssignment {
+            name,
+            span,
+            needs_mut,
+        }));
+    }
+    check_name((name, span), NameKind::ImplicitVariant, env.warnings);
+    Ok(name)
+}
+
 fn split_inferred_trait_associated_const_path(path: &ast::Path) -> Option<(ast::Path, UstrSpan)> {
     let (associated_const, trait_segments) = path.segments.split_last()?;
     if trait_segments.is_empty() {
@@ -1489,6 +1518,15 @@ impl TypeInference {
         env: &mut TypingEnv,
         expr_id: DExprId,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
+        self.infer_expr_for_use(env, expr_id, IdentifierUse::Value)
+    }
+
+    fn infer_expr_for_use(
+        &mut self,
+        env: &mut TypingEnv,
+        expr_id: DExprId,
+        usage: IdentifierUse,
+    ) -> Result<(NodeId, MutType), InternalCompilationError> {
         use ExprKind::*;
         use hir::{Node as N, NodeKind as K};
         let expr = &env.ast_arena[expr_id];
@@ -1675,17 +1713,10 @@ impl TypeInference {
                 }
                 // Otherwise, the name is neither a known variable or function, assume it to be a variant constructor
                 else {
-                    // Unresolved structural variants cannot be paths.
-                    if path.segments.len() > 1 {
-                        return Err(internal_compilation_error!(InvalidVariantConstructor {
-                            span: expr_span,
-                        }));
-                    }
-                    reject_reserved_name(path.segments[0].0, path.segments[0].1)?;
+                    let tag = implicit_variant_tag(env, path, expr_span, usage)?;
                     // Create a fresh type and add a constraint for that type to include this variant.
                     let variant_ty = self.fresh_type_var_ty();
                     let payload_ty = Type::unit();
-                    let tag = path.segments[0].0;
                     self.ty_constraints.push(TypeConstraint::Pub(
                         PubTypeConstraint::new_type_has_variant(
                             variant_ty, expr_span, tag, payload_ty, expr_span,
@@ -2266,13 +2297,12 @@ impl TypeInference {
                         (node, ty, MutType::constant(), effects)
                     }
                 } else {
-                    // Structural variants cannot be paths
-                    if data.path.segments.len() > 1 {
-                        return Err(internal_compilation_error!(InvalidVariantConstructor {
-                            span: data.path.segments[0].1,
-                        }));
-                    }
-                    reject_reserved_name(data.path.segments[0].0, data.path.segments[0].1)?;
+                    let tag = implicit_variant_tag(
+                        env,
+                        &data.path,
+                        data.path.segments[0].1,
+                        IdentifierUse::Value,
+                    )?;
                     // If it is not a known type def, assume it to be a variant constructor.
                     let (record_node, record_ty, effects) = self.infer_record(env, &fields)?;
                     let record_span =
@@ -2284,7 +2314,6 @@ impl TypeInference {
                         record_span,
                     ));
                     // Create a fresh type and add a constraint for that type to include this variant.
-                    let tag = data.path.segments[0].0;
                     let variant_ty = self.fresh_type_var_ty();
                     let payload_span = env.ir_arena[payload_node_id].span;
                     self.add_variant_construction_constraints(
@@ -4410,7 +4439,20 @@ impl TypeInference {
             bool,
         ) -> Result<(NodeId, Type), InternalCompilationError>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        let (root_node, root_mut) = self.infer_expr(env, place.root)?;
+        // A named subscript can take its receiver by value. Only ordinary field,
+        // tuple and index assignments require a mutable binding at the root.
+        let usage = match (chain_use, place.steps.first()) {
+            (
+                AccessChainUse::Destination,
+                Some(
+                    AccessChainStep::Field { .. }
+                    | AccessChainStep::Project { .. }
+                    | AccessChainStep::Index { .. },
+                ),
+            ) => IdentifierUse::AssignmentTarget { needs_mut: true },
+            _ => IdentifierUse::Value,
+        };
+        let (root_node, root_mut) = self.infer_expr_for_use(env, place.root, usage)?;
         let root_ty = env.ir_arena[root_node].ty;
         self.infer_access_chain_steps_with_body(
             env,
@@ -4814,7 +4856,13 @@ impl TypeInference {
                 |_, _, place, ty, _| Ok((place, ty)),
             )?
         } else {
-            self.infer_expr(env, place)?
+            self.infer_expr_for_use(
+                env,
+                place,
+                IdentifierUse::AssignmentTarget {
+                    needs_mut: operator.is_some(),
+                },
+            )?
         };
         let place_ty = env.ir_arena[place].ty;
         if !access_chain && place_ty != Type::never() {
@@ -7645,13 +7693,7 @@ impl TypeInference {
                     (node, ty, MutType::constant(), effects)
                 }
             } else {
-                // Structural variants cannot be paths
-                if path.segments.len() > 1 {
-                    return Err(internal_compilation_error!(InvalidVariantConstructor {
-                        span: path_span,
-                    }));
-                }
-                reject_reserved_name(path.segments[0].0, path.segments[0].1)?;
+                let tag = implicit_variant_tag(env, path, path_span, IdentifierUse::Value)?;
                 // If it is not a known function or trait or type def, assume it to be a variant constructor.
                 let (payload_node_ids, payload_types, effects, diverges) =
                     self.infer_exprs_drop_mut_until_never(env, args)?;
@@ -7687,7 +7729,6 @@ impl TypeInference {
                         }
                     };
                     // Create a fresh type and add a constraint for that type to include this variant.
-                    let tag = path.segments[0].0;
                     let variant_ty = self.fresh_type_var_ty();
                     let payload_span = env.ir_arena[payload_node_id].span;
                     self.add_variant_construction_constraints(

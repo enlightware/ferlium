@@ -1299,6 +1299,39 @@ mod tests {
     }
 
     #[test]
+    fn undeclared_assignment_reports_only_the_target() {
+        use crate::{LintLevel, LintLevels};
+        for capitalization in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {
+            let mut session = CompilerSession::new();
+            session.set_lint_levels(LintLevels {
+                capitalization,
+                ..Default::default()
+            });
+            let mut compiler = Compiler::new_with_session_and_uses(session, Uses::new_with_std());
+            let report = compiler.compile_report("let é = 1; coût = é");
+            assert!(!report.succeeded);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{:?}", report.diagnostics)
+            };
+            assert_eq!(error.severity, DiagnosticSeverity::Error);
+            assert_eq!((error.from, error.to), (11, 15));
+            assert_eq!(
+                error.text,
+                "Cannot assign to undeclared variable `coût`. Use `let coût = …;` to declare it"
+            );
+            for source in ["x += 1", "x.a = 5", "x[0] = 5", "x.0 = 5", "x.a[0].b += 1"] {
+                let report = compiler.compile_report(source);
+                let [error] = report.diagnostics.as_slice() else {
+                    panic!("{source}: {:?}", report.diagnostics)
+                };
+                assert_eq!(error.severity, DiagnosticSeverity::Error);
+                assert_eq!((error.from, error.to), (0, 1));
+                assert!(error.text.contains("`let mut x = …;`"));
+            }
+        }
+    }
+
+    #[test]
     fn denied_capitalization_reports_only_the_unresolved_name() {
         use crate::{LintLevel, LintLevels};
         let mut session = CompilerSession::new();

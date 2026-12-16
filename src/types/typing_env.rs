@@ -11,9 +11,8 @@ use crate::{
     ast::{self, DExprArena, UstrSpan},
     compiler::{
         CompilationCapabilities,
-        diagnostics::{CompilationWarning, NameKind},
+        diagnostics::CompilationWarning,
         error::{InternalCompilationError, UnsafeFeature},
-        lints::check_name,
     },
     hir::{
         LoopId, NodeArena, NodeId, UNodeId,
@@ -27,7 +26,6 @@ use crate::{
     std::{STD_MODULE_ID, array::array_type as std_array_type},
     types::{
         mutability::MutType,
-        never::NEVER_NAME,
         r#trait::TraitMethodIndex,
         r#type::{CallResultConvention, SubscriptMemberType, SubscriptType, Type, TypeVar},
         type_inference::substitution::InstSubst,
@@ -500,13 +498,6 @@ impl<'m> TypingEnv<'m> {
         path: &ast::Path,
     ) -> Result<Option<TypeDefLookupResult>, InternalCompilationError> {
         let result = self.module_env.type_def_for_construction(path)?;
-        // A named constructor uses a spelling chosen by its defining module.
-        if result.is_none()
-            && let [tag] = path.segments.as_slice()
-            && tag.0 != NEVER_NAME
-        {
-            check_name(*tag, NameKind::ImplicitVariant, self.warnings);
-        }
         Ok(result.map(|td| {
             if let Some(module_id) = td.0 {
                 self.new_deps.insert(module_id);

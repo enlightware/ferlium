@@ -10,7 +10,7 @@ use std::{env, fs};
 use ariadne::{Label, Source};
 use ferlium::compiler::error::{
     CALLABLE_ARGUMENT_HINT, CompilationError, CompilationErrorImpl, LocatedError,
-    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat,
+    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat, undeclared_assignment_message,
 };
 use ferlium::format::FormatWith;
 use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
@@ -137,6 +137,20 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
                 ))
                 .with_label(Label::new(expected_span).with_color(Color::Blue))
                 .with_label(Label::new(got_span).with_color(Color::Magenta))
+                .finish()
+                .eprint(&mut cache)
+                .unwrap();
+        }
+        UndeclaredAssignment {
+            name,
+            span,
+            needs_mut,
+        } => {
+            let span = Span(*span);
+            Report::build(ReportKind::Error, span)
+                .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
+                .with_message(undeclared_assignment_message(*name, *needs_mut))
+                .with_label(Label::new(span).with_color(Color::Blue))
                 .finish()
                 .eprint(&mut cache)
                 .unwrap();
