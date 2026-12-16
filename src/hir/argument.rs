@@ -10,7 +10,7 @@
 use super::{self as hir, Node, NodeArena, NodeId, NodeKind, PendingArgument, assignment};
 use crate::{
     containers::{SVec2, b},
-    module::{LocalDecl, LocalDeclId, id::Id},
+    module::{LocalDeclId, LocalDecls},
 };
 
 /// Places the pending arguments under `node` whose mode is known, and adds to `needs_value`
@@ -19,7 +19,7 @@ use crate::{
 pub(crate) fn place_arguments(
     arena: &mut NodeArena,
     node: NodeId,
-    locals: &mut [LocalDecl],
+    locals: &mut LocalDecls,
     needs_value: &mut Vec<NodeId>,
 ) {
     for child in arena[node].kind.child_node_ids() {
@@ -35,7 +35,7 @@ pub(crate) fn place_arguments(
         argument.binding,
         argument.body,
     );
-    let local = &mut locals[binding.as_index()];
+    let local = &mut locals[binding];
     if local.mut_ty.is_variable() {
         return;
     }
@@ -101,7 +101,7 @@ fn graft(arena: &mut NodeArena, chain: NodeId, place: NodeId, body: NodeId) -> N
 fn release(
     arena: &NodeArena,
     pending: &PendingArgument,
-    locals: &mut [LocalDecl],
+    locals: &mut LocalDecls,
     argument: Option<hir::DrivenArgument>,
 ) {
     let Some(argument) = argument else {
@@ -113,7 +113,7 @@ fn release(
             NodeKind::WithYielded(opener) => opener.binding,
             _ => unreachable!("an opener binds a place"),
         };
-        let opened_for = &mut locals[binding.as_index()].driven_argument;
+        let opened_for = &mut locals[binding].driven_argument;
         if opened_for
             .is_some_and(|other| other.call == argument.call && other.index == argument.index)
         {

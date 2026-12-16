@@ -37,7 +37,10 @@ use crate::{
         },
     },
     internal_compilation_error,
-    module::{FunctionDebugInfo, GenericScope, ModuleEnv, ModuleId, id::Id},
+    module::{
+        FunctionDebugInfo, GenericScope, ModuleEnv, ModuleId,
+        id::{Id, IdVec},
+    },
     primitive::BufferPrimitive,
     types::{
         effects::EffectVar,
@@ -203,27 +206,26 @@ pub type ULocalDecl = LocalDecl<Unelaborated>;
 
 /// A local declaration after local ownership/value elaboration.
 pub type ELocalDecl = LocalDecl<Elaborated>;
+
+/// The local declarations of a function, by their ids.
+pub type LocalDecls<P = Unelaborated> = IdVec<LocalDeclId, LocalDecl<P>>;
 impl<P: HirPhase> LocalDecl<P> {
     pub fn as_fn_arg_type(&self) -> FnArgType {
         FnArgType::new(self.ty, self.mut_ty)
     }
 
-    pub fn push_with_next_slot(
-        locals: &mut Vec<LocalDecl<P>>,
-        mut local: LocalDecl<P>,
-    ) -> LocalDeclId {
-        let id = LocalDeclId::from_index(locals.len());
-        local.slot = LocalFrameSlot::from_index(id.as_index());
-        locals.push(local);
-        id
+    pub fn push_with_next_slot(locals: &mut LocalDecls<P>, mut local: LocalDecl<P>) -> LocalDeclId {
+        // A local's slot is its position, as in `assign_sequential_slots`.
+        local.slot = LocalFrameSlot::from_index(locals.len());
+        locals.push(local)
     }
 
-    pub fn assign_sequential_slots(locals: &mut [LocalDecl<P>]) {
+    pub fn assign_sequential_slots(locals: &mut LocalDecls<P>) {
         Self::assign_slots_with_prefix(locals, 0);
     }
 
     /// Assign slots `[prefix_count, prefix_count + locals.len())` to `locals`.
-    pub fn assign_slots_with_prefix(locals: &mut [LocalDecl<P>], prefix_count: usize) {
+    pub fn assign_slots_with_prefix(locals: &mut LocalDecls<P>, prefix_count: usize) {
         for (index, local) in locals.iter_mut().enumerate() {
             local.slot = LocalFrameSlot::from_index(prefix_count + index);
         }
@@ -530,7 +532,7 @@ pub struct PendingModuleFunction {
     pub code: PendingScriptFunction,
     pub spans: Option<ModuleFunctionSpans>,
     /// Local variable declarations for the function body, including arguments and any variables declared within the function.
-    pub locals: Vec<ULocalDecl>,
+    pub locals: LocalDecls,
 }
 
 /// A module function before HIR elaboration.
@@ -596,7 +598,7 @@ pub struct ModuleFunction {
     pub evidence_bindings: Vec<EvidenceBinding>,
     pub spans: Option<ModuleFunctionSpans>,
     /// Local variable declarations for the function body, including arguments and any variables declared within the function.
-    pub locals: Vec<ELocalDecl>,
+    pub locals: LocalDecls<Elaborated>,
     pub debug_info: FunctionDebugInfo,
 }
 
@@ -644,7 +646,7 @@ impl PendingModuleFunction {
         definition: CallableDefinition,
         code: PendingScriptFunction,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         Self::new_with_name(None, definition, code, spans, locals)
     }
@@ -654,7 +656,7 @@ impl PendingModuleFunction {
         definition: CallableDefinition,
         code: PendingScriptFunction,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         Self {
             name,
@@ -672,7 +674,7 @@ impl PendingModuleFunction {
         body: PendingFunctionBody,
         runtime_arg_count: usize,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         Self::from_body_with_name(None, definition, body, runtime_arg_count, spans, locals)
     }
@@ -683,7 +685,7 @@ impl PendingModuleFunction {
         body: PendingFunctionBody,
         runtime_arg_count: usize,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         Self::new_with_name(
             name,
@@ -743,20 +745,20 @@ impl PendingModuleFunction {
                 }));
             }
             let visible_arg_count = self.definition.arg_names.len();
-            let base_parameter_index = if visible_arg_count == 0 {
+            let base_parameter = if visible_arg_count == 0 {
                 None
             } else {
                 // This assumes runtime_arg_count includes every hidden runtime
                 // local allocated before visible parameters. Dictionary/bound
                 // evidence is not stored in this locals prefix today.
-                Some(
+                Some(LocalDeclId::from_index(
                     self.code
                         .runtime_arg_count
                         .checked_sub(visible_arg_count)
                         .expect("runtime argument count should include visible arguments"),
-                )
+                ))
             };
-            Some((base_parameter_index, self.subscript_definition_subject()))
+            Some((base_parameter, self.subscript_definition_subject()))
         } else {
             None
         };
@@ -776,11 +778,11 @@ impl PendingModuleFunction {
                 ctx.trait_solver.others,
             )?;
         }
-        if let Some((base_parameter_index, subject)) = place_return_check {
+        if let Some((base_parameter, subject)) = place_return_check {
             check_elaborated_place_return_roots(
                 dst_arena,
                 elaborated.root,
-                base_parameter_index,
+                base_parameter,
                 subject,
                 ctx.trait_solver.others,
             )?;
@@ -818,7 +820,7 @@ impl ModuleFunction {
         code: Function,
         parameter_passing: Vec<ArgConvention>,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ELocalDecl>,
+        locals: LocalDecls<Elaborated>,
     ) -> Self {
         check_parameter_passing_len(&definition, &parameter_passing);
         let debug_info = FunctionDebugInfo::from_locals(&locals);
@@ -838,12 +840,12 @@ impl ModuleFunction {
         definition: CallableDefinition,
         code: Function,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         let locals = locals
             .into_iter()
             .map(ULocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<LocalDecls<Elaborated>>();
         let parameter_passing = parameter_passing_from_code(&definition, &code);
         let debug_info = FunctionDebugInfo::from_locals(&locals);
         Self {
@@ -865,12 +867,12 @@ impl ModuleFunction {
         definition: CallableDefinition,
         code: Function,
         spans: Option<ModuleFunctionSpans>,
-        locals: Vec<ULocalDecl>,
+        locals: LocalDecls,
     ) -> Self {
         let locals = locals
             .into_iter()
             .map(ULocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<LocalDecls<Elaborated>>();
         let parameter_passing = parameter_passing_from_code(&definition, &code);
         Self {
             definition,
@@ -887,7 +889,7 @@ impl ModuleFunction {
     }
 
     pub fn new_without_spans_nor_locals(definition: CallableDefinition, code: Function) -> Self {
-        Self::new_without_debug_info(definition, code, None, Vec::new())
+        Self::new_without_debug_info(definition, code, None, IdVec::new())
     }
 
     pub fn placeholder(definition: CallableDefinition, spans: Option<ModuleFunctionSpans>) -> Self {
@@ -900,7 +902,7 @@ impl ModuleFunction {
             parameter_passing: Vec::new(),
             evidence_bindings: Vec::new(),
             spans,
-            locals: Vec::new(),
+            locals: IdVec::new(),
             debug_info: FunctionDebugInfo::default(),
         }
     }
@@ -915,7 +917,7 @@ impl ModuleFunction {
             field_index,
             hidden_argument_count,
         )) as Function;
-        let mut function = Self::new(definition, code, None, Vec::new());
+        let mut function = Self::new(definition, code, None, IdVec::new());
         function.origin = CallableOrigin::StructuralFieldAddressor { field_index };
         function
     }
@@ -949,7 +951,7 @@ impl ModuleFunction {
     }
 
     /// Generate, from the definition and the spans, the local variable declarations for the function arguments.
-    pub fn gen_locals_no_bounds(&self) -> Vec<ULocalDecl> {
+    pub fn gen_locals_no_bounds(&self) -> LocalDecls {
         let (arg_locations, scope): (Box<dyn Iterator<Item = Location>>, Location) =
             if let Some(spans) = &self.spans {
                 (b(spans.args.iter().map(|&(span, _)| span)), spans.span)

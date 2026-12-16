@@ -6,7 +6,7 @@ use crate::{
     compiler::error::InternalCompilationError,
     containers::SVec2,
     hir::{self, NodeArena, NodeId, value_dispatch::trait_apply_generated_with_locals},
-    module::{LocalDecl, PendingFunctionBody, TraitId, TraitImplId},
+    module::{LocalDecls, PendingFunctionBody, TraitId, TraitImplId, id::IdVec},
     types::effects::EffType,
     types::r#trait::{DerivedRequirements, Deriver, TraitMethodIndex, structural_members},
     types::trait_solver::TraitSolver,
@@ -76,7 +76,7 @@ impl Deriver for ProductValueDeriver {
         assert!(ty.is_constant());
 
         let mut body_arena = NodeArena::default();
-        let mut locals = Vec::new();
+        let mut locals = IdVec::new();
         let n = |arena: &mut NodeArena, kind: hir::NodeKind, ty: Type| -> NodeId {
             arena.alloc(hir::Node::new(
                 kind,
@@ -86,26 +86,25 @@ impl Deriver for ProductValueDeriver {
             ))
         };
 
-        let mut build_member_value =
-            |arena: &mut NodeArena, locals: &mut Vec<LocalDecl>, member_ty| {
-                solver.solve_impl_method(
-                    trait_id,
-                    &[member_ty],
-                    TraitMethodIndex::new(0),
-                    span,
-                    arena,
-                )?;
-                trait_apply_generated_with_locals(
-                    arena,
-                    locals,
-                    solver,
-                    trait_id,
-                    vec![member_ty],
-                    TraitMethodIndex::new(0),
-                    std::iter::empty(),
-                    span,
-                )
-            };
+        let mut build_member_value = |arena: &mut NodeArena, locals: &mut LocalDecls, member_ty| {
+            solver.solve_impl_method(
+                trait_id,
+                &[member_ty],
+                TraitMethodIndex::new(0),
+                span,
+                arena,
+            )?;
+            trait_apply_generated_with_locals(
+                arena,
+                locals,
+                solver,
+                trait_id,
+                vec![member_ty],
+                TraitMethodIndex::new(0),
+                std::iter::empty(),
+                span,
+            )
+        };
 
         let ty_data = ty.data();
         use TypeKind::*;

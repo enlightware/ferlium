@@ -1,7 +1,7 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt::Write, mem};
+use std::{fmt::Write, iter, mem};
 
 use itertools::Itertools;
 use ustr::Ustr;
@@ -429,21 +429,18 @@ impl<'a> Emitter<'a> {
         );
         let mut locals: FxHashMap<LocalDeclId, mir::Value> = FxHashMap::default();
         let mut value_locals = FxHashMap::default();
-        for i in 0..runtime_arg_count {
-            let passing = if i < capture_count {
-                // A captured-environment slot is read-only: the call lends the environment
-                // (`doc/abi.md`).
-                ArgConvention::Let
-            } else {
-                f.parameter_passing[i - capture_count]
-            };
-            let ty = f.locals[i].ty;
+        // The first locals are the captures, then the visible arguments. A captured-environment
+        // slot is read-only: the call lends the environment (`doc/abi.md`).
+        let conventions = iter::repeat_n(ArgConvention::Let, capture_count)
+            .chain(f.parameter_passing[..visible_arg_count].iter().copied());
+        for (id, passing) in f.locals.ids().zip(conventions) {
+            let ty = f.locals[id].ty;
             let kind = mir::ParameterKind::visible(passing, ty, &env);
             let param = mir::Value::Parameter(lowered.add_parameter(ty, kind));
             if kind == mir::ParameterKind::Value {
-                value_locals.insert(LocalDeclId::from_index(i), param);
+                value_locals.insert(id, param);
             } else {
-                locals.insert(LocalDeclId::from_index(i), param);
+                locals.insert(id, param);
             }
         }
 
@@ -1623,7 +1620,7 @@ impl<'a> Emitter<'a> {
             .current
             .get_function_by_id(self.context.source)
             .unwrap()
-            .locals[l.as_index()]
+            .locals[l]
     }
 
     /// Returns the place (a pointer MIR value) backing the local `l`.

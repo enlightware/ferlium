@@ -20,10 +20,10 @@ use crate::{
         },
     },
     module::{
-        ELocalDecl as LocalDecl, EvidenceBindingId, FunctionId, LocalDeclId, LocalFunctionId,
-        ModuleFunction, ModuleId, ParentAccessor, ProjectionIndex, ResolvedLocalClone,
-        ResolvedLocalDrop, ResolvedTakeLocalValueMode, ResolvedValueLayout, TraitDictionaryEntry,
-        TraitDictionaryId, id::Id,
+        EvidenceBindingId, FunctionId, LocalDeclId, LocalDecls, LocalFunctionId, ModuleFunction,
+        ModuleId, ParentAccessor, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
+        ResolvedTakeLocalValueMode, ResolvedValueLayout, TraitDictionaryEntry, TraitDictionaryId,
+        id::Id,
     },
     place::Place,
     std::{
@@ -226,7 +226,7 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
         )
     }
 
-    fn reserve_current_frame_slots(&mut self, locals: &[LocalDecl]) {
+    fn reserve_current_frame_slots(&mut self, locals: &LocalDecls<Elaborated>) {
         if let Some(max_slot) = locals.iter().map(|local| local.slot.as_index()).max() {
             self.runtime
                 .ensure_environment_slot(self.frame.environment_base + max_slot);
@@ -235,7 +235,7 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
 
     fn assert_no_owned_local_leaks_before_truncate(
         &self,
-        locals: &[LocalDecl],
+        locals: &LocalDecls<Elaborated>,
         len: usize,
         span: Location,
     ) {
@@ -610,7 +610,7 @@ fn eval_node(
     arena: &ENodeArena,
     node_id: ENodeId,
     module_id: ModuleId,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     compiler_session: &CompilerSession,
 ) -> EvalControlFlowResult {
     let mut runtime = EvalCtx::new(module_id, compiler_session);
@@ -650,7 +650,7 @@ fn eval_node_with_ctx(
     arena: &ENodeArena,
     node_id: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     use NodeKind::*;
     let node = &arena[node_id];
@@ -747,7 +747,7 @@ fn eval_build_closure(
     arena: &ENodeArena,
     build_closure: &hir::BuildClosure<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let hidden_args = eval_or_return!(eval_hidden_evidence_arg_nodes(
         arena,
@@ -781,7 +781,7 @@ fn eval_build_subscript_value(
     arena: &ENodeArena,
     build_subscript: &hir::BuildSubscriptValue<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let mut captured_hidden_args = eval_or_return!(eval_hidden_evidence_arg_nodes(
         arena,
@@ -801,7 +801,7 @@ fn eval_hidden_evidence_arg_node(
     arena: &ENodeArena,
     node: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<HiddenEvidenceArgValue>, RuntimeError> {
     if let NodeKind::LoadSubscriptEvidence(load) = &arena[node].kind {
         return Ok(ControlFlow::Continue(HiddenEvidenceArgValue::Subscript(b(
@@ -843,7 +843,7 @@ fn eval_hidden_evidence_arg_nodes(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Vec<HiddenEvidenceArgValue>>, RuntimeError> {
     eval_sequence(
         nodes.iter().copied(),
@@ -1146,7 +1146,7 @@ fn eval_call_dictionary_function(
     node: &hir::CallDictionaryFunction<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_call_dictionary_function_with(arena, node, span, ctx, locals, eval_args)
 }
@@ -1156,7 +1156,7 @@ fn eval_addressor_place_call_dictionary_function(
     node: &hir::CallDictionaryFunction<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_call_dictionary_function_with(arena, node, span, ctx, locals, eval_addressor_place_args)
 }
@@ -1166,7 +1166,7 @@ fn eval_call_dictionary_function_with(
     node: &hir::CallDictionaryFunction<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     eval_args_fn: EvalArgsFn,
 ) -> EvalControlFlowResult {
     let dictionary = eval_or_return!(eval_dictionary_metadata_node(arena, node.dictionary, ctx));
@@ -1303,7 +1303,7 @@ fn resolved_local_clone(clone: &ResolvedLocalClone) -> ResolvedLocalClone {
 
 fn drop_frame_owned_locals_on_error(
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     span: Location,
 ) -> Result<(), RuntimeError> {
     drop_owned_locals_on_error_from(ctx, locals, ctx.frame.environment_base, span)
@@ -1311,7 +1311,7 @@ fn drop_frame_owned_locals_on_error(
 
 fn drop_owned_locals_on_error_from(
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     start_environment_index: usize,
     span: Location,
 ) -> Result<(), RuntimeError> {
@@ -1464,13 +1464,17 @@ fn place_contains_uninit(
 
 fn local_environment_index(
     ctx: &HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     id: LocalDeclId,
 ) -> usize {
-    ctx.frame.environment_base + locals[id.as_index()].slot.as_index()
+    ctx.frame.environment_base + locals[id].slot.as_index()
 }
 
-fn local_place(ctx: &HirInterpreter<'_, '_>, locals: &[LocalDecl], id: LocalDeclId) -> Place {
+fn local_place(
+    ctx: &HirInterpreter<'_, '_>,
+    locals: &LocalDecls<Elaborated>,
+    id: LocalDeclId,
+) -> Place {
     Place::Boxed {
         root: local_environment_index(ctx, locals, id),
         path: Vec::new(),
@@ -1483,7 +1487,7 @@ fn eval_clone_closure_env(
     node: &hir::CloneClosureEnv<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let owned_source;
     let source_place;
@@ -1533,7 +1537,7 @@ fn eval_drop_closure_env(
     node: &hir::DropClosureEnv<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let target = eval_or_return!(eval_node_as_place(arena, node.target, ctx, locals));
     let captured_env = {
@@ -1563,7 +1567,7 @@ fn eval_clone_subscript_value(
     node: &hir::CloneSubscriptValue<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     cont(Value::subscript_value(eval_or_return!(
         eval_subscript_value(arena, node.source, span, ctx, locals)
@@ -1575,7 +1579,7 @@ fn eval_drop_subscript_value(
     arena: &ENodeArena,
     node: &hir::DropSubscriptValue<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let target = eval_or_return!(eval_node_as_place(arena, node.target, ctx, locals));
     let target = target
@@ -1592,7 +1596,7 @@ fn eval_clone_value(
     node: &hir::CloneValue<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let clone = resolved_local_clone(&node.clone);
 
@@ -1644,7 +1648,7 @@ fn eval_apply(
     app: &hir::FunctionApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     // Evaluate left-to-right: function first, then arguments (matches Rust semantics).
     let owned_function_value;
@@ -1693,7 +1697,7 @@ fn eval_subscript_value<'a>(
     subscript: ENodeId,
     span: Location,
     ctx: &mut HirInterpreter<'_, 'a>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<SubscriptValue>, RuntimeError> {
     if let Some(place) = eval_or_return!(try_eval_node_as_place(arena, subscript, ctx, locals)) {
         let value = place
@@ -1714,7 +1718,7 @@ fn eval_subscript_apply_with(
     app: &hir::SubscriptApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     eval_args_fn: EvalArgsFn,
 ) -> EvalControlFlowResult {
     let subscript_value = eval_or_return!(eval_subscript_value(
@@ -1750,7 +1754,7 @@ fn eval_subscript_apply(
     app: &hir::SubscriptApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_subscript_apply_with(arena, app, span, ctx, locals, eval_args)
 }
@@ -1760,7 +1764,7 @@ fn eval_addressor_place_subscript_apply(
     app: &hir::SubscriptApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_subscript_apply_with(arena, app, span, ctx, locals, eval_addressor_place_args)
 }
@@ -1771,7 +1775,7 @@ fn eval_static_apply(
     app: &hir::StaticApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_static_apply_with(arena, app, span, ctx, locals, eval_args)
 }
@@ -1781,7 +1785,7 @@ fn eval_addressor_place_static_apply(
     app: &hir::StaticApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_static_apply_with(arena, app, span, ctx, locals, eval_addressor_place_args)
 }
@@ -1792,7 +1796,7 @@ type EvalArgsFn = fn(
     &[CallArgument<Elaborated>],
     &[FnArgType],
     &mut HirInterpreter<'_, '_>,
-    &[LocalDecl],
+    &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<PreparedCallArgs>, RuntimeError>;
 
 fn eval_static_apply_with(
@@ -1800,7 +1804,7 @@ fn eval_static_apply_with(
     app: &hir::StaticApplication<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     eval_args_fn: EvalArgsFn,
 ) -> EvalControlFlowResult {
     let extra_arguments = eval_or_return!(eval_hidden_evidence_arg_nodes(
@@ -1895,7 +1899,7 @@ fn eval_resolved_runtime_call_with_args(
     call: ResolvedRuntimeCall<'_>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     // Argument evaluation may initialize explicit caller-frame temporaries. Reserve the
     // whole frame before recording the interpreter-only scratch boundary so post-call
@@ -1942,7 +1946,7 @@ fn eval_addressor_place_args(
     args: &[CallArgument<Elaborated>],
     args_ty: &[FnArgType],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<PreparedCallArgs>, RuntimeError> {
     assert_eq!(args.len(), args_ty.len());
     let results = eval_or_return!(eval_sequence(
@@ -1974,9 +1978,9 @@ fn eval_store_local(
     node: &hir::StoreLocal<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
-    let local = &locals[node.id.as_index()];
+    let local = &locals[node.id];
     ctx.runtime
         .check_environment_cell_limit(ctx.runtime.environment.len(), Some(span))?;
     let target_index = local_environment_index(ctx, locals, node.id);
@@ -2067,7 +2071,7 @@ fn eval_store_local(
 fn take_owned_local_value(
     id: LocalDeclId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let index = local_environment_index(ctx, locals, id);
     match mem::replace(
@@ -2086,12 +2090,12 @@ fn eval_take_local_value(
     node: &hir::TakeLocalValue<hir::Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     match node.mode {
         ResolvedTakeLocalValueMode::MoveOwned => take_owned_local_value(node.id, ctx, locals),
         ResolvedTakeLocalValueMode::CloneBorrowed(ResolvedLocalClone::TrivialCopy) => {
-            let local = &locals[node.id.as_index()];
+            let local = &locals[node.id];
             let layout = ctx.runtime.value_layout(local.ty, span);
             let place = local_place(ctx, locals, node.id);
             cont(copy_trivial_copy_value_from_place_layout(
@@ -2201,12 +2205,12 @@ fn eval_load_local(
     node_id: ENodeId,
     node: &hir::LoadLocal,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let place = local_place(ctx, locals, node.id);
     cont(copy_trivial_copy_value_from_place(
         &place,
-        locals[node.id.as_index()].ty,
+        locals[node.id].ty,
         ctx,
         arena[node_id].span,
     )?)
@@ -2217,7 +2221,7 @@ fn eval_return(
     arena: &ENodeArena,
     node: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     if ctx.frame.returns_place {
         let place = match eval_node_as_place(arena, node, ctx, locals)? {
@@ -2237,7 +2241,7 @@ fn eval_yield(
     arena: &ENodeArena,
     node: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let place = match eval_node_as_place(arena, node, ctx, locals)? {
         ControlFlow::Continue(place) => place.resolved(ctx.runtime),
@@ -2252,7 +2256,7 @@ fn eval_with_yielded(
     node: &hir::WithYielded<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     ctx.reserve_current_frame_slots(locals);
     let temp_start = ctx.runtime.environment.len();
@@ -2313,7 +2317,7 @@ fn eval_with_yielded(
 /// semantic cleanup; the subsequent environment truncation still reclaims their backing storage.
 fn drop_accessor_cleanup_scopes(
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     cleanup_scopes: &[Vec<LocalDeclId>],
     span: Location,
 ) -> Result<(), RuntimeError> {
@@ -2328,7 +2332,7 @@ fn eval_accessor_until_yield(
     accessor: ENodeId,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<(AccessorEpilogue, Place)>, RuntimeError> {
     if let NodeKind::Block(block) = &arena[accessor].kind {
         return ctx.within_effects_unsafe(block.effects_unsafe, |ctx| {
@@ -2428,7 +2432,7 @@ fn eval_block_accessor_until_yield(
     block: &hir::Block<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<(AccessorEpilogue, Place)>, RuntimeError> {
     let Some((&tail, prefix)) = block.body.split_last() else {
         panic!("WithYielded accessor block must contain an accessor call");
@@ -2520,7 +2524,7 @@ fn eval_with_place(
     arena: &ENodeArena,
     node: &hir::WithPlace<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     eval_with_bound_place(arena, node, ctx, locals, |ctx| {
         eval_node_with_ctx(arena, node.body, ctx, locals)
@@ -2531,7 +2535,7 @@ fn eval_with_bound_place<T>(
     arena: &ENodeArena,
     node: &hir::WithPlace<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     body: impl FnOnce(&mut HirInterpreter<'_, '_>) -> Result<ControlFlow<T>, RuntimeError>,
 ) -> Result<ControlFlow<T>, RuntimeError> {
     ctx.reserve_current_frame_slots(locals);
@@ -2559,7 +2563,7 @@ fn try_eval_with_place_as_place(
     arena: &ENodeArena,
     node: &hir::WithPlace<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Option<Place>>, RuntimeError> {
     let body_result =
         eval_with_bound_place(
@@ -2602,7 +2606,7 @@ fn eval_epilogue_after_yield(
     node_id: ENodeId,
     yield_node_id: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     if node_id == yield_node_id {
         return cont(Value::unit());
@@ -2620,7 +2624,7 @@ fn eval_block_epilogue_after_yield(
     block: &hir::Block<Elaborated>,
     yield_node_id: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let Some(yield_index) = block
         .body
@@ -2701,7 +2705,7 @@ fn eval_block(
     arena: &ENodeArena,
     block: &hir::Block<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     if !block.cleanup.is_empty() {
         return eval_block_with_cleanup(arena, &block.body, ctx, locals, &block.cleanup);
@@ -2756,12 +2760,12 @@ fn eval_block(
 
 fn drop_cleanup_locals(
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     drops: &[LocalDeclId],
     span: Location,
 ) -> Result<(), RuntimeError> {
     for id in drops.iter().rev() {
-        let local = &locals[id.as_index()];
+        let local = &locals[*id];
         let Some(drop) = local.local_drop() else {
             continue;
         };
@@ -2779,7 +2783,7 @@ fn eval_block_with_cleanup(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
     cleanup_drops: &[LocalDeclId],
 ) -> EvalControlFlowResult {
     let env_size = ctx.runtime.environment.len();
@@ -2860,7 +2864,7 @@ fn eval_assign(
     node_id: ENodeId,
     assignment: &hir::Assignment<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     // Source assignments have already captured their RHS outside destination accessors. This
     // final HIR node opens the place and installs that replacement; compound updates bind it once.
@@ -2904,7 +2908,7 @@ fn eval_drop_value(
     drop: &hir::DropValue<Elaborated>,
     span: Location,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let target = eval_or_return!(eval_node_as_place(arena, drop.target, ctx, locals));
     drop_value_at_place_if_initialized(ctx, drop.drop, target, span)?;
@@ -2916,7 +2920,7 @@ fn eval_tuple(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     // Note: record values are stored as tuples.
     let values = eval_or_return!(eval_nodes(arena, nodes, ctx, locals));
@@ -2930,7 +2934,7 @@ fn eval_project(
     data: ENodeId,
     index: ProjectionIndex,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let index = index.as_index();
     if let Some(mut place) = eval_or_return!(try_eval_node_as_place(arena, data, ctx, locals)) {
@@ -2979,7 +2983,7 @@ fn eval_variant(
     arena: &ENodeArena,
     variant: &hir::Variant<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let storage = match variant
         .payload_storage
@@ -3002,7 +3006,7 @@ fn eval_array(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let values = eval_or_return!(eval_nodes(arena, nodes, ctx, locals));
     cont(array_value_from_vec(values))
@@ -3012,7 +3016,7 @@ fn eval_case(
     arena: &ENodeArena,
     case: &hir::Case<Elaborated>,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     let selected = if let Some(place) =
         eval_or_return!(try_eval_node_as_place(arena, case.value, ctx, locals))
@@ -3060,7 +3064,7 @@ fn eval_loop(
     label: LoopId,
     body: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
     loop {
         match eval_node_with_ctx(arena, body, ctx, locals)? {
@@ -3103,7 +3107,7 @@ fn eval_node_as_place(
     arena: &ENodeArena,
     node_id: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Place>, RuntimeError> {
     match eval_or_return!(try_eval_node_as_place(arena, node_id, ctx, locals)) {
         Some(place) => Ok(ControlFlow::Continue(place)),
@@ -3140,7 +3144,7 @@ fn eval_nodes(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Vec<Value>>, RuntimeError> {
     eval_sequence(
         nodes.iter().copied(),
@@ -3155,7 +3159,7 @@ fn eval_call_arg(
     arg: ENodeId,
     passing: ArgConvention,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<ValOrMut>, RuntimeError> {
     match passing {
         ArgConvention::MutableRef => eval_node_as_place(arena, arg, ctx, locals)
@@ -3183,7 +3187,7 @@ fn eval_args(
     args: &[CallArgument<Elaborated>],
     args_ty: &[FnArgType],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<PreparedCallArgs>, RuntimeError> {
     let temp_start = ctx.runtime.environment.len();
     let mut results = Vec::with_capacity(args.len());
@@ -3230,7 +3234,7 @@ fn try_eval_node_as_place(
     arena: &ENodeArena,
     node_id: ENodeId,
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Option<Place>>, RuntimeError> {
     let node = &arena[node_id];
     use NodeKind::*;
@@ -3289,7 +3293,7 @@ fn try_eval_nodes_as_place(
     arena: &ENodeArena,
     nodes: &[ENodeId],
     ctx: &mut HirInterpreter<'_, '_>,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> Result<ControlFlow<Option<Place>>, RuntimeError> {
     let Some(place_index) = nodes
         .iter()
@@ -3352,7 +3356,8 @@ mod tests {
         },
         module::{
             LocalDecl, LocalDeclId, LocalFunctionId, Module, ModuleFunction, ModuleId, Path,
-            PendingLocalDrop, ResolvedLocalDrop, id::Id,
+            PendingLocalDrop, ResolvedLocalDrop,
+            id::{Id, IdVec},
         },
         std::math::{Int, int_type},
         types::{
@@ -3447,7 +3452,7 @@ mod tests {
             fn format_ind(
                 &self,
                 f: &mut fmt::Formatter,
-                _: &[crate::module::ELocalDecl],
+                _: &crate::module::LocalDecls<crate::hir::Elaborated>,
                 _: &crate::types::r#type::TypeDisplayEnv<'_, '_>,
                 _: usize,
                 _: usize,
@@ -3480,7 +3485,7 @@ mod tests {
             );
             let drop = module.add_function(
                 ustr("observe_drop"),
-                ModuleFunction::new(definition, b(ObserveDrop { poison }), None, Vec::new()),
+                ModuleFunction::new(definition, b(ObserveDrop { poison }), None, IdVec::new()),
             );
             session.register_module(path, module);
 
@@ -3506,9 +3511,17 @@ mod tests {
                 Type::unit(),
                 span,
             );
-            let mut locals = [owned_local("target", MutType::mutable(), int_type(), span)];
+            let mut locals = IdVec::from(vec![owned_local(
+                "target",
+                MutType::mutable(),
+                int_type(),
+                span,
+            )]);
             LocalDecl::assign_sequential_slots(&mut locals);
-            let locals = locals.map(LocalDecl::into_elaborated);
+            let locals = locals
+                .into_iter()
+                .map(LocalDecl::into_elaborated)
+                .collect::<IdVec<_, _>>();
             let mut runtime = EvalCtx::new(module_id, &session);
             let mut ctx = HirInterpreter::root(&mut runtime);
             ctx.runtime
@@ -3640,15 +3653,15 @@ mod tests {
             int_ty,
             EffType::empty(),
         );
-        let mut accessor_locals = vec![
+        let mut accessor_locals = IdVec::from(vec![
             local("log", MutType::mutable(), int_ty, span),
             owned_local("scratch", MutType::mutable(), int_ty, span),
-        ];
+        ]);
         LocalDecl::assign_sequential_slots(&mut accessor_locals);
         let accessor_locals = accessor_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let accessor_function = ModuleFunction::new_elaborated(
             function_definition(accessor_fn_ty.clone(), ["log"]),
             b(ScriptFunction {
@@ -3795,15 +3808,15 @@ mod tests {
             span,
         );
 
-        let mut accessor_locals = vec![
+        let mut accessor_locals = IdVec::from(vec![
             local("log", MutType::mutable(), int_ty, span),
             owned_local("scratch", MutType::mutable(), int_ty, span),
-        ];
+        ]);
         LocalDecl::assign_sequential_slots(&mut accessor_locals);
         let accessor_locals = accessor_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let accessor_function = ModuleFunction::new_elaborated(
             function_definition(accessor_fn_ty, ["log"]),
             b(ScriptFunction {
@@ -3817,16 +3830,16 @@ mod tests {
             accessor_locals,
         );
 
-        let mut caller_locals = vec![
+        let mut caller_locals = IdVec::from(vec![
             owned_local("log", MutType::mutable(), int_ty, span),
             owned_local("result", MutType::mutable(), int_ty, span),
             local("$yielded", MutType::mutable(), int_ty, span),
-        ];
+        ]);
         LocalDecl::assign_sequential_slots(&mut caller_locals);
         let caller_locals = caller_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
 
         let path = Path::single_str("$with_yielded_test");
         let mut module = Module::new(test_module_id, path.clone());
@@ -3925,12 +3938,17 @@ mod tests {
             span,
         );
 
-        let mut accessor_locals = vec![owned_local("scratch", MutType::mutable(), int_ty, span)];
+        let mut accessor_locals = IdVec::from(vec![owned_local(
+            "scratch",
+            MutType::mutable(),
+            int_ty,
+            span,
+        )]);
         LocalDecl::assign_sequential_slots(&mut accessor_locals);
         let accessor_locals = accessor_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let accessor_function = ModuleFunction::new_elaborated(
             function_definition(accessor_fn_ty, []),
             b(ScriptFunction {
@@ -3944,12 +3962,13 @@ mod tests {
             accessor_locals,
         );
 
-        let mut caller_locals = vec![local("$yielded", MutType::mutable(), int_ty, span)];
+        let mut caller_locals =
+            IdVec::from(vec![local("$yielded", MutType::mutable(), int_ty, span)]);
         LocalDecl::assign_sequential_slots(&mut caller_locals);
         let caller_locals = caller_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
 
         let path = Path::single_str("$with_yielded_return_test");
         let mut module = Module::new(test_module_id, path.clone());
@@ -4062,16 +4081,16 @@ mod tests {
             span,
         );
 
-        let mut caller_locals = vec![
+        let mut caller_locals = IdVec::from(vec![
             owned_local("log", MutType::mutable(), int_ty, span),
             local("$outer_yielded", MutType::mutable(), int_ty, span),
             local("$inner_yielded", MutType::mutable(), int_ty, span),
-        ];
+        ]);
         LocalDecl::assign_sequential_slots(&mut caller_locals);
         let caller_locals = caller_locals
             .into_iter()
             .map(LocalDecl::into_elaborated)
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
 
         let path = Path::single_str("$with_yielded_lifo_test");
         let mut module = Module::new(test_module_id, path.clone());
@@ -4122,7 +4141,7 @@ mod tests {
         let mut runtime = EvalCtx::new(module_id, &session);
         let mut ctx = HirInterpreter::root(&mut runtime);
 
-        let result = eval_nodes(&arena, &[tracked, return_unit], &mut ctx, &[]).unwrap();
+        let result = eval_nodes(&arena, &[tracked, return_unit], &mut ctx, &IdVec::new()).unwrap();
         let ControlFlow::Transfer(ControlTransfer::Return(value)) = result else {
             panic!("expected eval_nodes to propagate return");
         };
@@ -4165,7 +4184,7 @@ mod tests {
             span,
         ));
         let (session, module_id) = eval_args_test_session();
-        let result = eval_node(&arena, block, module_id, &[], &session).unwrap();
+        let result = eval_node(&arena, block, module_id, &IdVec::new(), &session).unwrap();
         let ControlFlow::Transfer(ControlTransfer::Break { value, .. }) = result else {
             panic!("expected block to propagate break");
         };
@@ -4198,14 +4217,17 @@ mod tests {
             Type::unit(),
             span,
         );
-        let mut locals = [owned_local(
+        let mut locals = IdVec::from(vec![owned_local(
             "leaked",
             MutType::constant(),
             Type::unit(),
             span,
-        )];
+        )]);
         LocalDecl::assign_sequential_slots(&mut locals);
-        let locals = locals.map(LocalDecl::into_elaborated);
+        let locals = locals
+            .into_iter()
+            .map(LocalDecl::into_elaborated)
+            .collect::<IdVec<_, _>>();
         let session = CompilerSession::new();
 
         let _ = eval_node(&arena, block, ModuleId::from_index(0), &locals, &session);
@@ -4247,7 +4269,14 @@ mod tests {
             span,
         ));
         let session = CompilerSession::new();
-        let result = eval_node(&arena, loop_node, ModuleId::from_index(0), &[], &session).unwrap();
+        let result = eval_node(
+            &arena,
+            loop_node,
+            ModuleId::from_index(0),
+            &IdVec::new(),
+            &session,
+        )
+        .unwrap();
         let ControlFlow::Transfer(ControlTransfer::Return(value)) = result else {
             panic!("expected return in break value to propagate before break");
         };
@@ -4296,7 +4325,7 @@ mod tests {
             },
         ];
 
-        let result = eval_args(&arena, &arguments, &arg_tys, &mut ctx, &[]).unwrap();
+        let result = eval_args(&arena, &arguments, &arg_tys, &mut ctx, &IdVec::new()).unwrap();
         let ControlFlow::Transfer(ControlTransfer::Return(value)) = result else {
             panic!("expected eval_args to propagate return");
         };
@@ -4347,7 +4376,7 @@ mod tests {
             },
         ];
 
-        let result = eval_args(&arena, &arguments, &arg_tys, &mut ctx, &[]).unwrap();
+        let result = eval_args(&arena, &arguments, &arg_tys, &mut ctx, &IdVec::new()).unwrap();
         let ControlFlow::Transfer(ControlTransfer::Break { value, .. }) = result else {
             panic!("expected eval_args to propagate break");
         };

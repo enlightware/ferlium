@@ -14,7 +14,7 @@ use crate::{
     },
     desugar::desugar_expr_with_empty_ctx,
     hir::{
-        self, UNodeArena,
+        self, Elaborated, UNodeArena,
         borrow_checker::check_elaborated_borrows,
         dictionary::DictElaborationCtx,
         elaboration::{
@@ -30,7 +30,7 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ELocalDecl, GENERATED_LAMBDA_PREFIX, LocalDecl, LocalDeclId, LocalFunctionId, Module,
+        ELocalDecl, GENERATED_LAMBDA_PREFIX, LocalDecl, LocalDecls, LocalFunctionId, Module,
         ModuleEnv, ModuleFunction, ModuleId, PendingGeneratedStructuralProjectionSubscripts,
         Visibility, id::Id,
     },
@@ -57,7 +57,7 @@ use crate::{
 struct PendingExprEntry {
     expr: hir::ENodeId,
     ty: TypeScheme<Type>,
-    locals: Vec<ELocalDecl>,
+    locals: LocalDecls<Elaborated>,
     evidence_bindings: Vec<hir::dictionary::EvidenceBinding>,
 }
 
@@ -83,7 +83,7 @@ impl PendingExprEntry {
         };
 
         let effects = module.hir_arena[self.expr].effects.clone();
-        let argument_locals = &self.locals[..runtime_arg_count];
+        let argument_locals = &self.locals.as_slice()[..runtime_arg_count];
         let arguments = argument_locals
             .iter()
             .map(ELocalDecl::as_fn_arg_type)
@@ -118,7 +118,7 @@ fn emit_expr_unsafe_with_options(
     parsed_arena: &PExprArena,
     module: &mut Module,
     others: &Modules,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
     options: ExprEmissionOptions,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<PendingExprEntry, InternalCompilationError> {
@@ -144,7 +144,7 @@ fn emit_expr_unsafe_inner(
     parsed_arena: &PExprArena,
     module: &mut Module,
     others: &Modules,
-    mut locals: Vec<LocalDecl>,
+    mut locals: LocalDecls,
     expr_arena: &mut UNodeArena,
     options: ExprEmissionOptions,
     warnings: &mut Vec<CompilationWarning>,
@@ -176,7 +176,7 @@ fn emit_expr_unsafe_inner(
     let mut lambda_functions = vec![];
     let mut pending_functions = PendingModuleFunctions::default();
     LocalDecl::assign_sequential_slots(&mut locals);
-    let cur_locals = (0..locals.len()).map(LocalDeclId::from_index).collect();
+    let cur_locals = locals.ids().collect();
     let mut ty_env = TypingEnv::new(
         &mut locals,
         cur_locals,
@@ -381,7 +381,7 @@ fn emit_expr_unsafe_inner(
         ty_inf.substitute_in_pending_module_function(descr)?;
         module.functions[*lambda_id].definition = descr.definition.clone();
     }
-    ty_inf.substitute_in_local_decls_in_place(&mut locals[initial_local_count..])?;
+    ty_inf.substitute_in_local_decls_in_place(&mut locals.as_mut_slice()[initial_local_count..])?;
 
     // Take final substituted constraints.
     let module_env = ModuleEnv::new(module, others);
@@ -661,7 +661,7 @@ pub(crate) fn emit_expr_entry_with_capabilities(
     parsed_arena: &PExprArena,
     module: &mut Module,
     others: &Modules,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
     capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<LocalFunctionId, InternalCompilationError> {
@@ -689,7 +689,7 @@ pub(crate) fn emit_expr_entry_with_private_impls(
     parsed_arena: &PExprArena,
     module: &mut Module,
     others: &Modules,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
     capabilities: CompilationCapabilities,
     private_impl_module: ModuleId,
 ) -> Result<LocalFunctionId, InternalCompilationError> {
@@ -718,7 +718,7 @@ fn emit_expr_with_options(
     parsed_arena: &PExprArena,
     module: &mut Module,
     others: &Modules,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
     options: ExprEmissionOptions,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<PendingExprEntry, InternalCompilationError> {

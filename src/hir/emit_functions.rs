@@ -3718,7 +3718,7 @@ where
         let mut locals = descr.gen_locals_no_bounds();
         let mut fn_arena = NodeArena::default();
         LocalDecl::assign_sequential_slots(&mut locals);
-        let cur_locals = (0..locals.len()).map(LocalDeclId::from_index).collect();
+        let cur_locals = locals.ids().collect();
         let mut ty_env = TypingEnv::new(
             &mut locals,
             cur_locals,

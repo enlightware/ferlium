@@ -21,7 +21,7 @@ use crate::{
         function::ArgConvention, node_is_place_reference, value::LiteralValue,
     },
     internal_compilation_error,
-    module::{ELocalDecl, FunctionId, LocalDeclId, id::Id},
+    module::{FunctionId, LocalDeclId, LocalDecls, id::Id},
     std::{
         STD_MODULE_ID,
         string::{StaticStr, string_type},
@@ -124,14 +124,14 @@ impl<'a, P: HirPhase> BorrowContext<'a, P> {
 /// A path to a place in memory.
 struct Path {
     /// Unknown provenance overlaps every root, including other unknown places.
-    variable: Option<usize>,
+    variable: Option<LocalDeclId>,
     parts: Vec<PathPart>,
 }
 
 impl Path {
     fn from_local(id: LocalDeclId) -> Self {
         Self {
-            variable: Some(id.as_index()),
+            variable: Some(id),
             parts: Vec::new(),
         }
     }
@@ -1316,7 +1316,7 @@ fn literal_value_compatible_with_type(
 pub fn check_elaborated_yield_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &[ELocalDecl],
+    locals: &LocalDecls<Elaborated>,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
     let aliases = FxHashMap::default();
@@ -1361,7 +1361,7 @@ fn try_for_each_in_place_scopes(
 fn check_elaborated_yield_root(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &[ELocalDecl],
+    locals: &LocalDecls<Elaborated>,
     context: &BorrowContext<'_, Elaborated>,
 ) -> Result<(), InternalCompilationError> {
     if arena[node_id].ty == Type::never() {
@@ -1380,9 +1380,7 @@ fn check_elaborated_yield_root(
         Some(Path {
             variable: Some(root),
             ..
-        }) if locals.get(root).is_some_and(|local| local.owns_storage()) => {
-            LocalDeclId::from_index(root)
-        }
+        }) if locals.get(root).is_some_and(|local| local.owns_storage()) => root,
         _ => {
             return Err(internal_compilation_error!(InvalidYield {
                 kind: InvalidYieldKind::NotAccessorOwned,
@@ -1420,7 +1418,7 @@ fn elaborated_node_declares_local(
 pub fn check_elaborated_place_return_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
-    base_parameter_index: Option<usize>,
+    base_parameter: Option<LocalDeclId>,
     subject: SubscriptDefinitionSubject,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
@@ -1430,13 +1428,9 @@ pub fn check_elaborated_place_return_roots(
         node_id,
         &BorrowContext::new(modules, &aliases),
         &mut |node_id, context| match &arena[node_id].kind {
-            NodeKind::Return(value) => check_elaborated_place_return_root(
-                arena,
-                *value,
-                base_parameter_index,
-                subject,
-                context,
-            ),
+            NodeKind::Return(value) => {
+                check_elaborated_place_return_root(arena, *value, base_parameter, subject, context)
+            }
             _ => Ok(()),
         },
     )
@@ -1445,7 +1439,7 @@ pub fn check_elaborated_place_return_roots(
 fn check_elaborated_place_return_root(
     arena: &ENodeArena,
     node_id: ENodeId,
-    base_parameter_index: Option<usize>,
+    base_parameter: Option<LocalDeclId>,
     subject: SubscriptDefinitionSubject,
     context: &BorrowContext<'_, Elaborated>,
 ) -> Result<(), InternalCompilationError> {
@@ -1473,7 +1467,7 @@ fn check_elaborated_place_return_root(
     };
     // The base is in the caller's storage whatever its type, so the place may be the whole of it;
     // inference requires a place that is written through to be mutable.
-    if Some(root) == base_parameter_index {
+    if Some(root) == base_parameter {
         return Ok(());
     }
     Err(internal_compilation_error!(InvalidSubscriptDefinition {

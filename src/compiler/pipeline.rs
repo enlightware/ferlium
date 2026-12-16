@@ -28,7 +28,10 @@ use crate::{
         emit_expr::emit_expr_entry_with_capabilities,
         emit_hir::{EmitModuleFrom, emit_module_with_capabilities},
     },
-    module::{Module, ModuleEnv, ModuleId, Path, Uses, id::Id},
+    module::{
+        Module, ModuleEnv, ModuleId, Path, Uses,
+        id::{Id, IdVec},
+    },
     parser::{self, Token, describe_parse_error, nesting::check_expr_nesting},
     types::coherence::check_module_coherence,
 };
@@ -312,7 +315,7 @@ pub(crate) fn compile_with_source_id(
             &arena,
             &mut module,
             modules,
-            vec![],
+            IdVec::new(),
             capabilities,
             &mut warnings,
         ) {

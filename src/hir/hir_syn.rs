@@ -9,7 +9,7 @@ use crate::{
     hir::value::{LiteralNativeValue, LiteralValue},
     hir::{self, CallArgument, HirPhase, Node, NodeArena, NodeId, NodeKind, Project, Variant},
     module::{
-        FunctionId, LocalDecl, LocalDeclId, LocalFrameSlot, PendingLocalDrop,
+        FunctionId, LocalDecl, LocalDeclId, LocalDecls, LocalFrameSlot, PendingLocalDrop,
         PendingTakeLocalValueMode, ProjectionIndex, TraitImplId, id::Id,
     },
     std::string::StaticStr,
@@ -89,9 +89,9 @@ pub fn store_new_local(
     name: &str,
     mutable: MutVal,
     ty: Type,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
 ) -> (NodeKind, LocalDeclId) {
-    let id = LocalDeclId::from_index(locals.len());
+    let id = locals.next_id();
     let mut local = LocalDecl::new(
         (ustr(name), Location::new_synthesized()),
         MutType::resolved(mutable),

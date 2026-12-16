@@ -19,8 +19,9 @@ use crate::{
         },
     },
     module::{
-        self, LocalDecl, LocalDeclId, Module, PendingFunctionBody, PendingLocalClone,
-        ProjectionIndex, TraitId, TraitImplId, id::Id,
+        self, LocalDeclId, LocalDecls, Module, PendingFunctionBody, PendingLocalClone,
+        ProjectionIndex, TraitId, TraitImplId,
+        id::{Id, IdVec},
     },
     std::{
         array::array_type,
@@ -59,7 +60,7 @@ fn build_serialize_projection(
     solver: &mut TraitSolver,
     trait_id: TraitId,
     span: Location,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     self_id: LocalDeclId,
     self_ty: Type,
     self_is_variant: bool,
@@ -240,7 +241,7 @@ impl Deriver for AlgebraicTypeSerializeDeriver {
 
         let mut body_arena = NodeArena::default();
         let arena = &mut body_arena;
-        let mut locals = vec![local("self", ty)];
+        let mut locals = IdVec::from(vec![local("self", ty)]);
         let l_self_id = LocalDeclId::from_index(0);
 
         // derive tuple, record, and enum serialization
@@ -479,7 +480,7 @@ impl Deriver for AlgebraicTypeDeserializeDeriver {
 
         // Build the deserialization of a DataValue into a value of type `ty`.
         let build_deserialize = |arena: &mut NodeArena,
-                                 locals: &mut Vec<LocalDecl>,
+                                 locals: &mut LocalDecls,
                                  solver: &mut TraitSolver,
                                  data: NodeId,
                                  ty: Type| {
@@ -510,7 +511,7 @@ impl Deriver for AlgebraicTypeDeserializeDeriver {
 
         let mut body_arena = NodeArena::default();
         let arena = &mut body_arena;
-        let mut locals = vec![local("data", data_value_type())];
+        let mut locals = IdVec::from(vec![local("data", data_value_type())]);
         let l_data_value_id = LocalDeclId::from_index(0);
         let load_data_value = n(arena, load_local(l_data_value_id), data_value_type());
         let node = if let TypeKind::Tuple(tys) = ty_data {
@@ -852,7 +853,7 @@ pub fn add_to_module(to: &mut Module) {
 // Build a node that fetches the panic function node from the trait solver, importing it if necessary.
 fn build_panic(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     message: &str,
 ) -> Result<NodeId, InternalCompilationError> {
@@ -877,7 +878,7 @@ fn build_panic(
 
 fn build_data_value_to_tuple(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     data_value_node: NodeId,
 ) -> Result<NodeId, InternalCompilationError> {
@@ -893,7 +894,7 @@ fn build_data_value_to_tuple(
 
 fn build_data_value_to_record(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     data_value_node: NodeId,
 ) -> Result<NodeId, InternalCompilationError> {
@@ -916,7 +917,7 @@ fn variant_payload_type() -> Type {
 
 fn build_data_value_to_variant(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     data_value_node: NodeId,
 ) -> Result<NodeId, InternalCompilationError> {
@@ -932,7 +933,7 @@ fn build_data_value_to_variant(
 
 fn build_data_value_to_x(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     what: &str,
     ret_ty: Type,
@@ -963,7 +964,7 @@ fn build_data_value_to_x(
 // Build a node that gets an entry from a data-value record payload [(string, DataValue)].
 fn build_expect_data_value_record_entry(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver,
     fields: NodeId,
     name: &str,

@@ -51,7 +51,7 @@ use crate::{
     },
     module::{
         DeferredLocalStorage, EvidenceBindingId, FunctionId, LocalCloneMetadata, LocalDecl,
-        LocalDeclId, LocalStorage, ModuleEnv, PendingLocalClone, PendingLocalDrop,
+        LocalDeclId, LocalDecls, LocalStorage, ModuleEnv, PendingLocalClone, PendingLocalDrop,
         PendingTakeLocalValueMode, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TakeLocalValueModeMetadata,
         TraitId, TraitImplId, id::Id,
@@ -1482,7 +1482,7 @@ pub trait HirPayload<P: HirPhase>: fmt::Debug + Clone {
         &self,
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl<P>],
+        locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -1500,7 +1500,7 @@ impl<P: HirPhase> HirPayload<P> for Never {
         &self,
         _arena: &NodeArena<P>,
         _f: &mut fmt::Formatter,
-        _locals: &[LocalDecl<P>],
+        _locals: &LocalDecls<P>,
         _env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
@@ -1523,7 +1523,7 @@ impl HirPayload<Unelaborated> for B<PendingAssignment> {
         &self,
         arena: &UNodeArena,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -1552,7 +1552,7 @@ impl HirPayload<Unelaborated> for B<PendingArgument> {
         &self,
         arena: &UNodeArena,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -1560,7 +1560,7 @@ impl HirPayload<Unelaborated> for B<PendingArgument> {
     ) -> fmt::Result {
         writeln!(f, "{indent_str}pending argument")?;
         format_ind(arena, self.chain, f, locals, env, spacing, indent + 1)?;
-        let name = locals[self.binding.as_index()].name.0;
+        let name = locals[self.binding].name.0;
         writeln!(f, "{indent_str}as {name}#{} in", self.binding.as_index())?;
         format_ind(arena, self.body, f, locals, env, spacing, indent + 1)
     }
@@ -1574,7 +1574,7 @@ impl HirPayload<Unelaborated> for B<PendingArgument> {
 fn format_call_argument<P: HirPhase>(
     arena: &NodeArena<P>,
     f: &mut fmt::Formatter,
-    locals: &[LocalDecl<P>],
+    locals: &LocalDecls<P>,
     env: &TypeDisplayEnv<'_, '_>,
     spacing: usize,
     indent: usize,
@@ -1600,7 +1600,7 @@ impl<P: HirPhase> HirPayload<P> for FieldAccess<P> {
         &self,
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl<P>],
+        locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -1625,7 +1625,7 @@ impl<P: HirPhase> HirPayload<P> for B<TraitMethodApplication<P>> {
         &self,
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl<P>],
+        locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -1677,7 +1677,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitMethod> {
         &self,
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        _locals: &[LocalDecl<P>],
+        _locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
@@ -1698,7 +1698,7 @@ impl<P: HirPhase> HirPayload<P> for GetVariantPayloadStorage {
         &self,
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        _locals: &[LocalDecl<P>],
+        _locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
@@ -1718,7 +1718,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitAssociatedConst> {
         &self,
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        _locals: &[LocalDecl<P>],
+        _locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
@@ -1738,7 +1738,7 @@ impl<P: HirPhase> HirPayload<P> for B<GetTraitDictionary> {
         &self,
         _arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        _locals: &[LocalDecl<P>],
+        _locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         _spacing: usize,
         _indent: usize,
@@ -1753,7 +1753,7 @@ pub(crate) fn format_ind<P: HirPhase>(
     arena: &NodeArena<P>,
     node_id: NodeId<P>,
     f: &mut fmt::Formatter,
-    locals: &[LocalDecl<P>],
+    locals: &LocalDecls<P>,
     env: &TypeDisplayEnv<'_, '_>,
     spacing: usize,
     indent: usize,
@@ -1794,7 +1794,7 @@ impl<P: HirPhase> Node<P> {
         &self,
         arena: &NodeArena<P>,
         f: &mut fmt::Formatter,
-        locals: &[LocalDecl<P>],
+        locals: &LocalDecls<P>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -2059,7 +2059,7 @@ impl<P: HirPhase> Node<P> {
                 }
             }
             StoreLocal(node) => {
-                let local = &locals[node.id.as_index()];
+                let local = &locals[node.id];
                 let name = local.name.0;
                 let clone_suffix = if local.clone.is_some() {
                     " with Value::clone"
@@ -2077,7 +2077,7 @@ impl<P: HirPhase> Node<P> {
                 format_ind(arena, node.value, f, locals, env, spacing, indent + 1)?;
             }
             TakeLocalValue(node) => {
-                let local = &locals[node.id.as_index()];
+                let local = &locals[node.id];
                 let mode = node.mode.format_label();
                 writeln!(
                     f,
@@ -2086,7 +2086,7 @@ impl<P: HirPhase> Node<P> {
                 )?;
             }
             LoadLocal(node) => {
-                let local = &locals[node.id.as_index()];
+                let local = &locals[node.id];
                 writeln!(f, "{indent_str}load {} as \"{}\"", local.slot, local.name.0)?;
             }
             Return(node) => {
@@ -2098,7 +2098,7 @@ impl<P: HirPhase> Node<P> {
                 format_ind(arena, *node, f, locals, env, spacing, indent + 1)?;
             }
             WithYielded(node) => {
-                let local = &locals[node.binding.as_index()];
+                let local = &locals[node.binding];
                 writeln!(
                     f,
                     "{indent_str}with {:?} yielded binding {} as \"{}\"",
@@ -2108,7 +2108,7 @@ impl<P: HirPhase> Node<P> {
                 format_ind(arena, node.body, f, locals, env, spacing, indent + 1)?;
             }
             WithPlace(node) => {
-                let local = &locals[node.binding.as_index()];
+                let local = &locals[node.binding];
                 writeln!(
                     f,
                     "{indent_str}with {:?} place binding {} as \"{}\"",
@@ -2125,7 +2125,7 @@ impl<P: HirPhase> Node<P> {
                 if !block.cleanup.is_empty() {
                     writeln!(f, "{indent_str}cleanup [")?;
                     for id in &block.cleanup {
-                        let local = &locals[id.as_index()];
+                        let local = &locals[*id];
                         writeln!(
                             f,
                             "{indent_str}⎸ drop {} at {} as \"{}\"",
@@ -2727,7 +2727,7 @@ pub(crate) fn instantiate_node_in_place<M: TypeMapper>(
 #[derive(new)]
 pub struct ExprDisplay<'a> {
     pub body: ENodeId,
-    pub locals: &'a [LocalDecl<Elaborated>],
+    pub locals: &'a LocalDecls<Elaborated>,
 }
 
 impl FormatWith<TypeDisplayEnv<'_, '_>> for ExprDisplay<'_> {

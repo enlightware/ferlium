@@ -152,7 +152,7 @@ impl Collector<'_> {
             }
             NodeKind::Block(block) => {
                 for local in &block.cleanup {
-                    if let Some(drop) = self.function.locals[local.as_index()].local_drop() {
+                    if let Some(drop) = self.function.locals[*local].local_drop() {
                         self.drop_value(*drop);
                     }
                 }

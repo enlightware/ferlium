@@ -15,7 +15,7 @@ use crate::{
         value_dispatch::materialize_static_string,
     },
     internal_compilation_error,
-    module::{LocalDecl, PendingModuleFunction, TraitId},
+    module::{LocalDecls, PendingModuleFunction, TraitId, id::IdVec},
     std::{
         string::{StaticStr, string_type},
         value::{is_value_trait, value_layout_associated_const_values},
@@ -31,7 +31,7 @@ use crate::{
 
 fn materialize_associated_const_literal(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     solver: &mut TraitSolver<'_>,
     value: &LiteralValue,
     ty: Type,
@@ -86,7 +86,7 @@ pub(super) fn associated_const_getter(
     solver: &mut TraitSolver<'_>,
 ) -> Result<PendingModuleFunction, InternalCompilationError> {
     let mut arena = NodeArena::default();
-    let mut locals = Vec::new();
+    let mut locals = IdVec::new();
     let root =
         materialize_associated_const_literal(&mut arena, &mut locals, solver, value, ty, span)?;
     let definition = CallableDefinition::new_infer_quantifiers(

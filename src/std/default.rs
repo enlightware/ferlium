@@ -9,7 +9,7 @@ use crate::{
         self, NodeArena, NodeId, function::CallableDefinition,
         value_dispatch::trait_apply_generated_with_locals,
     },
-    module::{Module, PendingFunctionBody, TraitId, TraitImplId},
+    module::{Module, PendingFunctionBody, TraitId, TraitImplId, id::IdVec},
     std::product_value_deriver::ProductValueDeriver,
     types::effects::EffType,
     types::r#trait::{DerivedRequirements, Deriver, Trait, TraitMethodIndex},
@@ -102,7 +102,7 @@ impl Deriver for EnumDefaultDeriver {
         drop(shape_data);
 
         let mut body_arena = NodeArena::default();
-        let mut locals = Vec::new();
+        let mut locals = IdVec::new();
         let n = |arena: &mut NodeArena, kind: hir::NodeKind, ty: Type| -> NodeId {
             arena.alloc(hir::Node::new(
                 kind,

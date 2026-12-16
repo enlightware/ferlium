@@ -8,7 +8,7 @@ use ustr::Ustr;
 use crate::{
     Location,
     hir::HirPhase,
-    module::{LocalDecl, LocalFrameSlot},
+    module::{LocalDecl, LocalDecls, LocalFrameSlot},
     types::r#type::Type,
 };
 
@@ -66,7 +66,7 @@ pub struct FunctionDebugInfo {
 }
 
 impl FunctionDebugInfo {
-    pub fn from_locals<P: HirPhase>(locals: &[LocalDecl<P>]) -> Self {
+    pub fn from_locals<P: HirPhase>(locals: &LocalDecls<P>) -> Self {
         let locals = locals
             .iter()
             .map(LocalDebugInfo::from_local)

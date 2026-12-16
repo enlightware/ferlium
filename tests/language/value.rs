@@ -12,7 +12,7 @@ use ferlium::{
     },
     module::{
         LocalDeclId, LocalStorage, ResolvedLocalClone, ResolvedLocalDrop,
-        ResolvedTakeLocalValueMode, ShowModuleWithOptions, id::Id,
+        ResolvedTakeLocalValueMode, ShowModuleWithOptions,
     },
 };
 use ustr::ustr;
@@ -1231,16 +1231,14 @@ fn non_place_indirect_let_argument_uses_explicit_temp_cleanup() {
     let expr = compiled.expr.expect("expected expression");
     let module = session.session().expect_fresh_module(compiled.module_id);
     let function = module.get_function_by_id(expr).unwrap();
-    let arg_local_index = function
+    let arg_local = function
         .locals
-        .iter()
         .position(|local| local.name.0 == ustr("$arg"))
         .expect("expected an explicit argument temporary local");
     assert!(matches!(
-        function.locals[arg_local_index].storage,
+        function.locals[arg_local].storage,
         LocalStorage::Owned { .. }
     ));
-    let arg_local = LocalDeclId::from_index(arg_local_index);
     assert!(
         module.hir_arena.iter().any(|(_, node)| {
             matches!(
@@ -1294,13 +1292,7 @@ fn expression_cleanup_drop_modes(
             _ => None,
         })
         .flat_map(|block| &block.cleanup)
-        .filter_map(|local_id| {
-            function
-                .locals
-                .get(local_id.as_index())?
-                .local_drop()
-                .copied()
-        })
+        .filter_map(|local_id| function.locals.get(*local_id)?.local_drop().copied())
         .collect()
 }
 
@@ -2677,21 +2669,17 @@ fn managed_overlap_snapshot_is_owned_and_semantically_dropped() {
         .session()
         .expect_fresh_module(compiled.module_id);
     let function = module.get_function_by_id(expr).unwrap();
-    let snapshot_index = function
+    let snapshot_id = function
         .locals
-        .iter()
         .position(|local| local.name.0 == ustr("$snapshot"))
         .expect("expected an explicit overlap snapshot local");
-    let snapshot = &function.locals[snapshot_index];
+    let snapshot = &function.locals[snapshot_id];
     assert!(matches!(snapshot.storage, LocalStorage::Owned { .. }));
     assert!(matches!(
         snapshot.local_drop(),
         Some(ResolvedLocalDrop::Dictionary(_))
     ));
-    assert!(hir_has_cleanup(
-        &module.hir_arena,
-        LocalDeclId::from_index(snapshot_index),
-    ));
+    assert!(hir_has_cleanup(&module.hir_arena, snapshot_id));
     assert!(module.hir_arena.iter().any(|(_, node)| matches!(
         node.kind,
         NodeKind::CloneValue(hir::CloneValue {
@@ -2739,19 +2727,15 @@ fn generic_managed_overlap_uses_dictionary_snapshot() {
     let through = module
         .get_function(ustr("through"))
         .expect("expected generic forwarding function");
-    let snapshot_index = through
+    let snapshot_id = through
         .locals
-        .iter()
         .position(|local| local.name.0 == ustr("$snapshot"))
         .expect("expected an explicit overlap snapshot local");
     assert!(matches!(
-        through.locals[snapshot_index].local_drop(),
+        through.locals[snapshot_id].local_drop(),
         Some(ResolvedLocalDrop::Dictionary(_))
     ));
-    assert!(hir_has_cleanup(
-        &module.hir_arena,
-        LocalDeclId::from_index(snapshot_index),
-    ));
+    assert!(hir_has_cleanup(&module.hir_arena, snapshot_id));
 
     let mut run_session = TestSession::new();
     assert_val_eq!(
@@ -2782,19 +2766,15 @@ fn function_overlap_uses_an_owned_snapshot() {
         .session()
         .expect_fresh_module(compiled.module_id);
     let function = module.get_function_by_id(expr).unwrap();
-    let snapshot_index = function
+    let snapshot_id = function
         .locals
-        .iter()
         .position(|local| local.name.0 == ustr("$snapshot"))
         .expect("expected an explicit function snapshot local");
     assert!(matches!(
-        function.locals[snapshot_index].storage,
+        function.locals[snapshot_id].storage,
         LocalStorage::Owned { .. }
     ));
-    assert!(hir_has_cleanup(
-        &module.hir_arena,
-        LocalDeclId::from_index(snapshot_index),
-    ));
+    assert!(hir_has_cleanup(&module.hir_arena, snapshot_id));
 
     let mut run_session = TestSession::new();
     assert_val_eq!(run_session.run(source), tuple!(int(2), int(11)));

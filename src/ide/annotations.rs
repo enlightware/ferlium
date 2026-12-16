@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use crate::{FxHashMap, FxHashSet, Location};
+use crate::{FxHashMap, FxHashSet, Location, hir::Elaborated, module::LocalDecls};
 
 use heck::ToSnakeCase;
 
@@ -13,7 +13,7 @@ use crate::{
     hir::{ENode, ENodeArena, ENodeId, NodeKind},
     module::{
         ELocalDecl as LocalDecl, GenericScope, LocalFunctionId, Module, ModuleEnv,
-        SubscriptMemberKind, WrittenType, id::Id,
+        SubscriptMemberKind, WrittenType,
     },
     types::{
         effects::{EffType, EffectVar},
@@ -833,7 +833,7 @@ struct BodyScope<'a, Env> {
     /// copy of a variable that it captures is declared, and hinted, where the variable is.
     source: Location,
     /// The locals of the function.
-    locals: &'a [LocalDecl],
+    locals: &'a LocalDecls<Elaborated>,
     /// The generics that the function sees.
     generics: &'a GenericScope<'a>,
     /// How types are shown.
@@ -956,7 +956,7 @@ fn node_variable_type_annotations<Env>(
         StoreLocal(node) => {
             // Note: desugared string interpolation code have variable names starting with "@", so we ignore these.
             // Note: synthesized let nodes have empty name span, so we ignore these.
-            let local = &locals[node.id.as_index()];
+            let local = &locals[node.id];
             let (name, name_span) = local.name;
             if !name.starts_with("@") && !name_span.is_synthesized() && source.contains(name_span) {
                 // The type of the local, which what is written to it later can widen.
@@ -1029,7 +1029,7 @@ fn should_hide_arg_name_hint(
     arity: usize,
     arg_name: &str,
     argument: ENodeId,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> bool {
     if function_path
         .segments
@@ -1098,11 +1098,11 @@ fn is_argument_similar_to_arg_name(
     arena: &ENodeArena,
     argument: ENodeId,
     arg_name: &str,
-    locals: &[LocalDecl],
+    locals: &LocalDecls<Elaborated>,
 ) -> bool {
     use NodeKind::*;
     let argument = match arena[argument].kind {
-        LoadLocal(ref load) => locals[load.id.as_index()].name.0.as_str(),
+        LoadLocal(ref load) => locals[load.id].name.0.as_str(),
         _ => return false,
     };
 

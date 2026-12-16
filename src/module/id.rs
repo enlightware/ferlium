@@ -402,6 +402,11 @@ impl<I: Id, T> IdVec<I, T> {
         self.data.swap(a.as_index(), b.as_index())
     }
 
+    /// The values, mutably, for code that does not tell them by their ids.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     /// The id of the first value that `predicate` accepts.
     pub fn position(&self, predicate: impl FnMut(&T) -> bool) -> Option<I> {
         self.data.iter().position(predicate).map(I::from_index)

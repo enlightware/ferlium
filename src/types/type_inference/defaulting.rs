@@ -24,7 +24,7 @@ use crate::{
         function::arg_convention,
     },
     module::{
-        FunctionId, LocalDecl, LocalDeclId, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
+        FunctionId, LocalDeclId, LocalDecls, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
         SubscriptMemberKind, TraitId, id::Id, subscript_result_convention,
     },
     parser::location::Location,
@@ -436,14 +436,14 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &mut NodeArena,
         root: NodeId,
-        locals: &mut [LocalDecl],
+        locals: &mut LocalDecls,
         held_values: &mut Vec<HeldValue>,
         stage: SettlementStage,
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
         self.activate_compiler_derived_value_constraint_leaves(value_trait_id, env)?;
-        self.substitute_in_local_decls_in_place(locals)?;
+        self.substitute_in_local_decls_in_place(locals.as_mut_slice())?;
         let mut needs_value = Vec::new();
         hir::argument::place_arguments(arena, root, locals, &mut needs_value);
         for node in needs_value {
@@ -495,7 +495,7 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &NodeArena,
         root: NodeId,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         calls: Vec<NodeId>,
         binds_values: bool,
         value_trait_id: TraitId,
@@ -538,7 +538,7 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &mut NodeArena,
         node: NodeId,
-        locals: &mut [LocalDecl],
+        locals: &mut LocalDecls,
         calls: &mut Vec<NodeId>,
         env: ModuleEnv<'_>,
     ) -> Result<bool, InternalCompilationError> {
@@ -566,9 +566,7 @@ impl UnifiedTypeInference {
             NodeKind::SubscriptApply(app) => &app.ty,
             NodeKind::StaticApply(app) if passing_waits_for_types(&arena[node].kind) => &app.ty,
             NodeKind::WithPlace(with) => {
-                return Ok(
-                    binds_values || locals[with.binding.as_index()].mut_ty == MutType::constant()
-                );
+                return Ok(binds_values || locals[with.binding].mut_ty == MutType::constant());
             }
             _ => return Ok(binds_values),
         };
@@ -625,7 +623,7 @@ impl UnifiedTypeInference {
             if let Some(receiver) = receiver
                 && let NodeKind::LoadLocal(load) = &arena[receiver].kind
             {
-                let local = &mut locals[load.id.as_index()];
+                let local = &mut locals[load.id];
                 if local
                     .driven_argument
                     .is_some_and(|argument| argument.index == ArgumentId::RECEIVER)
@@ -776,7 +774,7 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &NodeArena,
         node: NodeId,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         calls: &FxHashSet<NodeId>,
         aliases: &mut FxHashMap<LocalDeclId, NodeId>,
         value_trait_id: TraitId,
@@ -792,7 +790,7 @@ impl UnifiedTypeInference {
             && bound_place_needs_snapshot(
                 arena,
                 with,
-                locals[with.binding.as_index()].mut_ty,
+                locals[with.binding].mut_ty,
                 &BorrowContext::new(env.modules, aliases),
             )
         {
@@ -954,7 +952,7 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &NodeArena,
         node: NodeId,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
@@ -969,7 +967,7 @@ impl UnifiedTypeInference {
                 let node = &arena[capture];
                 let ty = self.substitute_in_type(node.ty)?;
                 if !hir::assignment::capture_needs_storage(node, ty, |id| {
-                    self.substitute_in_mut_type(locals[id.as_index()].mut_ty)
+                    self.substitute_in_mut_type(locals[id].mut_ty)
                 }) {
                     continue;
                 }
@@ -986,14 +984,14 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &NodeArena,
         node_id: NodeId,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
         let node = &arena[node_id];
         if let NodeKind::TakeLocalValue(take) = &node.kind
             && matches!(take.mode, PendingTakeLocalValueMode::Unknown)
-            && !locals[take.id.as_index()].may_own_storage()
+            && !locals[take.id].may_own_storage()
         {
             self.add_activated_value_constraint(value_trait_id, node.ty, node.span, env)?;
         }

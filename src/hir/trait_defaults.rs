@@ -13,8 +13,8 @@ use crate::{
         hir_syn::*,
     },
     module::{
-        EvidenceBindingId, ExtraParameterId, FunctionId, LocalDecl, LocalDeclId, Module,
-        ModuleFunction, PendingFunctionBody, TraitId, Visibility, id::Id,
+        EvidenceBindingId, ExtraParameterId, FunctionId, LocalDecl, LocalDeclId, LocalDecls,
+        Module, ModuleFunction, PendingFunctionBody, TraitId, Visibility, id::Id,
     },
     std::{
         logic::bool_type,
@@ -118,7 +118,7 @@ fn pending_default_call(
     function: FunctionId,
     definition: &CallableDefinition,
     requirement: DictionaryReq,
-) -> (PendingFunctionBody, Vec<LocalDecl>) {
+) -> (PendingFunctionBody, LocalDecls) {
     let mut arena = NodeArena::default();
     let span = Location::new_synthesized();
     let locals = definition.gen_locals_no_bounds(std::iter::repeat(span), span);
@@ -241,7 +241,7 @@ pub(crate) fn complete_pending_methods(
     trait_def: &Trait,
     definitions: &[CallableDefinition],
     requirement: DictionaryReq,
-    entries: &mut Vec<(PendingFunctionBody, Vec<LocalDecl>)>,
+    entries: &mut Vec<(PendingFunctionBody, LocalDecls)>,
 ) -> usize {
     assert!(
         entries.len() <= definitions.len(),

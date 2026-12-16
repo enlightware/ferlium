@@ -23,7 +23,7 @@ use crate::{
         value::LiteralValue,
     },
     module::{
-        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecl, LocalFunctionId,
+        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecls, LocalFunctionId,
         LocalTraitId, ModuleEnv, ModuleFunction, ModuleId, PendingImpls, PendingModuleFunction,
         QualifiedNameEnv, TraitId, Visibility, WrittenWhereClause,
         id::{Id, IdVec},
@@ -74,7 +74,7 @@ fn trivial_associated_const_getter(
         b(ScriptFunction::new(root, 0)) as Function,
         Vec::new(),
         None,
-        Vec::new(),
+        IdVec::new(),
     )
 }
 
@@ -89,7 +89,7 @@ fn pending_trivial_associated_const_getter(value: LiteralValue, ty: Type) -> Pen
         associated_const_getter_definition(ty),
         PendingScriptFunction::new(arena, root, 0),
         None,
-        Vec::new(),
+        IdVec::new(),
     )
 }
 
@@ -909,7 +909,7 @@ impl TraitImpls {
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
         associated_const_values: impl Into<Vec<LiteralValue>>,
-        functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
+        functions: impl Into<Vec<(Function, LocalDecls)>>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
         qualified_name_env: &QualifiedNameEnv<'_>,
@@ -1176,7 +1176,7 @@ impl TraitImpls {
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
         associated_const_values: impl Into<Vec<LiteralValue>>,
-        functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
+        functions: impl Into<Vec<(Function, LocalDecls)>>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
         qualified_name_env: &QualifiedNameEnv<'_>,
@@ -1761,7 +1761,7 @@ fn complete_native_methods(
     output_tys: &[Type],
     output_effs: &[EffType],
     definitions: Vec<CallableDefinition>,
-    functions: Vec<(Function, Vec<LocalDecl>)>,
+    functions: Vec<(Function, LocalDecls)>,
     prerequisites: &[PubTypeConstraint],
     runtime_prerequisites: &[DictionaryReq],
     arena: &mut ENodeArena,

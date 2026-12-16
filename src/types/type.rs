@@ -35,8 +35,8 @@ use crate::{
     graph::{self, find_strongly_connected_components, topological_sort_sccs},
     hir::value::LiteralValue,
     module::{
-        GenericNames, LocalDecl, ModuleEnv, QualifiedNameEnv, SubscriptMemberKind, TypeDefId,
-        id::Id,
+        GenericNames, LocalDecl, LocalDecls, ModuleEnv, QualifiedNameEnv, SubscriptMemberKind,
+        TypeDefId, id::Id,
     },
     std::array::array_type_def,
     sync::SyncPhantomData,
@@ -693,11 +693,11 @@ impl FnType {
     pub fn as_locals_no_bound<'a>(
         &self,
         arg_names: impl Iterator<Item = &'a UstrSpan>,
-    ) -> Vec<LocalDecl> {
+    ) -> LocalDecls {
         let mut locals = arg_names
             .zip(self.args.iter())
             .map(|(name, arg)| LocalDecl::new(*name, arg.mut_ty, arg.ty, None, name.1))
-            .collect::<Vec<_>>();
+            .collect::<LocalDecls>();
         LocalDecl::assign_sequential_slots(&mut locals);
         locals
     }

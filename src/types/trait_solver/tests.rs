@@ -8,11 +8,11 @@ use crate::{
     ast::ImplAstIndex,
     eval::{EvalCtx, EvalResult, ValOrMut},
     hir::{
-        NodeArena,
+        Elaborated, NodeArena,
         function::{ArgConvention, Callable, CallableDefinition, Function},
     },
     module::{
-        self, BlanketTraitImplSubKey, ConcreteTraitImplKey, CurrentTypeItems, ELocalDecl,
+        self, BlanketTraitImplSubKey, ConcreteTraitImplKey, CurrentTypeItems, LocalDecls,
         LocalFunctionId, LocalImplId, LocalTraitId, Module, ModuleId, Path,
         PendingFunctionCollector, TraitDictionary, TraitId, TraitImpl, TypeDefId, Visibility,
         id::Id,
@@ -452,7 +452,7 @@ impl Callable for UnexecutedEffectMethod {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        _: &[ELocalDecl],
+        _: &LocalDecls<Elaborated>,
         _: &TypeDisplayEnv,
         _: usize,
         _: usize,

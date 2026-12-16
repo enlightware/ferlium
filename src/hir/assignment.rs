@@ -13,7 +13,7 @@ use crate::{
     Location,
     containers::{SVec2, b},
     hir::function::ArgConvention,
-    module::{LocalDecl, LocalDeclId, PendingLocalClone, PendingLocalDrop, id::Id},
+    module::{LocalDecl, LocalDeclId, LocalDecls, PendingLocalClone, PendingLocalDrop},
     types::{
         effects::no_effects,
         mutability::MutType,
@@ -27,7 +27,7 @@ use crate::{
 pub(crate) fn lower_pending_assignments(
     arena: &mut NodeArena,
     root: NodeId,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
 ) {
     // Expanding one may leave another in its place.
     while let NodeKind::PendingAssignment(plan) = &arena[root].kind {
@@ -44,16 +44,12 @@ fn lower_pending_assignment(
     arena: &mut NodeArena,
     root: NodeId,
     plan: PendingAssignment,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
 ) {
     #[cfg(debug_assertions)]
     let expected_captures = captured_inputs(arena, &plan, &mut |ty| ty, locals)
         .into_iter()
-        .filter(|id| {
-            capture_needs_storage(&arena[*id], arena[*id].ty, |id| {
-                locals[id.as_index()].mut_ty
-            })
-        })
+        .filter(|id| capture_needs_storage(&arena[*id], arena[*id].ty, |id| locals[id].mut_ty))
         .collect();
     let mut lowering = AssignmentLowering {
         arena,
@@ -118,7 +114,7 @@ fn lower_pending_assignment(
 /// Builds one assignment's destination captures, deferred access, and cleanup scopes.
 struct AssignmentLowering<'a> {
     arena: &'a mut NodeArena,
-    locals: &'a mut Vec<LocalDecl>,
+    locals: &'a mut LocalDecls,
     prefix: Vec<NodeId>,
     cleanup: Vec<LocalDeclId>,
     #[cfg(debug_assertions)]
@@ -249,7 +245,7 @@ impl AssignmentLowering<'_> {
     /// Whether the destination may write through `binding`: one that is only read names a
     /// value that is retained already, and excludes no other access.
     fn is_written(&self, binding: LocalDeclId) -> bool {
-        binding_mode(&self.locals[binding.as_index()]) != MutType::constant()
+        binding_mode(&self.locals[binding]) != MutType::constant()
     }
 
     /// Whether `binding`, which `source` opens, is to hold the value that it gives: it is
@@ -257,11 +253,11 @@ impl AssignmentLowering<'_> {
     /// retained already. A binding that an argument opens is not of these: it is a place,
     /// as `argument::place_arguments` left it.
     fn holds_value(&self, binding: LocalDeclId, source: NodeId) -> bool {
-        let local = &self.locals[binding.as_index()];
+        let local = &self.locals[binding];
         let holds_value = local.driven_argument.is_none()
             && local.mut_ty == MutType::constant()
             && capture_needs_storage(&self.arena[source], self.arena[source].ty, |id| {
-                self.locals[id.as_index()].mut_ty
+                self.locals[id].mut_ty
             });
         // Check the parallel evidence walk, before rebuilding nodes.
         #[cfg(debug_assertions)]
@@ -301,7 +297,7 @@ impl AssignmentLowering<'_> {
             return value;
         }
         if !capture_needs_storage(&self.arena[value], self.arena[value].ty, |id| {
-            self.locals[id.as_index()].mut_ty
+            self.locals[id].mut_ty
         }) {
             return value;
         }
@@ -387,11 +383,11 @@ impl AssignmentLowering<'_> {
 /// `value` into it. What ends the scope of the binding drops it.
 pub(crate) fn store_owned(
     arena: &mut NodeArena,
-    locals: &mut [LocalDecl],
+    locals: &mut LocalDecls,
     binding: LocalDeclId,
     value: NodeId,
 ) -> NodeId {
-    let local = &mut locals[binding.as_index()];
+    let local = &mut locals[binding];
     local.mut_ty = MutType::constant();
     local.driven_argument = None;
     local.set_owned_storage(PendingLocalDrop::Unknown);
@@ -451,13 +447,13 @@ pub(crate) fn captured_inputs(
     arena: &NodeArena,
     plan: &PendingAssignment,
     resolve_mut: &mut impl FnMut(MutType) -> MutType,
-    locals: &[LocalDecl],
+    locals: &LocalDecls,
 ) -> Vec<NodeId> {
     fn walk(
         arena: &NodeArena,
         node: NodeId,
         resolve: &mut impl FnMut(MutType) -> MutType,
-        locals: &[LocalDecl],
+        locals: &LocalDecls,
         out: &mut Vec<NodeId>,
     ) {
         let arguments = match &arena[node].kind {
@@ -467,7 +463,7 @@ pub(crate) fn captured_inputs(
             NodeKind::WithPlace(with) if is_place_recipe(arena, node) => {
                 walk(arena, with.place, resolve, locals, out);
                 // What a call or an access goes through is only read.
-                let local = &locals[with.binding.as_index()];
+                let local = &locals[with.binding];
                 if local.driven_argument.is_none() && resolve(local.mut_ty) == MutType::constant() {
                     out.push(with.place);
                 }

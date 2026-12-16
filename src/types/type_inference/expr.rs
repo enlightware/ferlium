@@ -46,11 +46,12 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        DeferredLocalStorage, FunctionId, LocalAssignmentMode, LocalDecl, LocalDeclId,
+        DeferredLocalStorage, FunctionId, LocalAssignmentMode, LocalDecl, LocalDeclId, LocalDecls,
         LocalFunctionId, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody, PendingLocalClone,
         PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex,
         ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMemberKind,
-        TraitId, TypeDefId, TypeDefLookupResult, YieldProvenance, id::Id,
+        TraitId, TypeDefId, TypeDefLookupResult, YieldProvenance,
+        id::{Id, IdVec},
         subscript_result_convention,
     },
     parser::location::Location,
@@ -1135,7 +1136,7 @@ impl TypeInference {
         let mut sorted_free_vars: Vec<_> = free_vars.into_iter().collect();
         sorted_free_vars.sort();
 
-        let mut fn_all_locals = Vec::new();
+        let mut fn_all_locals = IdVec::new();
         // The call lends the environment, so the body names a capture of a mutable variable through
         // a copy of its own, initialized from the environment slot on entry: each call starts from
         // the captured value. The copy is mutable only where the body mutates it, which only a
@@ -1145,7 +1146,7 @@ impl TypeInference {
             let found = env.get_variable_id(&var_name);
             if let Some(outer_id) = found {
                 // It is a local variable in the current environment, capture it.
-                let local = &env.all_locals[outer_id.as_index()];
+                let local = &env.all_locals[outer_id];
                 let capture_id = env.ir_arena.alloc(N::new(
                     K::LoadLocal(hir::LoadLocal { id: outer_id }),
                     local.ty,
@@ -1200,7 +1201,7 @@ impl TypeInference {
 
         let args_ty: Vec<FnArgType> = explicit_locals
             .iter()
-            .map(|id| fn_all_locals[id.as_index()].as_fn_arg_type())
+            .map(|id| fn_all_locals[*id].as_fn_arg_type())
             .collect();
 
         // 4. Build environment for typing the function's body. The body names a copied capture's
@@ -1350,18 +1351,18 @@ impl TypeInference {
     /// a clone if the body mutates the copy, an alias of the slot otherwise. Returns the initializer.
     fn defer_capture_copy(
         arena: &mut NodeArena,
-        locals: &mut [LocalDecl],
+        locals: &mut LocalDecls,
         slot: LocalDeclId,
         copy: LocalDeclId,
         span: Location,
     ) -> NodeId {
         let initializer = arena.alloc(hir::Node::new(
             NodeKind::LoadLocal(hir::LoadLocal { id: slot }),
-            locals[slot.as_index()].ty,
+            locals[slot].ty,
             no_effects(),
             span,
         ));
-        let copy = &mut locals[copy.as_index()];
+        let copy = &mut locals[copy];
         let binding_mut_ty = copy.mut_ty;
         copy.set_deferred_storage(DeferredLocalStorage {
             initializer,
@@ -1507,7 +1508,7 @@ impl TypeInference {
                 if let [(name, _)] = &path.segments[..]
                     && let Some(id) = env.get_variable_id(name)
                 {
-                    let local = &env.all_locals[id.as_index()];
+                    let local = &env.all_locals[id];
                     let node = K::LoadLocal(hir::LoadLocal { id });
                     (node, local.ty, local.mut_ty, no_effects())
                 }
@@ -3084,7 +3085,7 @@ impl TypeInference {
         Self::ensure_named_subscript_access_allowed(env, data.name.0, expr_span)?;
         // A local that holds a subscript is used as a value.
         if let Some(local_id) = env.get_variable_id(data.name.0.as_ref()) {
-            let ty = env.all_locals[local_id.as_index()].ty;
+            let ty = env.all_locals[local_id].ty;
             let subscript_node = env.ir_arena.alloc(hir::Node::new(
                 NodeKind::LoadLocal(hir::LoadLocal { id: local_id }),
                 ty,
@@ -4949,13 +4950,13 @@ impl TypeInference {
         // An immutable binding already is a retained value. Reuse it so selector capture does
         // not obscure identical addressor inputs or introduce unnecessary managed clones.
         if let NodeKind::LoadLocal(load) = env.ir_arena[value].kind
-            && env.all_locals[load.id.as_index()].mut_ty == MutType::constant()
+            && env.all_locals[load.id].mut_ty == MutType::constant()
         {
             return value;
         }
         let span = env.ir_arena[value].span;
         if let NodeKind::LoadLocal(load) = env.ir_arena[value].kind
-            && env.all_locals[load.id.as_index()].mut_ty.is_variable()
+            && env.all_locals[load.id].mut_ty.is_variable()
         {
             // Use the same deferred storage decision as `let`: once inference resolves the
             // source's mutability this becomes either an immutable alias or an owned snapshot.
@@ -4969,7 +4970,7 @@ impl TypeInference {
             );
             local.set_deferred_storage(DeferredLocalStorage {
                 initializer: value,
-                initializer_mut_ty: env.all_locals[load.id.as_index()].mut_ty,
+                initializer_mut_ty: env.all_locals[load.id].mut_ty,
                 binding_mut_ty: MutType::constant(),
             });
             let id = env.push_local(local);
@@ -5556,7 +5557,7 @@ impl TypeInference {
             return true;
         };
         // The type of the place so far, where it is known.
-        let mut place_ty = Some(env.all_locals[local.as_index()].ty);
+        let mut place_ty = Some(env.all_locals[local].ty);
         // The type is copied out: giving the shape its arguments may make new types.
         let shape = |env: &TypingEnv, ty: Type| {
             let named = ty.data().as_named().cloned();
@@ -5715,7 +5716,7 @@ impl TypeInference {
         let NodeKind::LoadLocal(load) = &env.ir_arena[load].kind else {
             unreachable!("a bound place is read through its binding");
         };
-        env.all_locals[load.id.as_index()].driven_argument = Some(argument);
+        env.all_locals[load.id].driven_argument = Some(argument);
     }
 
     /// Marks the bindings of the accessors opened since `first_binding` as opened for
@@ -5727,7 +5728,7 @@ impl TypeInference {
         argument: DrivenArgument,
     ) {
         for binding in &self.accessor_bindings[first_binding..] {
-            env.all_locals[binding.as_index()].driven_argument = Some(argument);
+            env.all_locals[*binding].driven_argument = Some(argument);
         }
     }
 
@@ -6423,7 +6424,7 @@ impl TypeInference {
             .enumerate()
             .skip(start_index)
             .filter(|(_, local_id)| {
-                let local = &env.all_locals[local_id.as_index()];
+                let local = &env.all_locals[*local_id];
                 local.may_own_storage()
             })
             .map(|(_, id)| id)
@@ -6449,7 +6450,7 @@ impl TypeInference {
             .skip(start_index)
             .collect::<Vec<_>>();
         for local_id in local_ids {
-            let local = &mut env.all_locals[local_id.as_index()];
+            let local = &mut env.all_locals[local_id];
             assert_eq!(local.scope.source_id(), span.source_id());
             assert!(local.scope.end() <= span.end());
             local.scope = Location::new(local.scope.start(), span.end(), local.scope.source_id());
@@ -6534,7 +6535,7 @@ impl TypeInference {
         if id.as_index() < min_local_decl_index {
             return (value, None);
         }
-        let local = &env.all_locals[id.as_index()];
+        let local = &env.all_locals[id];
         if !local.owns_storage() && !local.may_own_storage() {
             return (value, None);
         }
@@ -6927,12 +6928,12 @@ impl TypeInference {
         span: Location,
     ) {
         let owns_storage = !node_is_place_reference(env.ir_arena, value);
-        let binding_mutable = env.all_locals[local_id.as_index()].mut_ty.is_mutable();
+        let binding_mutable = env.all_locals[local_id].mut_ty.is_mutable();
         let drop = owns_storage.then(|| {
             self.unresolved_or_skipped_drop_for_value(env, value, ty, binding_mutable, span)
         });
 
-        let local = &mut env.all_locals[local_id.as_index()];
+        let local = &mut env.all_locals[local_id];
         if let Some(drop) = drop {
             local.set_owned_storage(drop);
         } else {
@@ -8591,8 +8592,7 @@ fn assignment_initializes_storage(
 
     match &arena[place_id].kind {
         LoadLocal(load) => {
-            env.all_locals[load.id.as_index()].assignment_mode
-                == LocalAssignmentMode::InitializeStorage
+            env.all_locals[load.id].assignment_mode == LocalAssignmentMode::InitializeStorage
         }
         Project(project) => assignment_initializes_storage(arena, project.value, env),
         FieldAccess(field_access) => assignment_initializes_storage(arena, field_access.value, env),

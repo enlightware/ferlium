@@ -15,7 +15,7 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        self, EvidenceBindingId, FunctionId, LocalDecl, LocalDeclId, LocalStorage,
+        self, EvidenceBindingId, FunctionId, LocalDecl, LocalDeclId, LocalDecls, LocalStorage,
         PendingLocalClone, PendingLocalDrop, ResolvedLocalClone, ResolvedLocalDrop, TraitId,
         id::Id,
     },
@@ -41,7 +41,7 @@ use crate::{
 /// Build the ordinary owned-value materialization for compiler string data.
 pub(crate) fn materialize_static_string(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     trait_solver: &mut TraitSolver<'_>,
     value: &str,
     span: Location,
@@ -71,7 +71,7 @@ pub(crate) fn materialize_static_string(
 /// Resolve any remaining local ownership placeholders and local clone/drop value dispatches.
 pub fn elaborate_local_ownership_and_value_dispatches<'d, 'sr, 'sm>(
     arena: &mut NodeArena,
-    locals: &mut [LocalDecl],
+    locals: &mut LocalDecls,
     ctx: &mut DictElaborationCtx<'d, 'sr, 'sm>,
 ) -> Result<(), InternalCompilationError> {
     for local in locals {
@@ -184,7 +184,7 @@ pub(crate) fn resolve_local_drop(
 /// constructing compiler-generated calls, even if their runtime callee is already known.
 pub(crate) fn static_apply_generated_with_locals(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     trait_solver: &mut TraitSolver<'_>,
     function: FunctionId,
     arguments: impl IntoIterator<Item = NodeId>,
@@ -233,7 +233,7 @@ pub(crate) fn static_apply_generated_with_locals(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trait_apply_generated_with_locals(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     trait_solver: &mut TraitSolver<'_>,
     trait_id: TraitId,
     input_tys: Vec<Type>,
@@ -304,7 +304,7 @@ pub(crate) struct GeneratedCallArgumentPreparation {
 /// Materialize generated non-place indirect `Let` arguments as locals.
 pub(crate) fn prepare_generated_call_arguments_with_locals(
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     trait_solver: &mut TraitSolver<'_>,
     arguments: &mut [NodeId],
     arg_tys: &[FnArgType],

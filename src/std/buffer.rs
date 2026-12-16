@@ -8,7 +8,7 @@ use ustr::ustr;
 use crate::{
     containers::b,
     hir::function::{CallableDefinition, Function},
-    module::{BlanketTraitImplSubKey, CallableOrigin, Module, ModuleFunction, TraitId},
+    module::{BlanketTraitImplSubKey, CallableOrigin, Module, ModuleFunction, TraitId, id::IdVec},
     primitive::BufferPrimitive,
     std::core_traits_names::{INSPECT_TRAIT_NAME, VALUE_TRAIT_NAME},
     types::{
@@ -97,7 +97,7 @@ fn primitive_function(
         ),
         Box::new(primitive),
         None,
-        Vec::new(),
+        IdVec::new(),
     );
     function.origin = CallableOrigin::BufferPrimitive(primitive);
     function
@@ -130,7 +130,7 @@ fn buffer_slot_descr() -> ModuleFunction {
         .with_repeatable_addressor(),
         Box::new(BufferPrimitive::Slot),
         None,
-        Vec::new(),
+        IdVec::new(),
     );
     function.origin = CallableOrigin::BufferPrimitive(BufferPrimitive::Slot);
     function

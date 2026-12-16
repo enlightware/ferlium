@@ -7,10 +7,7 @@ use crate::{
     compiler::error::DuplicatedVariantContext,
     hir::hir_syn::store_new_local,
     internal_compilation_error,
-    module::{
-        LocalDecl, LocalDeclId, LocalFrameSlot, ProjectionIndex, TypeDefId, TypeDefLookupResult,
-        id::Id,
-    },
+    module::{LocalDecl, LocalFrameSlot, ProjectionIndex, TypeDefId, TypeDefLookupResult, id::Id},
     std::core_traits_names::REPR_TRAIT_NAME,
     types::mutability::MutVal,
     types::never::reject_reserved_name,
@@ -427,7 +424,7 @@ impl TypeInference {
                 match_span,
             );
             // It holds the condition's value under the view of its cases.
-            env.all_locals[l_match_condition.as_index()].viewed_value = Some(condition_node_id);
+            env.all_locals[l_match_condition].viewed_value = Some(condition_node_id);
             let store_variant_node_id = env.ir_arena.alloc(N::new(
                 store_variant,
                 Type::unit(),
@@ -468,7 +465,7 @@ impl TypeInference {
                             .iter()
                             .zip(inner_tys.iter())
                             .map(|(name, inner_ty)| {
-                                let id = LocalDeclId::from_index(env.all_locals.len());
+                                let id = env.all_locals.next_id();
                                 let mut local = LocalDecl::new(
                                     *name,
                                     MutType::constant(),

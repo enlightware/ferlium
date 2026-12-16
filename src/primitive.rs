@@ -7,8 +7,9 @@ use std::fmt;
 
 use crate::{
     eval::{EvalCtx, EvalResult, ValOrMut},
+    hir::Elaborated,
     hir::function::{ArgConvention, Callable},
-    module::ELocalDecl,
+    module::LocalDecls,
     types::r#type::TypeDisplayEnv,
 };
 
@@ -66,7 +67,7 @@ impl Callable for BufferPrimitive {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        _: &[ELocalDecl],
+        _: &LocalDecls<Elaborated>,
         _: &TypeDisplayEnv,
         spacing: usize,
         indent: usize,

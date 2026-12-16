@@ -30,10 +30,11 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        self, ConcreteTraitImplKey, FunctionId, LocalDecl, LocalDeclId, Module, ModuleEnv,
-        PendingFunctionBody, PendingLocalDrop, PendingModuleFunction, ProjectionIndex,
+        self, ConcreteTraitImplKey, FunctionId, LocalDecl, LocalDeclId, LocalDecls, Module,
+        ModuleEnv, PendingFunctionBody, PendingLocalDrop, PendingModuleFunction, ProjectionIndex,
         ResolvedValueLayout, TraitDictionaryEntry, TraitId, TraitImpl, TraitImplId, TraitImpls,
-        TypeDefId, id::Id,
+        TypeDefId,
+        id::{Id, IdVec},
     },
     std::{
         STD_MODULE_ID,
@@ -1824,7 +1825,7 @@ pub(crate) fn is_value_trait(trait_id: TraitId, trait_def: &Trait) -> bool {
 
 use CallableDefinition as Def;
 
-pub(crate) type ValueCodeEntries = Vec<(PendingFunctionBody, Vec<LocalDecl>)>;
+pub(crate) type ValueCodeEntries = Vec<(PendingFunctionBody, LocalDecls)>;
 
 struct ValueBodyCtx<'s, 'm> {
     solver: &'s mut TraitSolver<'m>,
@@ -1865,7 +1866,7 @@ impl<'s, 'm> ValueBodyCtx<'s, 'm> {
         method: ValueMethod,
         span: Location,
         arena: &mut NodeArena,
-        locals: &mut Vec<LocalDecl>,
+        locals: &mut LocalDecls,
         mut arguments: Vec<NodeId>,
     ) -> Result<NodeId, InternalCompilationError> {
         let ValueMethod {
@@ -1977,7 +1978,7 @@ fn value_method_call_node(
     method: ValueMethod,
     span: Location,
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     arguments: Vec<NodeId>,
 ) -> Result<NodeId, InternalCompilationError> {
     ctx.trait_method_call(method, span, arena, locals, arguments)
@@ -1989,7 +1990,7 @@ fn named_trait_method_call_node(
     method_name: &str,
     arguments: Vec<NodeId>,
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     span: Location,
 ) -> Result<NodeId, InternalCompilationError> {
     let trait_id = ctx.solver.std_trait_id(trait_name);
@@ -2015,7 +2016,7 @@ fn value_layout_expr_node(
     expr: &ValueLayoutExpr,
     ctx: &mut ValueBodyCtx<'_, '_>,
     arena: &mut NodeArena,
-    locals: &mut Vec<LocalDecl>,
+    locals: &mut LocalDecls,
     span: Location,
 ) -> Result<NodeId, InternalCompilationError> {
     let node = match expr {
@@ -2244,7 +2245,7 @@ pub(crate) fn generated_value_layout_getter(
         "Compiler-generated Value layout getter.",
     );
     let mut arena = NodeArena::default();
-    let mut locals = Vec::new();
+    let mut locals = IdVec::new();
     let mut ctx = ValueBodyCtx::generic(solver);
     let root = value_layout_expr_node(&expression, &mut ctx, &mut arena, &mut locals, span)?;
     Ok(PendingModuleFunction::new(
@@ -2353,11 +2354,11 @@ fn function_value_clone_root(ty: Type, source_id: LocalDeclId, arena: &mut NodeA
     )
 }
 
-fn function_value_clone_body(ty: Type, arena: &mut NodeArena) -> (NodeId, Vec<LocalDecl>) {
+fn function_value_clone_body(ty: Type, arena: &mut NodeArena) -> (NodeId, LocalDecls) {
     use hir::hir_syn::*;
 
     let source_id = LocalDeclId::from_index(0);
-    let locals = vec![local("source", ty)];
+    let locals = IdVec::from(vec![local("source", ty)]);
     let root = function_value_clone_root(ty, source_id, arena);
     (root, locals)
 }
@@ -2373,15 +2374,15 @@ fn function_value_drop_root(ty: Type, target_id: LocalDeclId, arena: &mut NodeAr
     )
 }
 
-fn function_value_drop_body(ty: Type, arena: &mut NodeArena) -> (NodeId, Vec<LocalDecl>) {
+fn function_value_drop_body(ty: Type, arena: &mut NodeArena) -> (NodeId, LocalDecls) {
     let target_id = LocalDeclId::from_index(0);
-    let locals = vec![LocalDecl::new(
+    let locals = IdVec::from(vec![LocalDecl::new(
         (crate::ustr("target"), Location::new_synthesized()),
         MutType::mutable(),
         ty,
         None,
         Location::new_synthesized(),
-    )];
+    )]);
     let root = function_value_drop_root(ty, target_id, arena);
     (root, locals)
 }
@@ -2426,7 +2427,7 @@ pub(crate) fn function_value_method_function(
                 ["left", "right"],
                 "Compiler-generated function Value equality.",
             );
-            let locals = vec![local("left", ty), local("right", ty)];
+            let locals = IdVec::from(vec![local("left", ty), local("right", ty)]);
             // Function equality is always false, so its default inequality specializes to true.
             let root = alloc_synth_node(
                 &mut arena,
@@ -2442,7 +2443,7 @@ pub(crate) fn function_value_method_function(
                 ["self"],
                 "Compiler-generated function Value string conversion.",
             );
-            let mut locals = vec![local("self", ty)];
+            let mut locals = IdVec::from(vec![local("self", ty)]);
             let root =
                 materialize_static_string(&mut arena, &mut locals, solver, "<function>", span)?;
             (definition, root, locals)
@@ -2468,7 +2469,7 @@ pub(crate) fn function_value_method_function(
                 "Compiler-generated function Value hashing.",
             );
             let state_id = LocalDeclId::from_index(1);
-            let mut locals = vec![
+            let mut locals = IdVec::from(vec![
                 local("self", ty),
                 LocalDecl::new(
                     (crate::ustr("state"), Location::new_synthesized()),
@@ -2477,7 +2478,7 @@ pub(crate) fn function_value_method_function(
                     None,
                     Location::new_synthesized(),
                 ),
-            ];
+            ]);
             let state = alloc_synth_node(&mut arena, load_local(state_id), hasher_ty);
             let marker = static_str_node(&mut arena, "<function>", span);
             let write = static_apply_generated_with_locals(
@@ -2543,7 +2544,7 @@ fn derive_structural_text_body(
     span: Location,
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     use hir::hir_syn::*;
 
     assert!(input_types.len() == 1);
@@ -2591,7 +2592,7 @@ fn derive_structural_text_body(
     }
     let build_string_block = |arena: &mut NodeArena,
                               solver: &mut TraitSolver<'_>,
-                              locals: &mut Vec<LocalDecl>,
+                              locals: &mut LocalDecls,
                               initial: &str,
                               mut pieces: Vec<TextPiece>|
      -> Result<NodeId, InternalCompilationError> {
@@ -2650,7 +2651,7 @@ fn derive_structural_text_body(
         Ok(n(arena, block(statements), string_type()))
     };
 
-    let locals = vec![local("self", ty)];
+    let locals = IdVec::from(vec![local("self", ty)]);
     let l_self_id = LocalDeclId::from_index(0);
 
     let ty_data = ty.data();
@@ -2892,7 +2893,7 @@ fn derive_value_to_string_body(
     span: Location,
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     derive_structural_text_body(
         trait_id,
         VALUE_TO_STRING_METHOD_INDEX,
@@ -2909,7 +2910,7 @@ fn derive_inspect_body(
     span: Location,
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     derive_structural_text_body(
         trait_id,
         INSPECT_METHOD_INDEX,
@@ -2983,7 +2984,7 @@ fn derive_value_eq_body(
     span: Location,
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     use hir::hir_syn::*;
 
     assert!(input_types.len() == 1);
@@ -2993,7 +2994,7 @@ fn derive_value_eq_body(
     let n = alloc_synth_node;
 
     let bool_ty = bool_type();
-    let mut locals = vec![local("left", ty), local("right", ty)];
+    let mut locals = IdVec::from(vec![local("left", ty), local("right", ty)]);
     let l_left_id = LocalDeclId::from_index(0);
     let l_right_id = LocalDeclId::from_index(1);
 
@@ -3175,7 +3176,7 @@ fn derive_value_hash_body(
     span: Location,
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     use hir::hir_syn::*;
 
     assert!(input_types.len() == 1);
@@ -3192,7 +3193,7 @@ fn derive_value_hash_body(
         crate::ustr("hasher_write_static_str"),
     )?;
 
-    let mut locals = vec![
+    let mut locals = IdVec::from(vec![
         local("self", ty),
         LocalDecl::new(
             (crate::ustr("state"), Location::new_synthesized()),
@@ -3201,13 +3202,13 @@ fn derive_value_hash_body(
             None,
             Location::new_synthesized(),
         ),
-    ];
+    ]);
     let l_self_id = LocalDeclId::from_index(0);
     let l_state_id = LocalDeclId::from_index(1);
 
     let build_write_static_str = |arena: &mut NodeArena,
                                   solver: &mut TraitSolver<'_>,
-                                  locals: &mut Vec<LocalDecl>,
+                                  locals: &mut LocalDecls,
                                   value: &str|
      -> Result<NodeId, InternalCompilationError> {
         let state = n(arena, load_local(l_state_id), hasher_ty);
@@ -3376,7 +3377,7 @@ fn derive_value_clone_body(
     input_types: &[Type],
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<Option<(NodeId, Vec<LocalDecl>)>, InternalCompilationError> {
+) -> Result<Option<(NodeId, LocalDecls)>, InternalCompilationError> {
     use hir::hir_syn::*;
 
     assert!(input_types.len() == 1);
@@ -3386,7 +3387,7 @@ fn derive_value_clone_body(
     let n = alloc_synth_node;
 
     let source_id = LocalDeclId::from_index(0);
-    let mut locals = vec![local("source", ty)];
+    let mut locals = IdVec::from(vec![local("source", ty)]);
     let build_assign_whole = |arena: &mut NodeArena| n(arena, load_local(source_id), ty);
 
     // A generated structural `Value` impl has no custom ownership behaviour of its own. If its
@@ -3552,7 +3553,7 @@ fn derive_value_drop_body(
     input_types: &[Type],
     arena: &mut NodeArena,
     ctx: &mut ValueBodyCtx<'_, '_>,
-) -> Result<(NodeId, Vec<LocalDecl>), InternalCompilationError> {
+) -> Result<(NodeId, LocalDecls), InternalCompilationError> {
     use hir::hir_syn::*;
 
     assert!(input_types.len() == 1);
@@ -3561,13 +3562,13 @@ fn derive_value_drop_body(
 
     let n = alloc_synth_node;
     let target_id = LocalDeclId::from_index(0);
-    let locals = vec![LocalDecl::new(
+    let locals = IdVec::from(vec![LocalDecl::new(
         (crate::ustr("target"), Location::new_synthesized()),
         MutType::mutable(),
         ty,
         None,
         Location::new_synthesized(),
-    )];
+    )]);
     let build_unit = |arena: &mut NodeArena| n(arena, native(()), Type::unit());
     let build_drop = |arena: &mut NodeArena, target| {
         n(

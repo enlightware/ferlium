@@ -1832,7 +1832,7 @@ impl Module {
         let functions: Vec<_> = functions
             .into()
             .into_iter()
-            .map(|f| (f, Vec::new()))
+            .map(|f| (f, LocalDecls::new()))
             .collect();
         let mut fn_collector = FunctionCollector::new(self.functions.len());
         let modules = Modules::new();
@@ -1872,7 +1872,7 @@ impl Module {
         let functions: Vec<_> = functions
             .into()
             .into_iter()
-            .map(|f| (f, Vec::new()))
+            .map(|f| (f, LocalDecls::new()))
             .collect();
         let mut fn_collector = FunctionCollector::new(self.functions.len());
         let modules = Modules::new();
@@ -1914,7 +1914,7 @@ impl Module {
         let functions: Vec<_> = functions
             .into()
             .into_iter()
-            .map(|f| (f, Vec::new()))
+            .map(|f| (f, LocalDecls::new()))
             .collect();
         self.add_concrete_impl(
             trait_id,
@@ -1938,7 +1938,7 @@ impl Module {
         let functions: Vec<_> = functions
             .into()
             .into_iter()
-            .map(|f| (f, Vec::new()))
+            .map(|f| (f, LocalDecls::new()))
             .collect();
         self.add_concrete_impl_for_trait_def(
             trait_id,
@@ -1960,7 +1960,7 @@ impl Module {
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
         associated_const_values: impl Into<Vec<LiteralValue>>,
-        functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
+        functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
         let input_tys = input_tys.into();
@@ -2001,7 +2001,7 @@ impl Module {
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
         associated_const_values: impl Into<Vec<LiteralValue>>,
-        functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
+        functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) -> LocalImplId {
         let input_tys = input_tys.into();
         debug_assert!(
@@ -2044,7 +2044,7 @@ impl Module {
         let functions: Vec<_> = functions
             .into()
             .into_iter()
-            .map(|f| (f, Vec::new()))
+            .map(|f| (f, LocalDecls::new()))
             .collect();
         self.add_blanket_impl(
             trait_id,
@@ -2065,7 +2065,7 @@ impl Module {
         sub_key: BlanketTraitImplSubKey,
         output_tys: impl Into<Vec<Type>>,
         associated_const_values: impl Into<Vec<LiteralValue>>,
-        functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
+        functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
         let is_value = self.traits[trait_id.index].name == VALUE_TRAIT_NAME;
@@ -3020,6 +3020,7 @@ impl FormatWith<ShowModuleWithOptions<'_>> for Module {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::hir::Elaborated;
     use crate::{
         eval::{EvalCtx, EvalResult, ValOrMut},
         hir::{
@@ -3051,7 +3052,7 @@ pub(crate) mod tests {
         fn format_ind(
             &self,
             f: &mut fmt::Formatter,
-            _: &[ELocalDecl],
+            _: &LocalDecls<Elaborated>,
             _: &TypeDisplayEnv,
             _: usize,
             _: usize,
@@ -3069,7 +3070,7 @@ pub(crate) mod tests {
             ),
             Box::new(OptionalWithoutNativeEntry),
             None,
-            vec![],
+            IdVec::new(),
         )
     }
 

@@ -20,10 +20,10 @@ use crate::{
     eval::{EvalCtx, EvalResult, PlaceResult, RuntimeError, ValOrMut},
     format::{FormatWith, write_identifier},
     hir::{
-        self, ENodeId, UNodeArena, UNodeId,
+        self, ENodeId, Elaborated, UNodeArena, UNodeId,
         value::{LiteralNativeValue, LiteralValue, Value, ValueRef},
     },
-    module::{ELocalDecl, GenericScope, ProjectionIndex, ULocalDecl, id::Id},
+    module::{GenericScope, LocalDecls, ProjectionIndex, ULocalDecl, id::Id},
     std::{
         math::{Float, RawFloat},
         string::StaticStr,
@@ -264,7 +264,7 @@ impl CallableDefinition {
         &self,
         arg_spans: impl Iterator<Item = Location>,
         scope: Location,
-    ) -> Vec<ULocalDecl> {
+    ) -> LocalDecls {
         let mut locals = self
             .ty_scheme
             .ty
@@ -272,7 +272,7 @@ impl CallableDefinition {
             .iter()
             .zip(self.arg_names.iter().copied().zip(arg_spans))
             .map(|(arg, name)| ULocalDecl::new(name, arg.mut_ty, arg.ty, None, scope))
-            .collect::<Vec<_>>();
+            .collect::<LocalDecls>();
         ULocalDecl::assign_sequential_slots(&mut locals);
         locals
     }
@@ -383,7 +383,7 @@ pub trait Callable: DynClone {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        locals: &[ELocalDecl],
+        locals: &LocalDecls<Elaborated>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -513,7 +513,7 @@ impl Callable for VoidFunction {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        _locals: &[ELocalDecl],
+        _locals: &LocalDecls<Elaborated>,
         _env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -552,7 +552,7 @@ impl Callable for ScriptFunction {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        locals: &[ELocalDecl],
+        locals: &LocalDecls<Elaborated>,
         env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,
@@ -678,7 +678,7 @@ impl Callable for StructuralFieldAddressor {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        _locals: &[ELocalDecl],
+        _locals: &LocalDecls<Elaborated>,
         _env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,

@@ -117,7 +117,7 @@ impl UnifiedTypeInference {
         if let Some(yield_node_id) = descr.code.yield_node_id {
             self.substitute_in_node(&mut descr.code.arena, yield_node_id)?;
         }
-        self.substitute_in_local_decls_in_place(&mut descr.locals)
+        self.substitute_in_local_decls_in_place(descr.locals.as_mut_slice())
             .map_err(|error| error.locate_limit(span))
     }
 

@@ -99,8 +99,12 @@ use super::function::{
 use crate::{
     compiler::error::SourceFailureKind,
     eval::{EvalCtx, EvalResult, RuntimeError, ValOrMut},
+    hir::Elaborated,
     hir::value::{NativeValue, Value},
-    module::{ELocalDecl, ModuleFunction, id::Id},
+    module::{
+        LocalDecls, ModuleFunction,
+        id::{Id, IdVec},
+    },
     std::math::{Float, RawFloat},
     types::{
         effects::{EffType, Effect, PrimitiveEffect},
@@ -811,7 +815,7 @@ impl<E: EntryFunction> NativeCallable<E> {
             .signature
             .validate(&definition)
             .expect("invalid typed native declaration");
-        ModuleFunction::new(definition, Box::new(self), None, Vec::new())
+        ModuleFunction::new(definition, Box::new(self), None, IdVec::new())
     }
 }
 
@@ -840,7 +844,7 @@ impl<E: EntryFunction> Callable for NativeCallable<E> {
     fn format_ind(
         &self,
         f: &mut fmt::Formatter,
-        _locals: &[ELocalDecl],
+        _locals: &LocalDecls<Elaborated>,
         _env: &TypeDisplayEnv<'_, '_>,
         spacing: usize,
         indent: usize,

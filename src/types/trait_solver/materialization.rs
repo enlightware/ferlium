@@ -23,7 +23,7 @@ use crate::{
     internal_compilation_error,
     module::{
         ConcreteTraitImplKey, DictionaryEntryEvidence, DictionaryEntryRequirements, FunctionId,
-        LocalDecl, LocalDeclId, LocalFunctionId, LocalImplId, ModuleId, PendingFunctionBody,
+        LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, ModuleId, PendingFunctionBody,
         PendingModuleFunction, QualifiedNameEnv, TraitDictionary, TraitId, TraitImpl, TraitImplId,
         TraitImpls, Visibility, build_capturing_dictionary_value, build_dictionary_value,
         dictionary_capture_plan, id::Id,
@@ -186,7 +186,7 @@ impl<'a> TraitSolver<'a> {
     pub(crate) fn add_concrete_impl_from_code(
         &mut self,
         body: PendingFunctionBody,
-        locals: Vec<LocalDecl>,
+        locals: LocalDecls,
         trait_id: TraitId,
         input_types: impl Into<Vec<Type>>,
         output_types: impl Into<Vec<Type>>,
@@ -399,7 +399,7 @@ impl<'a> TraitSolver<'a> {
         output_types: &[Type],
         output_effs: &[EffType],
         runtime_requirements: &[DictionaryReq],
-        code_entries: impl Into<Vec<(PendingFunctionBody, Vec<LocalDecl>)>>,
+        code_entries: impl Into<Vec<(PendingFunctionBody, LocalDecls)>>,
     ) {
         let methods = self.impls.data[impl_id].methods.clone();
         let trait_def = trait_def_from_parts(self.current_type_items, self.others, trait_id);
@@ -623,7 +623,7 @@ impl<'a> TraitSolver<'a> {
         explicit_runtime_arg_infos: &[(NodeKind, Type)],
         inst_data: FnInstData,
         fn_span: Location,
-    ) -> Result<(PendingFunctionBody, Vec<LocalDecl>), InternalCompilationError> {
+    ) -> Result<(PendingFunctionBody, LocalDecls), InternalCompilationError> {
         let locals = definition.gen_locals_no_bounds(
             repeat(Location::new_synthesized()),
             Location::new_synthesized(),

@@ -28,14 +28,13 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ELocalDecl, EvidenceBindingId, ExtraParameterId, FunctionId,
-        GeneratedStructuralProjectionSpec, LocalDecl, LocalDeclId, LocalFunctionId, LocalImplId,
-        Module, ModuleEnv, ModuleId, ParentAccessor,
-        PendingGeneratedStructuralProjectionSubscripts, PendingLocalClone, PendingLocalDrop,
-        PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex, ProjectionKey,
-        ResolvedLocalClone, ResolvedLocalDrop, ResolvedTakeLocalValueMode, SubscriptId,
-        SubscriptMemberKind, TraitDictionaryId, TraitId, TraitImplId,
-        generated_structural_projection_definition, id::Id,
+        EvidenceBindingId, ExtraParameterId, FunctionId, GeneratedStructuralProjectionSpec,
+        LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, Module, ModuleEnv,
+        ModuleId, ParentAccessor, PendingGeneratedStructuralProjectionSubscripts,
+        PendingLocalClone, PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode,
+        ProjectionIndex, ProjectionKey, ResolvedLocalClone, ResolvedLocalDrop,
+        ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TraitDictionaryId, TraitId,
+        TraitImplId, generated_structural_projection_definition, id::Id,
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -1358,7 +1357,7 @@ pub(crate) fn bind_call_type_instantiation(
 pub struct ElaboratedHir {
     pub root: ENodeId,
     pub remap: FxHashMap<UNodeId, ENodeId>,
-    pub locals: Vec<ELocalDecl>,
+    pub locals: LocalDecls<Elaborated>,
 }
 
 /// Where a constructor keeps its members while building them.
@@ -1400,7 +1399,7 @@ fn elaborate_hir<'d, 'sr, 'sm>(
     root: UNodeId,
     dst: &mut ENodeArena,
     ctx: &mut DictElaborationCtx<'d, 'sr, 'sm>,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
 ) -> Result<ElaboratedHir, InternalCompilationError> {
     let mut warnings = Vec::new();
     elaborate_hir_with_warnings(src, root, dst, ctx, locals, &mut warnings)
@@ -1413,14 +1412,14 @@ pub(crate) fn elaborate_hir_with_warnings<'d, 'sr, 'sm>(
     root: UNodeId,
     dst: &mut ENodeArena,
     ctx: &mut DictElaborationCtx<'d, 'sr, 'sm>,
-    mut locals: Vec<LocalDecl>,
+    mut locals: LocalDecls,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<ElaboratedHir, InternalCompilationError> {
     hir::assignment::lower_pending_assignments(src, root, &mut locals);
     hir::value_dispatch::elaborate_local_ownership_and_value_dispatches(src, &mut locals, ctx)?;
     let mut elaboration = HirElaboration::new(dst, ctx, locals, warnings);
     // A parameter that no node uses still has a value laid out by the back ends.
-    for index in 0..elaboration.locals.len() {
+    for index in elaboration.locals.ids() {
         let local = &elaboration.locals[index];
         let ty = local.viewed_value.map_or(local.ty, |value| src[value].ty);
         elaboration.check_representation(ty, local.name.1)?;
@@ -1644,7 +1643,7 @@ struct HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     generated: UNodeArena,
     dst: &'a mut ENodeArena,
     ctx: &'a mut DictElaborationCtx<'d, 'sr, 'sm>,
-    locals: Vec<LocalDecl>,
+    locals: LocalDecls,
     remap: FxHashMap<UNodeId, ENodeId>,
     place_aliases: FxHashMap<LocalDeclId, UNodeId>,
     /// The bindings of places that only name storage, which stand for these places.
@@ -1726,7 +1725,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     fn new(
         dst: &'a mut ENodeArena,
         ctx: &'a mut DictElaborationCtx<'d, 'sr, 'sm>,
-        locals: Vec<LocalDecl>,
+        locals: LocalDecls,
         warnings: &'w mut Vec<CompilationWarning>,
     ) -> Self {
         Self {
@@ -1988,7 +1987,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 effects.clone(),
                 span,
             );
-            let held_ty = self.locals[held.local.as_index()].ty;
+            let held_ty = self.locals[held.local].ty;
             let value = self.alloc_elaborated_node(
                 NodeKind::TakeLocalValue(hir::TakeLocalValue {
                     id: held.local,
@@ -2092,7 +2091,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         let old_span = old_node.span;
         // A value is charged at its own type, not at another view of it.
         let value_ty = match &old_node.kind {
-            NodeKind::LoadLocal(load) => self.locals[load.id.as_index()]
+            NodeKind::LoadLocal(load) => self.locals[load.id]
                 .viewed_value
                 .map_or(old_ty, |value| src[value].ty),
             _ => old_ty,
@@ -2694,7 +2693,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             (place_node.ty, place_node.effects.clone(), place_node.span);
         let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, span)?;
         let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, span)?;
-        self.locals[node.binding.as_index()].set_owned_storage(drop);
+        self.locals[node.binding].set_owned_storage(drop);
         let read = self.read_place(
             hir::CloneValue {
                 source: place,
@@ -3357,7 +3356,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 let id = node.id;
                 let mut mode = node.mode;
                 if matches!(mode, PendingTakeLocalValueMode::Unknown) {
-                    mode = if self.locals[id.as_index()].owns_storage() {
+                    mode = if self.locals[id].owns_storage() {
                         PendingTakeLocalValueMode::MoveOwned
                     } else {
                         PendingTakeLocalValueMode::CloneBorrowed(resolve_local_clone(
@@ -3630,7 +3629,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 );
                 // The accessor stays suspended around what its body computes, the call of a
                 // driven argument included.
-                if let Some(argument) = self.locals[node.binding.as_index()].driven_argument {
+                if let Some(argument) = self.locals[node.binding].driven_argument {
                     self.count_suspended_argument(argument)?;
                 }
                 // The accessor's slide, the rest of its member, runs after the body. If it can
@@ -3677,7 +3676,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 if bound_place_needs_snapshot(
                     src,
                     node,
-                    self.locals[node.binding.as_index()].mut_ty,
+                    self.locals[node.binding].mut_ty,
                     &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
                 ) {
                     return self.snapshot_bound_place(src, node, place, node_span);
@@ -3724,6 +3723,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::id::IdVec;
     use crate::{
         FxHashMap, Location, Modules, SourceId,
         containers::b,
@@ -3734,7 +3734,7 @@ mod tests {
             value::LiteralValue,
         },
         module::{
-            CurrentTypeItems, FunctionCollector, LocalDecl, LocalTraitId, Module, ModuleId, Path,
+            CurrentTypeItems, FunctionCollector, LocalTraitId, Module, ModuleId, Path,
             PendingFunctionCollector, PendingGeneratedStructuralProjectionSubscripts,
             QualifiedNameEnv, TraitId, TraitImpls, Traits, id::Id,
         },
@@ -3932,7 +3932,7 @@ mod tests {
             root,
             &mut elaborated_arena,
             &mut ctx,
-            Vec::new(),
+            IdVec::new(),
             &mut warnings,
         )
         .unwrap();
@@ -4005,7 +4005,7 @@ mod tests {
                 LiteralValue::new_native(8isize),
                 LiteralValue::new_native(4isize),
             ],
-            Vec::<(Function, Vec<LocalDecl>)>::new(),
+            Vec::<(Function, LocalDecls)>::new(),
             &mut getter_arena,
             &mut fn_collector,
             &qualified_name_env,
@@ -4039,7 +4039,7 @@ mod tests {
             node,
             &mut elaborated_arena,
             &mut ctx,
-            Vec::new(),
+            IdVec::new(),
         )
         .unwrap();
 
@@ -4113,7 +4113,7 @@ mod tests {
             node,
             &mut elaborated_arena,
             &mut ctx,
-            Vec::new(),
+            IdVec::new(),
         )
         .unwrap();
 

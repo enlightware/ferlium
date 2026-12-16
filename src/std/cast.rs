@@ -76,7 +76,7 @@ impl Deriver for SelfCastDeriver {
         ));
         let local_impl_id = solver.add_concrete_impl_from_code(
             PendingFunctionBody::new(body_arena, code_id),
-            locals,
+            locals.into(),
             trait_id,
             input_types,
             [],

@@ -978,7 +978,7 @@ impl CompilerSession {
             &arena,
             &mut scratch,
             &self.modules,
-            locals,
+            locals.into(),
             self.capabilities,
             module_id,
         ) {

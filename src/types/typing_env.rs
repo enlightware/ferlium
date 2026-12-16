@@ -20,9 +20,9 @@ use crate::{
         function::{ArgConvention, CallableDefinition},
     },
     module::{
-        FunctionId, LocalDecl, LocalDeclId, LocalFunctionId, Module, ModuleEnv, ModuleId,
-        SubscriptDefinition, SubscriptId, SubscriptMemberKind, TraitId, TypeDefLookupResult,
-        UModuleFunction, id::Id,
+        FunctionId, LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, Module, ModuleEnv,
+        ModuleId, SubscriptDefinition, SubscriptId, SubscriptMemberKind, TraitId,
+        TypeDefLookupResult, UModuleFunction,
     },
     std::{STD_MODULE_ID, array::array_type as std_array_type},
     types::{
@@ -194,7 +194,7 @@ impl YieldTypingContext {
 pub struct TypingEnv<'m> {
     /// All local variables in the current function, including those from outer scopes.
     /// The index of a local variable in this vector is its LocalDeclId.
-    pub(crate) all_locals: &'m mut Vec<LocalDecl>,
+    pub(crate) all_locals: &'m mut LocalDecls,
     /// The local variables existing in this environment.
     pub(crate) cur_locals: Vec<LocalDeclId>,
     /// Module dependencies discovered during type checking.
@@ -266,7 +266,7 @@ impl<'m> TypingEnv<'m> {
         std_array_type(element_ty)
     }
 
-    pub fn get_all_locals_and_drop(self) -> Vec<LocalDecl> {
+    pub fn get_all_locals_and_drop(self) -> LocalDecls {
         mem::take(self.all_locals)
     }
 
@@ -286,14 +286,14 @@ impl<'m> TypingEnv<'m> {
     pub fn has_variable_name(&self, name: Ustr) -> bool {
         self.cur_locals
             .iter()
-            .any(|local| self.all_locals[local.as_index()].name.0 == name)
+            .any(|local| self.all_locals[*local].name.0 == name)
     }
 
     pub fn get_variable_id(&self, name: &str) -> Option<LocalDeclId> {
         self.cur_locals
             .iter()
             .rev()
-            .position(|local| self.all_locals[local.as_index()].name.0 == name)
+            .position(|local| self.all_locals[*local].name.0 == name)
             .map(|rev_index| self.cur_locals.len() - 1 - rev_index)
             .map(|index| self.cur_locals[index])
     }

@@ -15,7 +15,7 @@ use ferlium::{
         native_functions::NativeFnR,
         value::LiteralValue,
     },
-    module::{Module, ModuleId, Path, TraitDictionaryEntry, TraitId},
+    module::{LocalDecls, Module, ModuleId, Path, TraitDictionaryEntry, TraitId},
     types::{
         effects::{PrimitiveEffect, effect, no_effects},
         r#trait::{
@@ -987,7 +987,7 @@ fn concrete_impl_stores_associated_const_values() {
         ],
         [(
             Box::new(NativeFnR::new(unit_identity)) as Function,
-            Vec::new(),
+            LocalDecls::new(),
         )],
     );
     let imp = module
