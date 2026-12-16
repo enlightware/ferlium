@@ -13,9 +13,9 @@ use crate::{
         dictionary::{EvidenceBindingSource, StaticEvidence},
     },
     module::{
-        EvidenceBindingId, FunctionId, Module, ModuleEnv, ModuleFunction, ResolvedLocalClone,
-        ResolvedLocalDrop, ResolvedTakeLocalValueMode, TraitDictionaryEntry, TraitDictionaryId,
-        id::Id,
+        EvidenceBindingId, FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleFunction,
+        ResolvedLocalClone, ResolvedLocalDrop, ResolvedTakeLocalValueMode, TraitDictionaryEntry,
+        TraitDictionaryId, id::Id,
     },
     std::value::{VALUE_CLONE_METHOD_INDEX, VALUE_DROP_METHOD_INDEX},
     types::{effects::EffType, r#trait::TraitDictionaryEntryIndex, r#type::Type},
@@ -242,7 +242,7 @@ pub(super) fn guard_functions_from(module: &mut Module, others: &Modules, first_
         }
     }
     for (index, calls) in calls.iter().enumerate() {
-        let Some(script) = module.functions[first_function + index]
+        let Some(script) = module.functions[LocalFunctionId::from_index(first_function + index)]
             .code
             .as_script_mut()
         else {
@@ -279,7 +279,7 @@ pub(super) fn guard_functions_from(module: &mut Module, others: &Modules, first_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CompilerSession, MirOptimization, module::LocalFunctionId};
+    use crate::{CompilerSession, MirOptimization};
 
     #[test]
     fn guards_do_not_classify_unresolved_callbacks_as_known_recursion() {
@@ -318,8 +318,7 @@ mod tests {
             .unwrap();
         let module = session.std_module();
         let mut checked = 0;
-        for index in 0..module.function_count() {
-            let id = LocalFunctionId::from_index(index);
+        for id in module.function_ids() {
             let Some(name) = module.get_function_name_by_id(id) else {
                 continue;
             };

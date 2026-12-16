@@ -379,6 +379,15 @@ impl<I: Id, T> IdVec<I, T> {
         self.data.get(id.as_index())
     }
 
+    pub fn get_mut(&mut self, id: I) -> Option<&mut T> {
+        self.data.get_mut(id.as_index())
+    }
+
+    /// Keeps the values before `id`.
+    pub fn truncate(&mut self, id: I) {
+        self.data.truncate(id.as_index())
+    }
+
     pub fn last(&self) -> Option<&T> {
         self.data.last()
     }
@@ -460,6 +469,12 @@ impl<I: Id, T> std::ops::Index<I> for IdVec<I, T> {
 impl<I: Id, T> std::ops::IndexMut<I> for IdVec<I, T> {
     fn index_mut(&mut self, id: I) -> &mut T {
         &mut self.data[id.as_index()]
+    }
+}
+
+impl<I: Id, T> Extend<T> for IdVec<I, T> {
+    fn extend<It: IntoIterator<Item = T>>(&mut self, iter: It) {
+        self.data.extend(iter)
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     execution::{DEFAULT_INTERACTIVE_FUEL_LIMIT, ExecutionTarget, ReferenceInterpreterLimits},
     format::FormatWith,
     hir::value::{NativeValue, Value},
-    module::{GenericScope, LocalFunctionId, ModuleId, Uses, id::Id},
+    module::{GenericScope, LocalFunctionId, ModuleId, Uses},
     run_fn_native,
     types::{
         r#type::{Type, tuple_type},
@@ -192,7 +192,7 @@ impl Compiler {
             let module_env = ModuleEnv::new(module, self.session.raw_modules());
             let scope = GenericScope::of_function(owner, id, &module_env);
             let type_env = scope.type_display_env();
-            let ty_scheme = &owner.functions[id.as_index()].definition.ty_scheme;
+            let ty_scheme = &owner.functions[id].definition.ty_scheme;
             let mut signature = ty_scheme.ty.format_with(&type_env).to_string();
             let requirements = scope.own_requirements();
             if !requirements.is_empty() {

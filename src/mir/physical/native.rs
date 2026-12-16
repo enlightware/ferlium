@@ -555,7 +555,7 @@ mod tests {
             NativeFnN::from_rust(identity::<isize>).description(["value"], "", no_effects()),
         );
         let id = FunctionId::new(module.module_id(), function);
-        let signature = module.functions[function.as_index()]
+        let signature = module.functions[function]
             .code
             .native_entry()
             .unwrap()
@@ -570,17 +570,13 @@ mod tests {
         requirements
             .validate_runtime(ModuleEnv::new(&module, session.raw_modules()))
             .unwrap();
-        module.functions[function.as_index()].code =
+        module.functions[function].code =
             Box::new(NativeFnN::from_rust(|value: isize| value.wrapping_add(1)));
         assert_eq!(
             requirements.validate_runtime(ModuleEnv::new(&module, session.raw_modules())),
             Err(NativeRequirementError::RuntimeEntryMismatch(id))
         );
-        module.functions[function.as_index()]
-            .definition
-            .ty_scheme
-            .ty
-            .ret = Type::primitive::<bool>();
+        module.functions[function].definition.ty_scheme.ty.ret = Type::primitive::<bool>();
         assert_eq!(
             requirements.validate_runtime(ModuleEnv::new(&module, session.raw_modules())),
             Err(NativeRequirementError::InvalidEntry {
@@ -588,11 +584,7 @@ mod tests {
                 error: NativeContractError::ResultType
             })
         );
-        module.functions[function.as_index()]
-            .definition
-            .ty_scheme
-            .ty
-            .ret = Type::variable_id(0);
+        module.functions[function].definition.ty_scheme.ty.ret = Type::variable_id(0);
         assert_eq!(
             requirements.validate_runtime(ModuleEnv::new(&module, session.raw_modules())),
             Err(NativeRequirementError::InvalidEntry {

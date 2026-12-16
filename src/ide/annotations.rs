@@ -68,7 +68,7 @@ pub(super) fn display_annotations(
 
     // Function and expression bodies.
     let mut bodies = Vec::new();
-    for (index, function) in module.iter_functions().enumerate() {
+    for (id, function) in module.iter_functions_with_ids() {
         let spans = match &function.spans {
             Some(spans) => spans,
             None => continue,
@@ -77,7 +77,6 @@ pub(super) fn display_annotations(
             continue;
         }
         if let Some(script_fn) = function.code.as_script() {
-            let id = LocalFunctionId::from_index(index);
             let generic_scope = GenericScope::of_function(module, id, &env);
             let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
             let type_env =
@@ -97,7 +96,7 @@ pub(super) fn display_annotations(
             );
             bodies.push(FunctionHints {
                 source: spans.span,
-                member: members.get(&index).map(|(kind, _)| *kind),
+                member: members.get(&id).map(|(kind, _)| *kind),
                 hints,
                 ret_end: spans.span.end_usize(),
                 after_ret: [None, None],
@@ -145,13 +144,13 @@ pub(super) fn display_annotations(
                 .default_methods
                 .iter()
                 .flatten()
-                .map(|default| default.function.function.as_index())
+                .map(|default| default.function.function)
         })
         .collect::<FxHashSet<_>>();
     // Function signatures.
     let mut signatures = Vec::new();
-    for (index, function) in module.iter_functions().enumerate() {
-        if default_functions.contains(&index) {
+    for (id, function) in module.iter_functions_with_ids() {
+        if default_functions.contains(&id) {
             continue;
         }
         let spans = match &function.spans {
@@ -163,8 +162,7 @@ pub(super) fn display_annotations(
             continue;
         }
         let mut hints = Vec::new();
-        let member = members.get(&index);
-        let id = LocalFunctionId::from_index(index);
+        let member = members.get(&id);
         let generic_scope = GenericScope::of_function(module, id, &env);
         let hidden_effect_vars = light_hidden_effect_vars(&generic_scope, constraint_mode);
         let type_env =
@@ -337,11 +335,11 @@ pub(super) fn display_annotations(
 /// the arguments of the subscript.
 fn subscript_member_functions(
     module: &Module,
-) -> FxHashMap<usize, (SubscriptMemberKind, &[SubscriptArgType])> {
+) -> FxHashMap<LocalFunctionId, (SubscriptMemberKind, &[SubscriptArgType])> {
     let mut functions = FxHashMap::default();
-    for index in 0..module.subscript_count() {
+    for id in module.subscript_ids() {
         let subscript = module
-            .get_subscript_by_id(Id::from_index(index))
+            .get_subscript_by_id(id)
             .expect("a subscript of the module");
         let Some(signature) = subscript.resolved_signature() else {
             continue;
@@ -351,10 +349,7 @@ fn subscript_member_functions(
             (SubscriptMemberKind::Mut, &subscript.mut_member),
         ] {
             if let Some(member) = member {
-                functions.insert(
-                    member.function.as_index(),
-                    (kind, signature.args.as_slice()),
-                );
+                functions.insert(member.function, (kind, signature.args.as_slice()));
             }
         }
     }

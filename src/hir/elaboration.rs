@@ -1494,7 +1494,7 @@ pub(crate) fn resolve_pending_parent_accessors(
     let mut pending = pending_parent_accessors(module, LocalImplId::from_index(0));
     while !pending.is_empty() {
         // Selection appends the dictionaries that it generates after the existing ones.
-        let generated_from = LocalImplId::from_index(module.impls.data.len());
+        let generated_from = module.impls.data.next_id();
         let dicts = ExtraParameters::default();
         let mut pending_functions = FxHashMap::default();
         let generated_projection_subscripts =
@@ -1532,7 +1532,7 @@ pub(crate) fn resolve_pending_parent_accessors(
         elaborate_generated_functions(module, others, &mut pending_functions, generated)?;
         let impls = Rc::make_mut(&mut module.impls.data);
         for (index, slot, evidence) in resolved {
-            impls[index.as_index()].dictionary_value.parents_mut()[slot.as_index()] =
+            impls[index].dictionary_value.parents_mut()[slot.as_index()] =
                 ParentAccessor::Static(evidence);
         }
         pending = pending_parent_accessors(module, generated_from);
@@ -1546,11 +1546,12 @@ fn pending_parent_accessors(
     module: &Module,
     from: LocalImplId,
 ) -> Vec<(LocalImplId, TraitParentSlotIndex, DictionaryReq, Location)> {
-    module.impls.data[from.as_index()..]
-        .iter()
-        .enumerate()
-        .flat_map(|(index, imp)| {
-            let id = LocalImplId::from_index(from.as_index() + index);
+    module
+        .impls
+        .data
+        .iter_enumerated()
+        .skip(from.as_index())
+        .flat_map(|(id, imp)| {
             let span = imp.source_span.unwrap_or_else(Location::new_synthesized);
             imp.dictionary_value
                 .parents()
@@ -1596,16 +1597,16 @@ pub(crate) fn elaborate_generated_functions_with_private_impls(
         let Some(mut function) = pending_functions.remove(&id) else {
             continue;
         };
-        if function.definition.ty_scheme != module.functions[id.as_index()].definition.ty_scheme {
+        if function.definition.ty_scheme != module.functions[id].definition.ty_scheme {
             return Err(internal_compilation_error!(Internal {
                 error: "A pending generated body and its placeholder have different schemes".into(),
                 span: function.code.arena[function.code.entry_node_id].span,
             }));
         }
-        function.definition = module.functions[id.as_index()].definition.clone();
-        function.spans = module.functions[id.as_index()].spans.clone();
+        function.definition = module.functions[id].definition.clone();
+        function.spans = module.functions[id].spans.clone();
 
-        let dicts = module.functions[id.as_index()]
+        let dicts = module.functions[id]
             .definition
             .ty_scheme
             .extra_parameters(ModuleEnv::new(module, others));
@@ -1623,7 +1624,7 @@ pub(crate) fn elaborate_generated_functions_with_private_impls(
         );
         let elaborated =
             function.check_borrows_and_elaborate_hir(&mut module.hir_arena, &mut ctx)?;
-        module.functions[id.as_index()] = elaborated;
+        module.functions[id] = elaborated;
         let generated_projection_subscripts = ctx.take_generated_projection_subscripts();
         let generated = solver.finish().commit(
             &mut module.functions,
@@ -3735,7 +3736,7 @@ mod tests {
         module::{
             CurrentTypeItems, FunctionCollector, LocalDecl, LocalTraitId, Module, ModuleId, Path,
             PendingFunctionCollector, PendingGeneratedStructuralProjectionSubscripts,
-            QualifiedNameEnv, TraitId, TraitImpls, id::Id,
+            QualifiedNameEnv, TraitId, TraitImpls, Traits, id::Id,
         },
         std::math::int_type,
         types::{
@@ -3969,8 +3970,8 @@ mod tests {
 
     #[test]
     fn concrete_associated_const_elaborates_to_closed_dictionary_getter_call() {
-        let traits = vec![layout_trait()];
-        let trait_def = &traits[0];
+        let traits = Traits::from(vec![layout_trait()]);
+        let trait_def = &traits[LocalTraitId::new(0)];
         let trait_id = TraitId::new(ModuleId::new(0), LocalTraitId::new(0));
         let mut arena = NodeArena::default();
         let span = Location::new_synthesized();
@@ -4055,8 +4056,8 @@ mod tests {
 
     #[test]
     fn generic_associated_const_elaborates_to_dictionary_getter_call() {
-        let traits = vec![layout_trait()];
-        let trait_def = &traits[0];
+        let traits = Traits::from(vec![layout_trait()]);
+        let trait_def = &traits[LocalTraitId::new(0)];
         let trait_id = TraitId::new(ModuleId::new(0), LocalTraitId::new(0));
         let input_ty = Type::variable_id(0);
         let mut arena = NodeArena::default();

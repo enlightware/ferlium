@@ -25,7 +25,7 @@ use crate::{
         },
         value::NativeValueType,
     },
-    module::{FunctionId, LocalFunctionId, Module, ModuleId, Path, id::Id},
+    module::{FunctionId, Module, ModuleId, Path, id::Id},
     std::{
         math::{Float, int_type},
         option::option_type,
@@ -328,10 +328,10 @@ fn wasm_linkage_all_std_native_signatures() {
     let module = session.std_module();
     let mut probe = Probe::new();
     let mut count = 0;
-    for (index, function) in module.iter_functions().enumerate() {
+    for (local, function) in module.iter_functions_with_ids() {
         if let Some(entry) = function.code.native_entry() {
             entry.signature().validate(&function.definition).unwrap();
-            let id = FunctionId::new(module.module_id(), LocalFunctionId::from_index(index));
+            let id = FunctionId::new(module.module_id(), local);
             let imported = probe.imports.add_native(id, entry).unwrap();
             let import_count = probe.imports.functions().len();
             assert_eq!(probe.imports.add_native(id, entry).unwrap(), imported);

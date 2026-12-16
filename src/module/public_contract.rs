@@ -16,7 +16,7 @@ use crate::{
     ast::UstrSpan,
     compiler::error::{InternalCompilationError, PrivateNameKind, PublicItemKind},
     internal_compilation_error,
-    module::{DefKind, LocalSubscriptId, Module, TraitId, TypeDefId, id::Id},
+    module::{DefKind, LocalSubscriptId, Module, TraitId, TypeDefId},
     types::{type_like::TypeLike, type_scheme::PubTypeConstraint},
 };
 
@@ -140,7 +140,7 @@ pub(crate) fn check_public_signatures(
             .get_definition(name)
             .and_then(|def| def.as_function().copied())
             .expect("a source function is defined");
-        let ty = &module.functions[id.as_index()].definition.ty_scheme.ty;
+        let ty = &module.functions[id].definition.ty_scheme.ty;
         check_type_like(module, others, (PublicItemKind::Function, name), ty, span)?;
     }
     for ((name, span), id) in subscripts {

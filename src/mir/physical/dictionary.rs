@@ -8,9 +8,8 @@ use crate::{
     hir::dictionary::DictionaryReq,
     mir::value::StaticEvidence,
     module::{
-        DictionaryCaptureIndex, DictionaryEntryEvidence, FunctionId, LocalImplId, Module,
-        ModuleEnv, ModuleId, ParentAccessor, TraitDictionaryEntry, TraitDictionaryId, TraitId,
-        id::Id,
+        DictionaryCaptureIndex, DictionaryEntryEvidence, FunctionId, Module, ModuleEnv, ModuleId,
+        ParentAccessor, TraitDictionaryEntry, TraitDictionaryId, TraitId, id::Id,
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -186,9 +185,9 @@ impl PhysicalDictionaryCatalog {
         references: &PhysicalEvidenceReferences,
     ) -> Self {
         assert_eq!(source.module_id(), module);
-        let definitions = (0..source.impl_count())
-            .map(|index| {
-                let impl_id = LocalImplId::from_index(index);
+        let definitions = source
+            .impl_ids()
+            .map(|impl_id| {
                 let implementation = source
                     .get_impl_data(impl_id)
                     .expect("every implementation index has metadata");

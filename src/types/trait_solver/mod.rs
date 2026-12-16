@@ -56,9 +56,9 @@ use crate::{
     internal_compilation_error,
     module::{
         self, BlanketImpls, ConcreteImpls, ConcreteTraitImplKey, CurrentTypeItems, DefTable,
-        FunctionId, GeneratedImplSource, LocalFunctionId, LocalImplId, LocalTraitId, Module,
-        ModuleId, PendingFunctionCollector, ProjectionKey, ProjectionReceiverKey, QualifiedNameEnv,
-        ResolvedValueLayout, TraitId, TraitImpl, TraitImplId, TraitImpls, TypeDefId, id::Id,
+        FunctionId, GeneratedImplSource, LocalFunctionId, LocalImplId, Module, ModuleId,
+        PendingFunctionCollector, ProjectionKey, ProjectionReceiverKey, QualifiedNameEnv,
+        ResolvedValueLayout, TraitId, TraitImpl, TraitImplId, TraitImpls, TypeDefId,
     },
     std::{
         STD_MODULE_ID,
@@ -114,7 +114,7 @@ pub(crate) struct DerivedImplSnapshot {
     application_key_to_id: Rc<ConcreteImpls>,
     generated_sources: Rc<FxHashMap<LocalImplId, GeneratedImplSource>>,
     uniform_dictionaries: Rc<FxHashMap<UniformDictionaryKey, LocalImplId>>,
-    impl_data_len: usize,
+    next_impl: LocalImplId,
     new_function_len: usize,
 }
 
@@ -229,7 +229,7 @@ impl<'a> TraitSolver<'a> {
             .others
             .get(module)
             .and_then(|entry| entry.module())
-            .is_some_and(|imp_module| imp_module.impls.data[impl_id.as_index()].public);
+            .is_some_and(|imp_module| imp_module.impls.data[impl_id].public);
         Rc::make_mut(&mut self.impls.generated_sources)
             .insert(local_impl_id, GeneratedImplSource::Impl { module, private });
     }
@@ -255,7 +255,7 @@ impl<'a> TraitSolver<'a> {
                     .and_then(|entry| entry.module())
                     .expect("a private impl scope is a compiled module")
                     .impls;
-                let private = |id: &LocalImplId| !impls.data[id.as_index()].public;
+                let private = |id: &LocalImplId| !impls.data[*id].public;
                 let concrete = impls
                     .concrete_key_to_id
                     .iter()
@@ -282,7 +282,7 @@ impl<'a> TraitSolver<'a> {
                 !private || self.privileged_impl_module == Some(module)
             }
             Some(GeneratedImplSource::Derived { scope }) => {
-                let trait_id = self.impls.data[local_impl_id.as_index()].trait_id;
+                let trait_id = self.impls.data[local_impl_id].trait_id;
                 self.derivation_scope(trait_id) == scope
             }
         }
@@ -318,8 +318,8 @@ macro_rules! trait_solver_from_module {
                     path: &$module.path,
                 },
                 &$module.type_aliases,
-                $module.type_defs.as_slice(),
-                $module.traits.as_slice(),
+                &$module.type_defs,
+                &$module.traits,
                 &$module.projection_subscripts,
                 &$module.environment,
             ),
@@ -521,14 +521,12 @@ impl<'a> TraitSolver<'a> {
         // The solver only keeps the current module's trait definitions, not its
         // definition table, so current-std lookups cannot use the symbol table.
         if self.current_type_items.module.id == STD_MODULE_ID
-            && let Some((index, _)) = self
+            && let Some(id) = self
                 .current_type_items
                 .traits
-                .iter()
-                .enumerate()
-                .find(|(_, trait_def)| trait_def.name == name)
+                .position(|trait_def| trait_def.name == name)
         {
-            return TraitId::new(STD_MODULE_ID, LocalTraitId::from_index(index));
+            return TraitId::new(STD_MODULE_ID, id);
         }
         Module::expect_std_trait_id(self.others, name)
     }
@@ -736,7 +734,7 @@ impl<'a> TraitSolver<'a> {
     /// Get a specific trait implementation data by its id.
     pub fn get_impl_data_by_id(&self, impl_id: TraitImplId) -> &TraitImpl {
         if impl_id.module == self.current_type_items.module.id
-            && let Some(imp) = self.impls.data.get(impl_id.impl_id.as_index())
+            && let Some(imp) = self.impls.data.get(impl_id.impl_id)
         {
             return imp;
         }
@@ -747,7 +745,7 @@ impl<'a> TraitSolver<'a> {
             .module()
             .unwrap()
             .impls
-            .data[impl_id.impl_id.as_index()]
+            .data[impl_id.impl_id]
     }
 
     /// Get a specific function from a given module.

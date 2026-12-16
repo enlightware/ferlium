@@ -69,7 +69,7 @@ impl SnapshotModuleCheckpoint {
         let after = ModuleCheckpointShape::of(module);
         validate_monotonic(before, after)?;
 
-        let functions = module.functions[before.functions..]
+        let functions = module.functions.as_slice()[before.functions..]
             .iter()
             .map(|value| {
                 if let CallableOrigin::Native { canonical_name } = value.origin {
@@ -82,7 +82,7 @@ impl SnapshotModuleCheckpoint {
                 SnapshotModuleFunction::capture(value, graph)
             })
             .collect::<Result<_, _>>()?;
-        let subscripts = module.subscripts[before.subscripts..]
+        let subscripts = module.subscripts.as_slice()[before.subscripts..]
             .iter()
             .map(|value| SnapshotSubscript::capture(value, graph))
             .collect::<Result<_, _>>()?;
@@ -100,7 +100,7 @@ impl SnapshotModuleCheckpoint {
             .iter()
             .map(|value| SnapshotTypeDefSlot::capture(value, graph))
             .collect::<Result<_, _>>()?;
-        let traits = module.traits[before.traits..]
+        let traits = module.traits.as_slice()[before.traits..]
             .iter()
             .map(|value| SnapshotTrait::capture(value, graph))
             .collect::<Result<_, _>>()?;

@@ -40,8 +40,8 @@ use crate::{
         },
     },
     module::{
-        FunctionId, LocalFunctionId, LocalImplId, Module, ModuleEnv, ModuleId,
-        TraitDictionaryEntry, TraitKey, id::Id,
+        FunctionId, LocalFunctionId, Module, ModuleEnv, ModuleId, TraitDictionaryEntry, TraitKey,
+        id::Id,
     },
     types::r#trait::TraitDictionaryEntryIndex,
 };
@@ -292,8 +292,7 @@ impl MirArtifacts {
 
     pub(crate) fn build(module: &Module, modules: &Modules) -> Self {
         let env = ModuleEnv::new(module, modules);
-        for index in 0..module.impl_count() {
-            let impl_id = LocalImplId::from_index(index);
+        for impl_id in module.impl_ids() {
             // Blanket entries are templates: trait selection first materializes a closed concrete
             // (or anonymous) dictionary with instantiated capture mappings. They are never runtime
             // dictionary definitions themselves.
@@ -325,7 +324,7 @@ impl MirArtifacts {
                 assert_eq!(
                     mapping.len(),
                     expected,
-                    "dictionary entry mapping for impl {index}, entry {entry}, function {} does not \
+                    "dictionary entry mapping for impl {impl_id}, entry {entry}, function {} does not \
                      satisfy its hidden-parameter schema",
                     module
                         .get_function_name_by_id(function)
@@ -333,8 +332,8 @@ impl MirArtifacts {
                 );
             }
         }
-        let functions: Vec<Option<mir::Function>> = (0..module.function_count())
-            .map(LocalFunctionId::from_index)
+        let functions: Vec<Option<mir::Function>> = module
+            .function_ids()
             .map(|id| {
                 let function = module
                     .get_function_by_id(id)

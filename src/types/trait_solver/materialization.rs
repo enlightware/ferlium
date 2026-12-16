@@ -225,7 +225,7 @@ impl<'a> TraitSolver<'a> {
             application_key_to_id: self.impls.application_key_to_id.clone(),
             generated_sources: self.impls.generated_sources.clone(),
             uniform_dictionaries: self.impls.uniform_dictionaries.clone(),
-            impl_data_len: self.impls.data.len(),
+            next_impl: self.impls.data.next_id(),
             new_function_len: self.fn_collector.new_elements.len(),
         }
     }
@@ -237,8 +237,8 @@ impl<'a> TraitSolver<'a> {
         self.impls.application_key_to_id = snapshot.application_key_to_id;
         self.impls.generated_sources = snapshot.generated_sources;
         self.impls.uniform_dictionaries = snapshot.uniform_dictionaries;
-        if self.impls.data.len() != snapshot.impl_data_len {
-            Rc::make_mut(&mut self.impls.data).truncate(snapshot.impl_data_len);
+        if self.impls.data.next_id() != snapshot.next_impl {
+            Rc::make_mut(&mut self.impls.data).truncate(snapshot.next_impl);
         }
         self.fn_collector
             .new_elements
@@ -401,7 +401,7 @@ impl<'a> TraitSolver<'a> {
         runtime_requirements: &[DictionaryReq],
         code_entries: impl Into<Vec<(PendingFunctionBody, Vec<LocalDecl>)>>,
     ) {
-        let methods = self.impls.data[impl_id.as_index()].methods.clone();
+        let methods = self.impls.data[impl_id].methods.clone();
         let trait_def = trait_def_from_parts(self.current_type_items, self.others, trait_id);
         let definitions = trait_def.instantiate_for_tys(input_types, output_types, output_effs);
 
@@ -950,7 +950,7 @@ impl<'a> TraitSolver<'a> {
                 #[allow(clippy::needless_borrow)] // clippy has a bug here as of Rust 1.90
                 &self.impls
             };
-            let imp = &impls.data[impl_id.as_index()];
+            let imp = &impls.data[impl_id];
             let determined = declared_outputs_follow_from_inputs(imp);
             // Self evidence belongs to method execution, not to blanket selection.
             // The selected dictionary supplies it through the existing entry mapping.
@@ -1096,9 +1096,9 @@ impl<'a> TraitSolver<'a> {
                 .module()
                 .unwrap()
                 .impls
-                .data[impl_id.as_index()]
+                .data[impl_id]
         } else {
-            &self.impls.data[impl_id.as_index()]
+            &self.impls.data[impl_id]
         };
         let determined = declared_outputs_follow_from_inputs(imp);
         let imp_associated_const_values = imp.associated_const_values.clone();
@@ -1196,24 +1196,23 @@ impl<'a> TraitSolver<'a> {
                 return Err(error);
             }
         };
-        let methods = self.impls.data[local_impl_id.as_index()].methods.clone();
+        let methods = self.impls.data[local_impl_id].methods.clone();
         assert_eq!(methods.len(), functions.len());
         for (id, function) in methods.iter().copied().zip(functions) {
             self.fn_collector.replace(id, function);
         }
-        let associated_const_getters = self.impls.data[local_impl_id.as_index()]
+        let associated_const_getters = self.impls.data[local_impl_id]
             .associated_const_getters
             .clone();
         let parents = self.parent_slots(trait_id, input_tys, &output_tys, &output_effs);
-        Rc::make_mut(&mut self.impls.data)[local_impl_id.as_index()].dictionary_value =
-            blanket_dictionary(
-                trait_id,
-                input_tys,
-                parents,
-                &methods,
-                &associated_const_getters,
-                &method_requirements,
-            );
+        Rc::make_mut(&mut self.impls.data)[local_impl_id].dictionary_value = blanket_dictionary(
+            trait_id,
+            input_tys,
+            parents,
+            &methods,
+            &associated_const_getters,
+            &method_requirements,
+        );
 
         Ok(self.impl_id(self.current_type_items.module.id, local_impl_id))
     }

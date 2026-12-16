@@ -16,8 +16,8 @@ use crate::{
     module::{
         FunctionId, GenericScope, Module, ModuleFunction, ModuleId, Modules, ProjectionEntry,
         ProjectionKey, ProjectionOrigin, ProjectionReceiverKey, SubscriptId,
-        SubscriptMemberFunctionKind, TraitId, TypeDefId, Visibility, YieldProvenance,
-        disambiguated_subscript_member_function_name, id::Id, path::Path,
+        SubscriptMemberFunctionKind, TraitId, Traits, TypeDefId, TypeDefSlots, Visibility,
+        YieldProvenance, disambiguated_subscript_member_function_name, id::Id, path::Path,
         stable_generated_name_hash, type_alias_name::find_generic_alias_name_with,
     },
     std::{STD_MODULE_ID, core_traits_names::TRIVIAL_COPY_TRAIT_NAME},
@@ -106,8 +106,8 @@ pub(crate) struct ModuleIdentity<'m> {
 pub(crate) struct CurrentTypeItems<'m> {
     pub(crate) module: ModuleIdentity<'m>,
     pub(crate) type_aliases: &'m TypeAliases,
-    pub(crate) type_defs: &'m [TypeDefSlot],
-    pub(crate) traits: &'m [Trait],
+    pub(crate) type_defs: &'m TypeDefSlots,
+    pub(crate) traits: &'m Traits,
     pub(crate) projection_subscripts: &'m FxHashMap<ProjectionKey, ProjectionEntry>,
     pub(crate) environment: &'m FxHashSet<ModuleId>,
 }
@@ -116,8 +116,8 @@ impl<'m> CurrentTypeItems<'m> {
     pub(crate) fn new(
         module: ModuleIdentity<'m>,
         type_aliases: &'m TypeAliases,
-        type_defs: &'m [TypeDefSlot],
-        traits: &'m [Trait],
+        type_defs: &'m TypeDefSlots,
+        traits: &'m Traits,
         projection_subscripts: &'m FxHashMap<ProjectionKey, ProjectionEntry>,
         environment: &'m FxHashSet<ModuleId>,
     ) -> Self {
@@ -138,8 +138,8 @@ impl<'m> CurrentTypeItems<'m> {
                 path: current.path(),
             },
             &current.type_aliases,
-            current.type_defs.as_slice(),
-            current.traits.as_slice(),
+            &current.type_defs,
+            &current.traits,
             &current.projection_subscripts,
             &current.environment,
         )
@@ -147,9 +147,7 @@ impl<'m> CurrentTypeItems<'m> {
 
     pub(crate) fn type_def(self, id: TypeDefId) -> Option<&'m TypeDef> {
         if id.module == self.module.id {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::def)
+            self.type_defs.get(id.index).map(TypeDefSlot::def)
         } else {
             None
         }
@@ -157,7 +155,7 @@ impl<'m> CurrentTypeItems<'m> {
 
     pub(crate) fn trait_def(self, id: TraitId) -> Option<&'m Trait> {
         if id.module == self.module.id {
-            self.traits.get(id.index.as_index())
+            self.traits.get(id.index)
         } else {
             None
         }
@@ -236,10 +234,7 @@ impl<'m> QualifiedNameEnv<'m> {
 
     pub(crate) fn type_def_name(&self, id: TypeDefId) -> Option<Ustr> {
         if id.module == self.current.module.id {
-            self.current
-                .type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::name)
+            self.current.type_defs.get(id.index).map(TypeDefSlot::name)
         } else {
             self.modules
                 .get(id.module)
@@ -260,7 +255,7 @@ impl<'m> QualifiedNameEnv<'m> {
         if id.module == self.current.module.id {
             self.current
                 .traits
-                .get(id.index.as_index())
+                .get(id.index)
                 .map(|trait_def| trait_def.name)
         } else {
             self.modules

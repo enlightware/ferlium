@@ -15,7 +15,7 @@ use crate::{
     internal_compilation_error,
     module::{
         BlanketImpls, BlanketTraitImplSubKey, BlanketTraitImpls, CandidateSearch, LocalImplId,
-        ModuleId, SubscriptId, TraitId, TraitImpl, id::Id,
+        ModuleId, SubscriptId, TraitId, TraitImpl,
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -1486,7 +1486,7 @@ impl<'a> TraitSolver<'a> {
                             .module()
                             .unwrap()
                             .impls
-                            .data[impl_id.as_index()];
+                            .data[*impl_id];
                         (
                             self.can_use_other_impl(module_id, imp),
                             imp.output_tys.clone(),
@@ -1494,7 +1494,7 @@ impl<'a> TraitSolver<'a> {
                         )
                     }
                     None => {
-                        let imp = &self.impls.data[impl_id.as_index()];
+                        let imp = &self.impls.data[*impl_id];
                         (true, imp.output_tys.clone(), imp.output_effs.clone())
                     }
                 };

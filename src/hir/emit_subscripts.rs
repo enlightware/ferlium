@@ -12,7 +12,6 @@ use crate::{
         LocalFunctionId, LocalSubscriptId, Module, ModuleEnv, ProjectionKey, ProjectionOrigin,
         SubscriptDefinition as ModuleSubscriptDefinition, SubscriptMember as ModuleSubscriptMember,
         SubscriptMemberFunctionKind, SubscriptMemberKind, TypeDefId, Visibility, YieldProvenance,
-        id::Id,
     },
     types::r#type::{SubscriptArgType, Type, TypeKind},
 };
@@ -326,7 +325,7 @@ pub(super) fn attach_subscript_member(
     let subscript_name = output.get_subscript_name_by_id(subscript_id);
     let subscript = output
         .subscripts
-        .get_mut(subscript_id.as_index())
+        .get_mut(subscript_id)
         .expect("subscript id should be valid");
     let slot = if is_mut_member {
         &mut subscript.mut_member

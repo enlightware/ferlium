@@ -247,10 +247,7 @@ mod tests {
 
     #[test]
     fn suspended_frames_prevent_check_deduplication() {
-        use crate::{
-            ExecutionTarget,
-            module::{LocalFunctionId, Path},
-        };
+        use crate::{ExecutionTarget, module::Path};
         let mut session = CompilerSession::new();
         session.set_allow_experimental(true);
         session.set_mir_optimization(MirOptimization::Disabled);
@@ -274,8 +271,8 @@ mod tests {
             .unwrap();
         let mut saw_project = false;
         let mut saw_yield = false;
-        for index in 0..module.function_count() {
-            let Some(body) = artifacts.get(LocalFunctionId::from_index(index)) else {
+        for id in module.function_ids() {
+            let Some(body) = artifacts.get(id) else {
                 continue;
             };
             let yields = body.blocks().any(|id| {

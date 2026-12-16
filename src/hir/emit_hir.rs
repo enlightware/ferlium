@@ -178,7 +178,7 @@ pub(super) fn set_pending_function(
     id: LocalFunctionId,
     function: UModuleFunction,
 ) {
-    module.functions[id.as_index()] = function.placeholder();
+    module.functions[id] = function.placeholder();
     pending_functions.insert(id, function);
 }
 
@@ -529,7 +529,7 @@ pub(super) fn refresh_debug_info_for_functions(
 ) {
     for id in local_fns {
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-            output.functions[function_id.as_index()].refresh_debug_info();
+            output.functions[function_id].refresh_debug_info();
         }
     }
 }
@@ -564,7 +564,7 @@ pub(super) fn default_output_effects_in_functions(
 ) {
     for &id in function_ids {
         let effect_subst = {
-            let scheme = &output.functions[id.as_index()].definition.ty_scheme;
+            let scheme = &output.functions[id].definition.ty_scheme;
             output_only_effects_to_pure(&scheme.ty, &scheme.constraints)
         };
         if effect_subst.is_empty() {
@@ -574,7 +574,7 @@ pub(super) fn default_output_effects_in_functions(
         let subst = (FxHashMap::default(), effect_subst);
         let mut mapper = BitmapInstantiationMapper::new(&subst);
         for function_id in function_and_associated_lambdas(&id, associated_lambdas) {
-            let descr = &mut output.functions[function_id.as_index()];
+            let descr = &mut output.functions[function_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
             let pending = pending_functions
                 .get_mut(&function_id)
@@ -619,7 +619,7 @@ pub(super) fn substitute_and_canonicalize_functions(
                 .get_mut(&function_id)
                 .expect("expected pending function body");
             ty_inf.substitute_in_pending_module_function(descr)?;
-            output.functions[function_id.as_index()].definition = descr.definition.clone();
+            output.functions[function_id].definition = descr.definition.clone();
         }
     }
     Ok(())
@@ -647,7 +647,7 @@ pub(super) fn borrow_check_and_elaborate_dict(
     );
     ctx.caller_inst_data = Some(&module_inst_data.functions[id]);
     for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-        let function_slot = &mut output.functions[function_id.as_index()];
+        let function_slot = &mut output.functions[function_id];
         borrow_check_and_elaborate_pending_function(
             function_slot,
             &mut output.hir_arena,
@@ -1448,7 +1448,7 @@ impl ModuleEmission<'_> {
         let local_impl_id = if let Some(stub_data) = concrete_impl_stubs.get(&imp_idx) {
             // The stub's contract was published before its body was checked, and other code may
             // already rely on it: body checking validates the contract and cannot change it.
-            let stub = &output.impls.data[stub_data.id.as_index()];
+            let stub = &output.impls.data[stub_data.id];
             assert_eq!(emit_output.functions, stub.methods);
             assert_eq!(emit_output.input_tys, stub_data.input_tys);
             assert_eq!(emit_output.output_tys, stub.output_tys);
@@ -1468,7 +1468,7 @@ impl ModuleEmission<'_> {
                     &emit_output.output_effs,
                 );
             let impl_data = Rc::make_mut(&mut output.impls.data)
-                .get_mut(stub_data.id.as_index())
+                .get_mut(stub_data.id)
                 .unwrap();
             // A method may accept wider callbacks than the trait requires; the dictionary keeps
             // the trait's contract, which differs only in effects.
@@ -1581,7 +1581,7 @@ impl ModuleEmission<'_> {
                 others,
             )
         };
-        Rc::make_mut(&mut output.impls.data)[local_impl_id.as_index()].header = Some(header);
+        Rc::make_mut(&mut output.impls.data)[local_impl_id].header = Some(header);
         let module_env = ModuleEnv::new(output, others);
         let header = output
             .impls

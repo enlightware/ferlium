@@ -13,8 +13,9 @@ use crate::{
     },
     module::{
         self, BlanketTraitImplSubKey, ConcreteTraitImplKey, CurrentTypeItems, ELocalDecl,
-        LocalFunctionId, LocalTraitId, Module, ModuleId, Path, PendingFunctionCollector,
-        TraitDictionary, TraitId, TraitImpl, TypeDefId, Visibility, id::Id,
+        LocalFunctionId, LocalImplId, LocalTraitId, Module, ModuleId, Path,
+        PendingFunctionCollector, TraitDictionary, TraitId, TraitImpl, TypeDefId, Visibility,
+        id::Id,
     },
     std::{
         STD_MODULE_ID, core_traits_names::VALUE_TRAIT_NAME, math::int_type, new_module_using_std,
@@ -140,14 +141,18 @@ fn impl_probes_share_tables_and_isolate_nested_writes() {
         assert!(Rc::ptr_eq(&inner.impls.data, &solver.impls.data));
         let mut nested = TraitSolverProbe::from_solver(inner);
         nested.with_solver(|nested| {
-            let mut private = nested.impls.data[0].clone();
+            let mut private = nested.impls.data[LocalImplId::new(0)].clone();
             private.public = false;
             let private_key = ConcreteTraitImplKey::new(key.trait_id, vec![Type::never()]);
             let id = nested
                 .impls
                 .add_concrete_struct(private_key.clone(), private);
-            Rc::make_mut(&mut nested.impls.data)[0].output_tys = vec![Type::never()];
-            assert_eq!(inner.impls.data[0].output_tys, vec![Type::unit()]);
+            Rc::make_mut(&mut nested.impls.data)[LocalImplId::new(0)].output_tys =
+                vec![Type::never()];
+            assert_eq!(
+                inner.impls.data[LocalImplId::new(0)].output_tys,
+                vec![Type::unit()]
+            );
             assert!(!inner.impls.concrete_key_to_id.contains_key(&private_key));
             let filtered = TraitSolverProbe::from_solver(nested);
             assert!(Rc::ptr_eq(&filtered.impls.data, &nested.impls.data));
@@ -158,12 +163,15 @@ fn impl_probes_share_tables_and_isolate_nested_writes() {
             assert!(filtered.impls.concrete_key_to_id.contains_key(&key));
             assert!(!filtered.impls.concrete_key_to_id.contains_key(&private_key));
             assert_eq!(nested.impls.concrete_key_to_id[&private_key], id);
-            assert!(!filtered.impls.data[id.as_index()].public);
+            assert!(!filtered.impls.data[id].public);
         });
         assert!(Rc::ptr_eq(&inner.impls.data, &solver.impls.data));
     });
     assert_eq!(solver.impls.data.len(), 1);
-    assert_eq!(solver.impls.data[0].output_tys, vec![Type::unit()]);
+    assert_eq!(
+        solver.impls.data[LocalImplId::new(0)].output_tys,
+        vec![Type::unit()]
+    );
 }
 
 #[test]
@@ -173,7 +181,7 @@ fn impl_snapshot_rollback_restores_all_indexes_with_live_probes() {
     let mut solver = trait_solver_from_module!(module, &modules);
     let outer = solver.snapshot_derived_impl_state();
     let observer = TraitSolverProbe::from_solver(&solver);
-    let imp = solver.impls.data[0].clone();
+    let imp = solver.impls.data[LocalImplId::new(0)].clone();
     let private_key = ConcreteTraitImplKey::new(key.trait_id, vec![Type::never()]);
     let id = solver
         .impls
@@ -227,7 +235,7 @@ fn impl_snapshot_rollback_restores_all_indexes_with_live_probes() {
     assert_eq!(retained.impls.data.len(), 4);
     assert_eq!(retained.impls.application_key_to_id[&private_key], id);
     // The next insertion reuses the rolled-back local ID.
-    let imp = solver.impls.data[0].clone();
+    let imp = solver.impls.data[LocalImplId::new(0)].clone();
     assert_eq!(solver.impls.add_concrete_struct(private_key, imp), id);
 }
 
@@ -466,8 +474,8 @@ fn open_generated_value_dictionaries_ignore_caller_local_variable_numbers() {
             path: &module.path,
         },
         &module.type_aliases,
-        module.type_defs.as_slice(),
-        module.traits.as_slice(),
+        &module.type_defs,
+        &module.traits,
         &module.projection_subscripts,
         &module.environment,
     );
@@ -583,8 +591,8 @@ fn unmaterialized_output_cache_does_not_reuse_constrained_effects() {
             path: &module.path,
         },
         &module.type_aliases,
-        module.type_defs.as_slice(),
-        module.traits.as_slice(),
+        &module.type_defs,
+        &module.traits,
         &module.projection_subscripts,
         &module.environment,
     );

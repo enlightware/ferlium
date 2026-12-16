@@ -379,7 +379,7 @@ fn emit_expr_unsafe_inner(
             .expect("expected pending function body");
         descr.evidence_plan.record_field_uses(&ty_inf);
         ty_inf.substitute_in_pending_module_function(descr)?;
-        module.functions[lambda_id.as_index()].definition = descr.definition.clone();
+        module.functions[*lambda_id].definition = descr.definition.clone();
     }
     ty_inf.substitute_in_local_decls_in_place(&mut locals[initial_local_count..])?;
 
@@ -415,7 +415,7 @@ fn emit_expr_unsafe_inner(
         hir::instantiate_node_in_place(expr_arena, node_id, &mut mapper);
         evidence_plan.instantiate_in_place(&mut mapper);
         for lambda_id in lambda_functions.iter() {
-            let descr = &mut module.functions[lambda_id.as_index()];
+            let descr = &mut module.functions[*lambda_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
             let pending = pending_functions
                 .get_mut(lambda_id)
@@ -475,7 +475,7 @@ fn emit_expr_unsafe_inner(
         hir::instantiate_node_in_place(expr_arena, node_id, &mut mapper);
         evidence_plan.instantiate_in_place(&mut mapper);
         for lambda_id in lambda_functions.iter() {
-            let descr = &mut module.functions[lambda_id.as_index()];
+            let descr = &mut module.functions[*lambda_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
             let pending = pending_functions
                 .get_mut(lambda_id)
@@ -496,7 +496,7 @@ fn emit_expr_unsafe_inner(
         }
     }
     for lambda_id in lambda_functions.iter() {
-        let descr = &mut module.functions[lambda_id.as_index()];
+        let descr = &mut module.functions[*lambda_id];
         descr.definition.ty_scheme.ty_quantifiers = quantifiers.clone();
         descr.definition.ty_scheme.eff_quantifiers =
             descr.definition.ty_scheme.ty.input_effect_vars();
@@ -565,7 +565,7 @@ fn emit_expr_unsafe_inner(
     hir::instantiate_node_in_place(expr_arena, node_id, &mut mapper);
     evidence_plan.instantiate_in_place(&mut mapper);
     for lambda_id in lambda_functions.iter() {
-        let descr = &mut module.functions[lambda_id.as_index()];
+        let descr = &mut module.functions[*lambda_id];
         descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
         let pending = pending_functions
             .get_mut(lambda_id)
@@ -616,7 +616,7 @@ fn emit_expr_unsafe_inner(
     let expr = elaborated.root;
     check_elaborated_borrows(&module.hir_arena, expr, others)?;
     for lambda_id in lambda_functions.iter() {
-        let function_slot = &mut module.functions[lambda_id.as_index()];
+        let function_slot = &mut module.functions[*lambda_id];
         borrow_check_and_elaborate_pending_function(
             function_slot,
             &mut module.hir_arena,
@@ -643,7 +643,7 @@ fn emit_expr_unsafe_inner(
         private_impl_module,
     )?;
     for lambda_id in lambda_functions {
-        module.functions[lambda_id.as_index()].refresh_debug_info();
+        module.functions[lambda_id].refresh_debug_info();
     }
 
     Ok(PendingExprEntry {

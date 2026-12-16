@@ -30,8 +30,8 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        self, ConcreteTraitImplKey, FunctionId, LocalDecl, LocalDeclId, LocalImplId, Module,
-        ModuleEnv, PendingFunctionBody, PendingLocalDrop, PendingModuleFunction, ProjectionIndex,
+        self, ConcreteTraitImplKey, FunctionId, LocalDecl, LocalDeclId, Module, ModuleEnv,
+        PendingFunctionBody, PendingLocalDrop, PendingModuleFunction, ProjectionIndex,
         ResolvedValueLayout, TraitDictionaryEntry, TraitId, TraitImpl, TraitImplId, TraitImpls,
         TypeDefId, id::Id,
     },
@@ -94,8 +94,7 @@ pub(crate) fn is_value_drop_function(function: FunctionId, env: &ModuleEnv<'_>) 
     let drop_entry = env
         .trait_def(value_trait)
         .dictionary_method_index(VALUE_DROP_METHOD_INDEX);
-    (0..module.impl_count()).any(|index| {
-        let impl_id = LocalImplId::from_index(index);
+    module.impl_ids().any(|impl_id| {
         let implementation = module
             .get_impl_data(impl_id)
             .expect("implementation index came from this module");

@@ -9,7 +9,7 @@ use crate::{
     FxHashSet, Location,
     compiler::error::InternalCompilationError,
     hir::NodeArena,
-    module::{TraitId, id::Id, named_modules_in_environment},
+    module::{TraitId, named_modules_in_environment},
     types::{
         effect_polarity::EffectPolarity,
         effects::EffType,
@@ -197,7 +197,7 @@ impl<'a> TraitSolver<'a> {
 
         for (key, id) in self.impls.concrete_key_to_id.iter() {
             if key.trait_id == trait_id {
-                let imp = &self.impls.data[id.as_index()];
+                let imp = &self.impls.data[*id];
                 if (!imp.public && imp.source_span.is_none()) || !compatible(&key.input_tys) {
                     continue;
                 }
@@ -214,7 +214,7 @@ impl<'a> TraitSolver<'a> {
 
         if let Some(blankets) = self.impls.blanket_key_to_id.get(&trait_id) {
             for (sub_key, id) in blankets {
-                let imp = &self.impls.data[id.as_index()];
+                let imp = &self.impls.data[*id];
                 if !compatible(&sub_key.input_tys) {
                     continue;
                 }
@@ -237,7 +237,7 @@ impl<'a> TraitSolver<'a> {
         {
             for (key, id) in module.impls.concrete_key_to_id.iter() {
                 if key.trait_id == trait_id {
-                    let imp = &module.impls.data[id.as_index()];
+                    let imp = &module.impls.data[*id];
                     if self.can_use_other_impl(module.module_id(), imp)
                         && compatible(&key.input_tys)
                     {
@@ -255,7 +255,7 @@ impl<'a> TraitSolver<'a> {
 
             if let Some(blankets) = module.impls.blanket_key_to_id.get(&trait_id) {
                 for (sub_key, id) in blankets {
-                    let imp = &module.impls.data[id.as_index()];
+                    let imp = &module.impls.data[*id];
                     if self.can_use_other_impl(module.module_id(), imp)
                         && compatible(&sub_key.input_tys)
                     {

@@ -23,7 +23,7 @@ pub mod uses;
 
 pub(crate) use public_contract::{check_public_declarations, check_public_signatures};
 
-use std::{fmt, hash::Hash, mem, ops, rc::Rc};
+use std::{fmt, hash::Hash, mem, rc::Rc};
 
 pub use debug_info::*;
 use derive_new::new;
@@ -54,7 +54,7 @@ use crate::{
         value::LiteralValue,
     },
     internal_compilation_error,
-    module::id::{Id, NamedIndexed},
+    module::id::{Id, IdVec, NamedIndexed},
     std::{
         STD_MODULE_ID,
         core_traits_names::{TRIVIAL_COPY_TRAIT_NAME, VALUE_TRAIT_NAME},
@@ -90,8 +90,8 @@ macro_rules! qualified_name_env_from_module_fields {
                     path: &$module.path,
                 },
                 &$module.type_aliases,
-                $module.type_defs.as_slice(),
-                $module.traits.as_slice(),
+                &$module.type_defs,
+                &$module.traits,
                 &$module.projection_subscripts,
                 &$module.environment,
             ),
@@ -638,48 +638,8 @@ impl Def {
 /// The symbol definition table
 pub type DefTable = NamedIndexed<Ustr, LocalDefId, Def>;
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TypeDefSlots(Vec<TypeDefSlot>);
-
-impl TypeDefSlots {
-    pub(crate) fn push(&mut self, slot: TypeDefSlot) {
-        self.0.push(slot);
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn get(&self, index: usize) -> Option<&TypeDefSlot> {
-        self.0.get(index)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &TypeDefSlot> {
-        self.0.iter()
-    }
-
-    pub(crate) fn as_slice(&self) -> &[TypeDefSlot] {
-        &self.0
-    }
-}
-
-impl ops::Index<usize> for TypeDefSlots {
-    type Output = TypeDefSlot;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        &self.0[index]
-    }
-}
-
-impl ops::IndexMut<usize> for TypeDefSlots {
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.0[index]
-    }
-}
+/// The type definitions of a module.
+pub(crate) type TypeDefSlots = IdVec<LocalTypeDefId, TypeDefSlot>;
 
 // Module itself
 
@@ -704,8 +664,8 @@ pub struct Module {
     unsafe_items: FxHashSet<Ustr>,
 
     // Functions, including methods of trait implementations.
-    pub(crate) functions: Vec<ModuleFunction>,
-    pub(crate) subscripts: Vec<SubscriptDefinition>,
+    pub(crate) functions: IdVec<LocalFunctionId, ModuleFunction>,
+    pub(crate) subscripts: IdVec<LocalSubscriptId, SubscriptDefinition>,
     pub(crate) projection_subscripts: FxHashMap<ProjectionKey, ProjectionEntry>,
 
     // Type system content
@@ -727,9 +687,9 @@ pub(crate) struct ModuleCheckpoint {
     deps: FxHashSet<ModuleId>,
     def_table: DefTable,
     unsafe_items: FxHashSet<Ustr>,
-    function_count: usize,
+    next_function: LocalFunctionId,
     replaced_functions: Vec<(LocalFunctionId, ModuleFunction)>,
-    subscripts: Vec<SubscriptDefinition>,
+    subscripts: IdVec<LocalSubscriptId, SubscriptDefinition>,
     projection_subscripts: FxHashMap<ProjectionKey, ProjectionEntry>,
     type_defs: TypeDefSlots,
     trait_default_methods: Vec<Vec<Option<TraitDefaultMethod>>>,
@@ -745,10 +705,10 @@ impl Module {
             deps: self.deps.clone(),
             def_table: self.def_table.clone(),
             unsafe_items: self.unsafe_items.clone(),
-            function_count: self.functions.len(),
+            next_function: self.functions.next_id(),
             replaced_functions: replaced_functions
                 .iter()
-                .map(|id| (*id, self.functions[id.as_index()].clone()))
+                .map(|id| (*id, self.functions[*id].clone()))
                 .collect(),
             subscripts: self.subscripts.clone(),
             projection_subscripts: self.projection_subscripts.clone(),
@@ -768,9 +728,9 @@ impl Module {
         self.deps = checkpoint.deps;
         self.def_table = checkpoint.def_table;
         self.unsafe_items = checkpoint.unsafe_items;
-        self.functions.truncate(checkpoint.function_count);
+        self.functions.truncate(checkpoint.next_function);
         for (id, function) in checkpoint.replaced_functions {
-            self.functions[id.as_index()] = function;
+            self.functions[id] = function;
         }
         self.subscripts = checkpoint.subscripts;
         self.projection_subscripts = checkpoint.projection_subscripts;
@@ -837,8 +797,8 @@ impl Module {
             uses: Uses::default(),
             def_table: DefTable::new(),
             unsafe_items: FxHashSet::default(),
-            functions: Vec::new(),
-            subscripts: Vec::new(),
+            functions: IdVec::new(),
+            subscripts: IdVec::new(),
             projection_subscripts: FxHashMap::default(),
             type_aliases: TypeAliases::default(),
             type_defs: TypeDefSlots::default(),
@@ -860,8 +820,8 @@ impl Module {
             uses,
             def_table: DefTable::new(),
             unsafe_items: FxHashSet::default(),
-            functions: Vec::new(),
-            subscripts: Vec::new(),
+            functions: IdVec::new(),
+            subscripts: IdVec::new(),
             projection_subscripts: FxHashMap::default(),
             type_aliases: TypeAliases::default(),
             type_defs: TypeDefSlots::default(),
@@ -1159,9 +1119,7 @@ impl Module {
                 });
         }
         self.validate_native_optional_result(&function);
-        let id = LocalFunctionId::from_index(self.functions.len());
-        self.functions.push(function);
-        id
+        self.functions.push(function)
     }
 
     pub(crate) fn add_subscript(
@@ -1180,9 +1138,7 @@ impl Module {
         &mut self,
         subscript: SubscriptDefinition,
     ) -> LocalSubscriptId {
-        let id = LocalSubscriptId::from_index(self.subscripts.len());
-        self.subscripts.push(subscript);
-        id
+        self.subscripts.push(subscript)
     }
 
     /// Register a projection implementation backed by an existing subscript.
@@ -1209,12 +1165,14 @@ impl Module {
     }
 
     pub fn get_subscript_by_id(&self, id: LocalSubscriptId) -> Option<&SubscriptDefinition> {
-        self.subscripts.get(id.as_index())
+        self.subscripts.get(id)
     }
 
-    /// Get the number of subscript definitions in this module.
-    pub(crate) fn subscript_count(&self) -> usize {
-        self.subscripts.len()
+    /// The ids of the subscripts of this module, in order.
+    pub(crate) fn subscript_ids(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = LocalSubscriptId> + use<> {
+        self.subscripts.ids()
     }
 
     /// Get a local subscript ID by name.
@@ -1243,7 +1201,7 @@ impl Module {
     ) {
         let new_name =
             unique_generated_name(new_name, |name| self.def_table.get_by_name(&name).is_some());
-        self.functions[id.as_index()].assign_canonical_name(new_name);
+        self.functions[id].assign_canonical_name(new_name);
         self.def_table
             .insert(new_name, Def::new(DefKind::Function(id), visibility));
     }
@@ -1269,7 +1227,7 @@ impl Module {
     /// Get a local function by name
     pub fn get_function(&self, name: Ustr) -> Option<&ModuleFunction> {
         let id = self.get_local_function_id(name)?;
-        self.functions.get(id.as_index())
+        self.functions.get(id)
     }
 
     /// Get a mutable local function by name
@@ -1283,7 +1241,7 @@ impl Module {
         name: Ustr,
     ) -> Option<(LocalFunctionId, &mut ModuleFunction)> {
         let id = self.get_local_function_id(name)?;
-        self.functions.get_mut(id.as_index()).map(|f| (id, f))
+        self.functions.get_mut(id).map(|f| (id, f))
     }
 
     /// Get a local function name by ID (slow, iterates over the def table)
@@ -1339,12 +1297,12 @@ impl Module {
 
     /// Get a local function by ID
     pub fn get_function_by_id(&self, id: LocalFunctionId) -> Option<&ModuleFunction> {
-        self.functions.get(id.as_index())
+        self.functions.get(id)
     }
 
     /// Get a mutable local function by ID
     pub fn get_function_by_id_mut(&mut self, id: LocalFunctionId) -> Option<&mut ModuleFunction> {
-        self.functions.get_mut(id.as_index())
+        self.functions.get_mut(id)
     }
 
     /// Iterate over all local functions in this module.
@@ -1352,10 +1310,17 @@ impl Module {
         self.functions.iter()
     }
 
+    /// The functions of this module with their ids, in order.
+    pub fn iter_functions_with_ids(
+        &self,
+    ) -> impl Iterator<Item = (LocalFunctionId, &ModuleFunction)> {
+        self.functions.iter_enumerated()
+    }
+
     /// Iterate over all named local functions in this module, returning their name and data.
     pub fn iter_named_functions(&self) -> impl Iterator<Item = (Ustr, &ModuleFunction)> {
         self.iter_named_function_ids()
-            .map(|(name, id)| (name, &self.functions[id.as_index()]))
+            .map(|(name, id)| (name, &self.functions[id]))
     }
 
     /// Iterate over all named local functions in this module, returning their name and id.
@@ -1371,6 +1336,11 @@ impl Module {
     /// Get the number of functions in this module.
     pub fn function_count(&self) -> usize {
         self.functions.len()
+    }
+
+    /// The ids of the functions of this module, in order.
+    pub fn function_ids(&self) -> impl DoubleEndedIterator<Item = LocalFunctionId> + use<> {
+        self.functions.ids()
     }
 
     /// Look-up a function by name in this module or in any of the modules this module uses.
@@ -1551,8 +1521,7 @@ impl Module {
         span: Location,
         visibility: Visibility,
     ) -> TypeDefId {
-        let id = LocalTypeDefId::from_index(self.type_defs.len());
-        self.type_defs.push(TypeDefSlot::reserved(
+        let id = self.type_defs.push(TypeDefSlot::reserved(
             name,
             generic_params,
             generic_effect_params,
@@ -1574,8 +1543,7 @@ impl Module {
         type_def: TypeDef,
         visibility: Visibility,
     ) -> TypeDefId {
-        let id = LocalTypeDefId::from_index(self.type_defs.len());
-        self.type_defs.push(TypeDefSlot::resolved(type_def));
+        let id = self.type_defs.push(TypeDefSlot::resolved(type_def));
         self.def_table
             .insert(name, Def::new(DefKind::TypeDef(id), visibility));
         TypeDefId::new(self.module_id(), id)
@@ -1584,13 +1552,13 @@ impl Module {
     /// Fill a reserved type definition slot.
     pub fn fill_type_def(&mut self, id: TypeDefId, type_def: TypeDef) {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].fill(type_def);
+        self.type_defs[id.index].fill(type_def);
     }
 
     /// Return a mutable resolved type definition owned by this module.
     pub(crate) fn type_def_mut(&mut self, id: TypeDefId) -> &mut TypeDef {
         assert_eq!(id.module, self.module_id());
-        match &mut self.type_defs[id.index.as_index()] {
+        match &mut self.type_defs[id.index] {
             TypeDefSlot::Resolved(def) => def,
             TypeDefSlot::Reserved(_) => {
                 panic!("type definition should be resolved before mutation")
@@ -1600,14 +1568,12 @@ impl Module {
 
     pub fn type_def_name(&self, id: TypeDefId) -> Ustr {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].name()
+        self.type_defs[id.index].name()
     }
 
     pub fn try_type_def_name(&self, id: TypeDefId) -> Option<Ustr> {
         if id.module == self.module_id() {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::name)
+            self.type_defs.get(id.index).map(TypeDefSlot::name)
         } else {
             None
         }
@@ -1615,7 +1581,7 @@ impl Module {
 
     pub fn type_def_param_names(&self, id: TypeDefId) -> impl ExactSizeIterator<Item = Ustr> + '_ {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].param_names()
+        self.type_defs[id.index].param_names()
     }
 
     pub fn try_type_def_param_names(
@@ -1623,9 +1589,7 @@ impl Module {
         id: TypeDefId,
     ) -> Option<impl ExactSizeIterator<Item = Ustr> + '_> {
         if id.module == self.module_id() {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::param_names)
+            self.type_defs.get(id.index).map(TypeDefSlot::param_names)
         } else {
             None
         }
@@ -1636,7 +1600,7 @@ impl Module {
         id: TypeDefId,
     ) -> impl ExactSizeIterator<Item = Location> + '_ {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].param_spans()
+        self.type_defs[id.index].param_spans()
     }
 
     pub fn try_type_def_param_spans(
@@ -1644,9 +1608,7 @@ impl Module {
         id: TypeDefId,
     ) -> Option<impl ExactSizeIterator<Item = Location> + '_> {
         if id.module == self.module_id() {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::param_spans)
+            self.type_defs.get(id.index).map(TypeDefSlot::param_spans)
         } else {
             None
         }
@@ -1654,13 +1616,13 @@ impl Module {
 
     pub fn type_def_effect_param_count(&self, id: TypeDefId) -> usize {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].effect_param_count()
+        self.type_defs[id.index].effect_param_count()
     }
 
     pub fn try_type_def_effect_param_count(&self, id: TypeDefId) -> Option<usize> {
         if id.module == self.module_id() {
             self.type_defs
-                .get(id.index.as_index())
+                .get(id.index)
                 .map(TypeDefSlot::effect_param_count)
         } else {
             None
@@ -1669,14 +1631,12 @@ impl Module {
 
     pub fn type_def_span(&self, id: TypeDefId) -> Location {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].span()
+        self.type_defs[id.index].span()
     }
 
     pub fn try_type_def_span(&self, id: TypeDefId) -> Option<Location> {
         if id.module == self.module_id() {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::span)
+            self.type_defs.get(id.index).map(TypeDefSlot::span)
         } else {
             None
         }
@@ -1685,14 +1645,12 @@ impl Module {
     /// Return a resolved type definition by ID.
     pub fn type_def(&self, id: TypeDefId) -> &TypeDef {
         assert_eq!(id.module, self.module_id());
-        self.type_defs[id.index.as_index()].def()
+        self.type_defs[id.index].def()
     }
 
     pub fn try_type_def(&self, id: TypeDefId) -> Option<&TypeDef> {
         if id.module == self.module_id() {
-            self.type_defs
-                .get(id.index.as_index())
-                .map(TypeDefSlot::def)
+            self.type_defs.get(id.index).map(TypeDefSlot::def)
         } else {
             None
         }
@@ -1700,8 +1658,10 @@ impl Module {
 
     /// Iterate over type definition IDs in declaration order.
     pub(crate) fn type_def_ids(&self) -> impl Iterator<Item = TypeDefId> + '_ {
-        (0..self.type_defs.len())
-            .map(|index| TypeDefId::new(self.module_id(), LocalTypeDefId::from_index(index)))
+        let module = self.module_id();
+        self.type_defs
+            .ids()
+            .map(move |index| TypeDefId::new(module, index))
     }
 
     /// Look-up a type definition ID by name in this module.
@@ -1720,7 +1680,7 @@ impl Module {
 
     pub(crate) fn owns_type_def(&self, type_def: TypeDefId) -> bool {
         type_def.module == self.module_id()
-            && type_def.index.as_index() < self.type_defs.len()
+            && self.type_defs.get(type_def.index).is_some()
             && self
                 .get_definition(self.type_def_name(type_def))
                 .is_some_and(|def| def.as_type_def() == Some(&type_def.index))
@@ -1732,9 +1692,7 @@ impl Module {
     /// requirements on traits of this module that it implies; see [`Trait::set_parent_slots`].
     pub fn add_trait(&mut self, mut trait_def: Trait) -> LocalTraitId {
         let module_id = self.module_id();
-        trait_def.set_parent_slots(|id| {
-            (id.module == module_id).then(|| &self.traits[id.index.as_index()])
-        });
+        trait_def.set_parent_slots(|id| (id.module == module_id).then(|| &self.traits[id.index]));
         self.add_trait_with_visibility(trait_def, Visibility::Public)
     }
 
@@ -1746,9 +1704,8 @@ impl Module {
         // Native code may build a trait field by field: what the compiler relies on is checked
         // where every trait is registered.
         trait_def.validate();
-        let id = LocalTraitId::from_index(self.traits.len());
         let trait_name = trait_def.name;
-        self.traits.push(trait_def);
+        let id = self.traits.push(trait_def);
         // Trait names are module-level symbols, so they must remain unique.
         assert!(self.def_table.get_by_name(&trait_name).is_none());
         self.def_table
@@ -1758,12 +1715,9 @@ impl Module {
 
     /// Iterate over all traits defined in this module.
     pub fn trait_iter(&self) -> impl Iterator<Item = (TraitId, &Trait)> + '_ {
-        self.traits.iter().enumerate().map(|(index, trait_def)| {
-            (
-                TraitId::new(self.module_id(), LocalTraitId::from_index(index)),
-                trait_def,
-            )
-        })
+        self.traits
+            .iter_enumerated()
+            .map(|(id, trait_def)| (TraitId::new(self.module_id(), id), trait_def))
     }
 
     /// Look-up a trait definition by name in this module.
@@ -1827,24 +1781,20 @@ impl Module {
     /// Return the trait definition for a trait id owned by this module.
     pub fn trait_def(&self, id: TraitId) -> &Trait {
         assert_eq!(id.module, self.module_id());
-        &self.traits[id.index.as_index()]
+        &self.traits[id.index]
     }
 
     /// Return the trait definition for a trait id owned by this module, if the id is valid.
     pub fn try_trait_def(&self, id: TraitId) -> Option<&Trait> {
         (id.module == self.module_id())
-            .then(|| self.traits.get(id.index.as_index()))
+            .then(|| self.traits.get(id.index))
             .flatten()
     }
 
     /// Return the trait name for a trait id owned by this module, if the id is valid.
     pub fn try_trait_name(&self, id: TraitId) -> Option<Ustr> {
         (id.module == self.module_id())
-            .then(|| {
-                self.traits
-                    .get(id.index.as_index())
-                    .map(|trait_def| trait_def.name)
-            })
+            .then(|| self.traits.get(id.index).map(|trait_def| trait_def.name))
             .flatten()
     }
 
@@ -1876,9 +1826,9 @@ impl Module {
     ) {
         assert_eq!(trait_id.module, self.module_id());
         let input_tys = input_tys.into();
-        let is_value = self.traits[trait_id.index.as_index()].name == VALUE_TRAIT_NAME;
+        let is_value = self.traits[trait_id.index].name == VALUE_TRAIT_NAME;
         self.mark_custom_value_impl_for_inputs(is_value, &input_tys);
-        let trait_def = &self.traits[trait_id.index.as_index()];
+        let trait_def = &self.traits[trait_id.index];
         let functions: Vec<_> = functions
             .into()
             .into_iter()
@@ -1916,9 +1866,9 @@ impl Module {
         functions: impl Into<Vec<Function>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
-        let is_value = self.traits[trait_id.index.as_index()].name == VALUE_TRAIT_NAME;
+        let is_value = self.traits[trait_id.index].name == VALUE_TRAIT_NAME;
         self.mark_custom_value_impl_for_inputs(is_value, &sub_key.input_tys);
-        let trait_def = &self.traits[trait_id.index.as_index()];
+        let trait_def = &self.traits[trait_id.index];
         let functions: Vec<_> = functions
             .into()
             .into_iter()
@@ -2014,13 +1964,13 @@ impl Module {
     ) {
         assert_eq!(trait_id.module, self.module_id());
         let input_tys = input_tys.into();
-        let trait_name = self.traits[trait_id.index.as_index()].name;
+        let trait_name = self.traits[trait_id.index].name;
         debug_assert!(
             trait_name != TRIVIAL_COPY_TRAIT_NAME || trait_id.module == self.module_id(),
             "native TrivialCopy opt-ins must be registered in the trait's canonical module"
         );
         self.mark_custom_value_impl_for_inputs(trait_name == VALUE_TRAIT_NAME, &input_tys);
-        let trait_def = &self.traits[trait_id.index.as_index()];
+        let trait_def = &self.traits[trait_id.index];
         // Add the impl, collecting new functions
         let mut fn_collector = FunctionCollector::new(self.functions.len());
         let modules = Modules::new();
@@ -2118,9 +2068,9 @@ impl Module {
         functions: impl Into<Vec<(Function, Vec<LocalDecl>)>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
-        let is_value = self.traits[trait_id.index.as_index()].name == VALUE_TRAIT_NAME;
+        let is_value = self.traits[trait_id.index].name == VALUE_TRAIT_NAME;
         self.mark_custom_value_impl_for_inputs(is_value, &sub_key.input_tys);
-        let trait_def = &self.traits[trait_id.index.as_index()];
+        let trait_def = &self.traits[trait_id.index];
         // Add the impl, collecting new functions
         let mut fn_collector = FunctionCollector::new(self.functions.len());
         let modules = Modules::new();
@@ -2169,11 +2119,7 @@ impl Module {
                 .collect::<Vec<_>>();
             for id in &emit_output.functions {
                 assert_eq!(
-                    self.functions[id.as_index()]
-                        .definition
-                        .ty_scheme
-                        .ty_quantifiers,
-                    expected,
+                    self.functions[*id].definition.ty_scheme.ty_quantifiers, expected,
                     "blanket methods must quantify every impl type variable in canonical order"
                 );
             }
@@ -2183,7 +2129,7 @@ impl Module {
         let mut entry_requirements = emit_output.method_requirements;
         entry_requirements.extend(associated_const_getters.iter().map(|id| {
             DictionaryEntryRequirements::from_callable(
-                self.functions[id.as_index()]
+                self.functions[*id]
                     .definition
                     .ty_scheme
                     .extra_parameters(ModuleEnv::new(self, others))
@@ -2264,7 +2210,7 @@ impl Module {
 
     /// Return a trait implementation's data by ID.
     pub fn get_impl_data(&self, impl_id: LocalImplId) -> Option<&TraitImpl> {
-        self.impls.data.get(impl_id.as_index())
+        self.impls.data.get(impl_id)
     }
 
     /// Return a trait implementation's data by trait key.
@@ -2285,6 +2231,11 @@ impl Module {
     /// Get the number of trait implementations in this module.
     pub fn impl_count(&self) -> usize {
         self.impls.data.len()
+    }
+
+    /// The ids of the trait implementations of this module, in order.
+    pub fn impl_ids(&self) -> impl DoubleEndedIterator<Item = LocalImplId> + use<> {
+        self.impls.data.ids()
     }
 
     // General module queries
@@ -2553,7 +2504,7 @@ impl Module {
             .collect();
         let impls = Rc::make_mut(&mut self.impls.data);
         for (id, public) in visibility {
-            impls[id.as_index()].public = public;
+            impls[id].public = public;
         }
     }
 
@@ -2753,15 +2704,15 @@ impl Module {
             };
 
             // Compare method interface hashes (same order as functions)
-            let this_impl = &self.impls.data[this_impl_id.as_index()];
-            let other_impl = &other.impls.data[other_impl_id.as_index()];
+            let this_impl = &self.impls.data[this_impl_id];
+            let other_impl = &other.impls.data[other_impl_id];
             if this_impl.interface_hash != other_impl.interface_hash {
                 return false; // Method interfaces changed
             }
             // Has hash matches, verify actual signatures
             for (this_f_id, other_f_id) in this_impl.methods.iter().zip(other_impl.methods.iter()) {
-                let this_f = &self.functions[this_f_id.as_index()];
-                let other_f = &other.functions[other_f_id.as_index()];
+                let this_f = &self.functions[this_f_id];
+                let other_f = &other.functions[other_f_id];
                 if this_f.function.definition.signature() != other_f.function.definition.signature()
                 {
                     return false; // Hash collision - signatures actually differ
@@ -2789,10 +2740,7 @@ impl Module {
         let tys: Vec<_> = function_ids
             .iter()
             .map(|id| {
-                let function = &self
-                    .functions
-                    .get(id.as_index())
-                    .expect("Invalid function ID");
+                let function = &self.functions.get(*id).expect("Invalid function ID");
                 Type::function_type(function.definition.ty_scheme.ty.clone())
             })
             .collect();
@@ -2963,7 +2911,7 @@ impl Module {
                 if !self.should_show_named_function(name, show_all_functions, show_private_items) {
                     continue;
                 }
-                let function = &self.functions[id.as_index()];
+                let function = &self.functions[id];
                 let scope = GenericScope::of_function(self, id, &env);
                 function
                     .definition

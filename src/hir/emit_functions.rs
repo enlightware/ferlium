@@ -530,7 +530,7 @@ fn update_subscript_signature_from_member_definition(
         }
         Entry::Occupied(_) => {}
     }
-    let subscript = &mut output.subscripts[subscript_id.as_index()];
+    let subscript = &mut output.subscripts[subscript_id];
     subscript.set_resolved_signature(signature);
     Ok(())
 }
@@ -583,7 +583,7 @@ where
         );
         let mut mapper = BitmapInstantiationMapper::new(&subst);
         for function_id in function_and_associated_lambdas(&id, inputs.associated_lambdas) {
-            let descr = &mut output.functions[function_id.as_index()];
+            let descr = &mut output.functions[function_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
             let pending = inputs
                 .pending_functions
@@ -636,7 +636,7 @@ fn unconstrained_diverging_returns<'func>(
             continue;
         }
 
-        let descr = &output.functions[id.as_index()];
+        let descr = &output.functions[*id];
         let fn_ty = ty_inf.substitute_in_fn_type(&descr.definition.ty_scheme.ty)?;
         let Some(ret_var) = fn_ty.ret.data().as_variable().copied() else {
             continue;
@@ -1781,7 +1781,7 @@ fn baseline_requirements<'a>(
         functions
             .iter()
             .map(|id| {
-                let ty = &output.functions[id.as_index()].definition.ty_scheme.ty;
+                let ty = &output.functions[*id].definition.ty_scheme.ty;
                 ty_inf.substitute_in_fn_type(ty)
             })
             .collect::<Result<IdVec<_, _>, _>>()
@@ -1825,7 +1825,7 @@ fn baseline_requirements<'a>(
             // As for the first body of its definition, below.
             continue;
         }
-        let signature = &output.functions[id.as_index()].definition.ty_scheme.ty;
+        let signature = &output.functions[*id].definition.ty_scheme.ty;
         let rigid = ty_inf
             .substitute_in_fn_type(signature)?
             .args
@@ -2257,7 +2257,7 @@ fn discovered_shapes<'func>(
         recursive_function_ids,
         pending_functions,
     )? {
-        let span = output.functions[id.as_index()]
+        let span = output.functions[id]
             .spans
             .as_ref()
             .map_or(Location::new_synthesized(), |spans| spans.span);
@@ -2265,13 +2265,7 @@ fn discovered_shapes<'func>(
     }
     let fn_tys = local_fns
         .iter()
-        .map(|id| {
-            output.functions[id.as_index()]
-                .definition
-                .ty_scheme
-                .ty
-                .clone()
-        })
+        .map(|id| output.functions[*id].definition.ty_scheme.ty.clone())
         .collect::<IdVec<_, _>>();
     group_shapes(
         &fn_tys,
@@ -3313,7 +3307,7 @@ where
             };
             args_ty = signature.member_args(member_kind);
             ret_ty_ty = signature.ret;
-            output.subscripts[subscript_id.as_index()].set_inferring_signature(signature);
+            output.subscripts[subscript_id].set_inferring_signature(signature);
         }
         let subst = with_undeclared_requirement_effects(
             Cow::Borrowed(&annotation_subst),
@@ -3530,7 +3524,7 @@ where
         let descr = ModuleFunction::placeholder(definition, Some(spans));
         let id = if let GroupMode::Settle { slots, .. } = mode {
             let id = slots[local_fns.next_id()];
-            output.functions[id.as_index()] = descr;
+            output.functions[id] = descr;
             id
         } else if let Some(placeholder_ids) = trait_ctx
             .as_ref()
@@ -3538,7 +3532,7 @@ where
         {
             // Reuse the pre-allocated stub slot so existing StaticApply nodes remain valid.
             let placeholder_id = placeholder_ids[local_fns.len()];
-            output.functions[placeholder_id.as_index()] = descr;
+            output.functions[placeholder_id] = descr;
             placeholder_id
         } else if trait_ctx.is_some() || kind.force_anonymous() || input.trait_default.is_some() {
             output.add_function_anonymous(descr)
@@ -3546,7 +3540,7 @@ where
             output.add_function_with_visibility(name.0, descr, *visibility)
         };
         if let Some((trait_id, index)) = input.trait_default {
-            output.traits[trait_id.index.as_index()].default_methods[index.as_index()] =
+            output.traits[trait_id.index].default_methods[index.as_index()] =
                 Some(TraitDefaultMethod {
                     function: FunctionId::new(output.module_id(), id),
                 });
@@ -3615,7 +3609,7 @@ where
                 .baseline
                 .clone()
                 .expect("the bodies of a subscript have their signature");
-            let subscript = &mut output.subscripts[subscript_id.as_index()];
+            let subscript = &mut output.subscripts[*subscript_id];
             let members = [&subscript.ref_member, &subscript.mut_member]
                 .into_iter()
                 .flatten()
@@ -3762,8 +3756,8 @@ where
             let default = &module_env
                 .module_by_id(default_id.module)
                 .unwrap()
-                .functions[default_id.function.as_index()]
-            .definition;
+                .functions[default_id.function]
+                .definition;
             let (ty, inst_data, _) = default.ty_scheme.instantiate_with_fresh_vars(
                 ty_inf,
                 function.span,
@@ -3913,7 +3907,7 @@ where
         set_pending_function(output, &mut pending_functions, *id, pending);
         if let Some(scheme) = reference_schemes.get(function_index) {
             // The bodies that follow still name this function through its shape.
-            output.functions[id.as_index()].definition.ty_scheme = scheme.clone();
+            output.functions[*id].definition.ty_scheme = scheme.clone();
         }
         output.deps.extend(new_deps);
         ty_inf.own_constraints_since(constraint_scope, owners[function_index]);
@@ -3934,8 +3928,7 @@ where
         .collect::<IdVec<GroupReferenceId, GroupReferenceIn>>();
     // From here on, each function is its body's rigid instance, as in ordinary emission.
     for (id, ty) in local_fns.iter().zip(body_tys) {
-        output.functions[id.as_index()].definition.ty_scheme =
-            TypeScheme::new_just_type(ty.clone());
+        output.functions[*id].definition.ty_scheme = TypeScheme::new_just_type(ty.clone());
     }
     let module_env = ModuleEnv::new(output, others);
     ty_inf.log_debug_constraints(module_env);
@@ -3975,11 +3968,7 @@ where
     for ((input, id), declared) in ast_functions().zip(local_fns).zip(declared_signatures) {
         if let (Some(declared), Some((trait_id, index))) = (declared, input.trait_default) {
             ty_inf.add_effect_inclusion_constraint_with_origin(
-                &output.functions[id.as_index()]
-                    .definition
-                    .ty_scheme
-                    .ty
-                    .effects,
+                &output.functions[*id].definition.ty_scheme.ty.effects,
                 input.function.span,
                 &declared.ty.effects,
                 input.function.span,
@@ -4028,7 +4017,7 @@ fn solve_types(
         local_fns
             .iter()
             .flat_map(|id| {
-                output.functions[id.as_index()]
+                output.functions[*id]
                     .definition
                     .ty_scheme
                     .ty
@@ -4173,7 +4162,7 @@ where
             protected.extend(ty_inf.substitute_in_type(*ty)?.inner_ty_vars());
         }
         for id in &local_fns {
-            let fn_ty = &output.functions[id.as_index()].definition.ty_scheme.ty;
+            let fn_ty = &output.functions[*id].definition.ty_scheme.ty;
             protected.extend(ty_inf.substitute_in_fn_type(fn_ty)?.inner_ty_vars());
         }
         default_unconstrained_types_to_never(
@@ -4364,7 +4353,7 @@ where
     let trait_effect_subst = trait_def.effect_param_subst_for_effs(&trait_output.output_effs);
     for (i, id) in local_fns.iter().enumerate() {
         let i = TraitMethodIndex::from_index(i);
-        let descr = &mut output.functions[id.as_index()];
+        let descr = &mut output.functions[*id];
         let (_, trait_method_def) = trait_def.method(i);
         let trait_effects = &trait_method_def
             .ty_scheme
@@ -4461,7 +4450,7 @@ where
         instantiate_types_in_place(written_requirements(&mut trait_output), &mut mapper);
         for id in local_fns.iter() {
             for function_id in function_and_associated_lambdas(id, &associated_lambdas) {
-                let descr = &mut output.functions[function_id.as_index()];
+                let descr = &mut output.functions[function_id];
                 descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
                 let pending = pending_functions
                     .get_mut(&function_id)
@@ -4552,7 +4541,7 @@ where
         let uses_self = methods_use_self[method_index];
         let method_index = TraitMethodIndex::from_index(method_index);
         for function_id in function_and_associated_lambdas(id, &associated_lambdas) {
-            let descr = &mut output.functions[function_id.as_index()];
+            let descr = &mut output.functions[function_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);
             descr.definition.ty_scheme.ty_quantifiers = quantifiers.clone();
             descr.definition.ty_scheme.eff_quantifiers =
@@ -4611,10 +4600,7 @@ where
         .iter()
         .map(|id| {
             extra_parameters_from_constraints(
-                &output.functions[id.as_index()]
-                    .definition
-                    .ty_scheme
-                    .constraints,
+                &output.functions[*id].definition.ty_scheme.constraints,
                 ModuleEnv::new(output, others),
             )
         })
@@ -4655,7 +4641,7 @@ where
     refresh_debug_info_for_functions(output, &associated_lambdas, local_fns.as_slice());
     for (input, id) in ast_functions().zip(&local_fns) {
         if input.forward_default.is_some() {
-            output.functions[id.as_index()].spans = None;
+            output.functions[*id].spans = None;
         }
     }
     Ok(Emitted::TraitImpl(Box::new(trait_output)))
@@ -4726,7 +4712,7 @@ where
     // signatures of all functions of the group are protected.
     let mut protected = Vec::new();
     for (id, explicit_root_tys) in local_fns.iter().zip(function_explicit_root_tys) {
-        let fn_ty = &output.functions[id.as_index()].definition.ty_scheme.ty;
+        let fn_ty = &output.functions[*id].definition.ty_scheme.ty;
         protected.extend(ty_inf.substitute_in_fn_type(fn_ty)?.inner_ty_vars());
         for ty in explicit_root_tys {
             protected.extend(ty_inf.substitute_in_type(*ty)?.inner_ty_vars());
@@ -4912,7 +4898,7 @@ where
             let quantifier_counts = local_fns
                 .iter()
                 .map(|id| {
-                    let scheme = &output.functions[id.as_index()].definition.ty_scheme;
+                    let scheme = &output.functions[*id].definition.ty_scheme;
                     scheme.eff_quantifiers.len()
                 })
                 .collect::<IdVec<_, _>>();
@@ -4961,7 +4947,7 @@ fn determine_function_types(
     for (id, explicit_root_tys) in local_fns.iter().zip(function_explicit_root_tys.iter()) {
         let scope = function_defaulting_scope(
             ty_inf,
-            &output.functions[id.as_index()].definition.ty_scheme.ty,
+            &output.functions[*id].definition.ty_scheme.ty,
             pending_functions.get(id),
             explicit_root_tys,
         )?;
@@ -5013,7 +4999,7 @@ fn determine_function_types(
         for (id, explicit_root_tys) in local_fns.iter().zip(function_explicit_root_tys) {
             let scope = function_defaulting_scope(
                 ty_inf,
-                &output.functions[id.as_index()].definition.ty_scheme.ty,
+                &output.functions[*id].definition.ty_scheme.ty,
                 pending_functions.get(id),
                 explicit_root_tys,
             )?;
@@ -5031,7 +5017,7 @@ fn determine_function_types(
     }
     ty_inf.close_modes();
     for (id, explicit_root_tys) in local_fns.iter().zip(function_explicit_root_tys.iter()) {
-        let descr = &output.functions[id.as_index()];
+        let descr = &output.functions[*id];
         let fn_ty = ty_inf.substitute_in_fn_type(&descr.definition.ty_scheme.ty)?;
         let mut sig_ty_vars = fn_ty.inner_ty_vars();
         sig_ty_vars.extend(
@@ -5312,7 +5298,7 @@ where
     let group_signature_vars = local_fns
         .iter()
         .flat_map(|id| {
-            output.functions[id.as_index()]
+            output.functions[*id]
                 .definition
                 .ty_scheme
                 .ty
@@ -5334,7 +5320,7 @@ where
         }
         let published = (|| -> Result<(), InternalCompilationError> {
             let function = input.function;
-            let descr = &output.functions[id.as_index()];
+            let descr = &output.functions[*id];
             if declared.is_none() {
                 let resolved_roots = ty_inf.substitute_in_types(explicit_root_tys)?;
                 distinct_written_type_vars(
@@ -5455,7 +5441,7 @@ where
             if let Some(declared) = declared {
                 constraints = fit_declared_signature(declared, constraints, input, output, ty_inf)?;
                 let declared_ty = ty_inf.substitute_in_fn_type(&declared.ty)?;
-                output.functions[id.as_index()].definition.ty_scheme.ty = declared_ty;
+                output.functions[*id].definition.ty_scheme.ty = declared_ty;
             }
 
             // Write the final type scheme.
@@ -5474,7 +5460,7 @@ where
                 )
                 .collect();
             for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-                let descr = &mut output.functions[function_id.as_index()];
+                let descr = &mut output.functions[function_id];
                 descr.definition.ty_scheme.ty_quantifiers = quantifiers.clone();
                 descr.definition.ty_scheme.eff_quantifiers =
                     descr.definition.ty_scheme.ty.input_effect_vars();
@@ -5632,7 +5618,7 @@ where
                 (None, None) if exports_group => ReductionLeaves::Public,
                 (None, None) => return Ok(None),
             };
-            let scheme = output.functions[id.as_index()].definition.ty_scheme.clone();
+            let scheme = output.functions[*id].definition.ty_scheme.clone();
             let rigid = scheme
                 .ty
                 .args
@@ -5726,7 +5712,7 @@ where
             };
             settlement.keeps_types(ty_inf)?;
             // A function whose requirements need no reduction publishes them as they are.
-            let published = &output.functions[id.as_index()].definition.ty_scheme;
+            let published = &output.functions[*id].definition.ty_scheme;
             let taken = reduced.clone().unwrap_or_else(|| {
                 let published = published.constraints.iter();
                 published.map(|c| (c.clone(), vec![c.clone()])).collect()
@@ -5749,7 +5735,7 @@ where
         let constraints = reduced.into_iter().map(|(c, _)| c).collect::<Vec<_>>();
         published_requirements_changed = true;
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-            output.functions[function_id.as_index()]
+            output.functions[function_id]
                 .definition
                 .ty_scheme
                 .constraints = constraints.clone();
@@ -5771,7 +5757,7 @@ where
             ty_inf,
         )?;
         for id in local_fns {
-            let scheme = &output.functions[id.as_index()].definition.ty_scheme;
+            let scheme = &output.functions[*id].definition.ty_scheme;
             let mut roots = Vec::new();
             for var in &scheme.ty_quantifiers {
                 roots.extend(
@@ -5791,7 +5777,7 @@ where
                 .unique()
                 .collect::<Vec<_>>();
             for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-                output.functions[function_id.as_index()]
+                output.functions[function_id]
                     .definition
                     .ty_scheme
                     .ty_quantifiers = quantifiers.clone();
@@ -5847,7 +5833,7 @@ where
     {
         // The bodies of a definition number their effects as the first does.
         let leading_effects = &function_leading_effects[*unit];
-        let descr = &mut output.functions[id.as_index()];
+        let descr = &mut output.functions[*id];
         function_ty_origins.push(descr.definition.ty_scheme.ty_quantifiers.clone());
         let subst = descr
             .definition
@@ -5873,7 +5859,7 @@ where
             .map(|(_, name)| *name)
             .collect::<Vec<_>>();
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-            let descr = &mut output.functions[function_id.as_index()];
+            let descr = &mut output.functions[function_id];
             let mut mapper = BitmapInstantiationMapper::new(&subst);
             if function_id == *id {
                 assert_eq!(
@@ -5929,7 +5915,7 @@ where
             ..
         } = input.kind
         {
-            let definition = output.functions[id.as_index()].definition.clone();
+            let definition = output.functions[*id].definition.clone();
             let generated_name = {
                 let qualified_name_env = QualifiedNameEnv::new_from_module(output, others);
                 let readable_subscript_name = projection_key.map_or_else(
@@ -5992,7 +5978,7 @@ fn elaborate_functions(
         .zip(function_effect_origins)
         .zip(reference_effects)
     {
-        let descr = &output.functions[id.as_index()];
+        let descr = &output.functions[*id];
         let requirements = descr
             .definition
             .ty_scheme
@@ -6131,7 +6117,7 @@ fn minimize_body_effects(
     ty_inf: &mut UnifiedTypeInference,
 ) -> Result<(), InternalCompilationError> {
     for id in signatures {
-        let fn_ty = &output.functions[id.as_index()].definition.ty_scheme.ty;
+        let fn_ty = &output.functions[*id].definition.ty_scheme.ty;
         observable.extend(ty_inf.substitute_in_fn_type(fn_ty)?.inner_effect_vars());
     }
     ty_inf.minimize_unobservable_effects(observable)
@@ -6145,12 +6131,9 @@ fn check_declared_effects_not_combined(
 ) -> Result<(), InternalCompilationError> {
     for id in local_fns {
         // The function is shown by its name, a lambda as a whole.
-        let span = output.functions[id.as_index()]
-            .spans
-            .as_ref()
-            .map(|spans| spans.name);
+        let span = output.functions[*id].spans.as_ref().map(|spans| spans.name);
         for function_id in function_and_associated_lambdas(id, associated_lambdas) {
-            let descr = &output.functions[function_id.as_index()];
+            let descr = &output.functions[function_id];
             let span = if function_id == *id {
                 span
             } else {

@@ -24,7 +24,7 @@ use crate::{
     hir::function::CallableDefinition,
     module::{
         BlanketTraitImplSubKey, LocalFunctionId, Module, ModuleEnv, SelectableImpl, TraitImpl,
-        WrittenWhereClause, id::Id,
+        WrittenWhereClause,
     },
     types::{
         effects::EffectVar,
@@ -279,9 +279,9 @@ impl<'a> GenericScope<'a> {
         id: LocalFunctionId,
         env: &ModuleEnv<'a>,
     ) -> Self {
-        let function = &module.functions[id.as_index()];
+        let function = &module.functions[id];
         let binder = enclosing_function(module, id).unwrap_or(id);
-        let outer = &module.functions[binder.as_index()].definition;
+        let outer = &module.functions[binder].definition;
         if let Some(imp) = defining_impl(module, binder) {
             return Self::of_callable(&imp.generic_names, &function.definition, None, env);
         }
@@ -482,7 +482,7 @@ fn var_ranges(ty_count: u32, eff_count: u32) -> (Vec<TypeVar>, Vec<EffectVar>) {
 /// an impl define a function that it shares with others, which is generic over what each applies
 /// it to, as the `Value` impls of function types do.
 fn defining_impl(module: &Module, id: LocalFunctionId) -> Option<&TraitImpl> {
-    let scheme = &module.functions[id.as_index()].definition.ty_scheme;
+    let scheme = &module.functions[id].definition.ty_scheme;
     let defines = |selectable: &SelectableImpl<'_>| {
         let (ty_vars, eff_vars) = impl_vars(selectable.blanket);
         selectable.imp.methods.contains(&id)
@@ -496,6 +496,6 @@ fn defining_impl(module: &Module, id: LocalFunctionId) -> Option<&TraitImpl> {
 /// The function in whose body the function `id` of `module`, a lambda, is written: recorded, as
 /// nothing published tells it.
 fn enclosing_function(module: &Module, id: LocalFunctionId) -> Option<LocalFunctionId> {
-    let function = &module.functions[id.as_index()];
+    let function = &module.functions[id];
     function.spans.as_ref().and_then(|spans| spans.enclosing)
 }

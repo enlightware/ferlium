@@ -128,7 +128,7 @@ impl<'a> TraitSolver<'a> {
                 |(_, module)| {
                     let impls = &module.impls;
                     impls.concrete_key_to_id.get(key).is_some_and(|id| {
-                        self.can_use_other_impl(module.module_id(), &impls.data[id.as_index()])
+                        self.can_use_other_impl(module.module_id(), &impls.data[*id])
                     })
                 },
             );
@@ -169,7 +169,7 @@ impl<'a> TraitSolver<'a> {
                 entry.module().and_then(|module| {
                     let impls = &module.impls;
                     impls.concrete_key_to_id.get(key).and_then(|id| {
-                        let imp = &impls.data[id.as_index()];
+                        let imp = &impls.data[*id];
                         if self.can_use_other_impl(module_id, imp) {
                             Some((module_id, *id))
                         } else {
@@ -195,7 +195,7 @@ impl<'a> TraitSolver<'a> {
             self.current_type_items.module.path.clone(),
         );
         fake_current.type_aliases = self.current_type_items.type_aliases.clone();
-        fake_current.traits = self.current_type_items.traits.to_vec();
+        fake_current.traits = self.current_type_items.traits.clone();
         let env = ModuleEnv::new(&fake_current, self.others);
         self.impls.log_debug_impls_headers(trait_id, env);
         for (module_path, module) in
@@ -462,7 +462,7 @@ impl<'a> TraitSolver<'a> {
             if let Some(local_impl_id) = self.impls.application_key_to_id.get(&inputs_key).copied()
                 && self.generated_impl_is_visible(local_impl_id)
                 && self.impl_matches_requested_outputs(
-                    &self.impls.data[local_impl_id.as_index()],
+                    &self.impls.data[local_impl_id],
                     requested_output_tys,
                     requested_output_effs,
                     quantified_effect_vars,
@@ -1059,7 +1059,7 @@ impl<'a> TraitSolver<'a> {
                         .and_then(|entry| entry.module())
                         .expect("a visible module")
                         .impls
-                        .data[impl_id.as_index()];
+                        .data[*impl_id];
                     if !self.can_use_other_impl(module_id, imp) {
                         continue;
                     }

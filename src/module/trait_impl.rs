@@ -23,9 +23,11 @@ use crate::{
         value::LiteralValue,
     },
     module::{
-        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecl, LocalFunctionId, ModuleEnv,
-        ModuleFunction, ModuleId, PendingImpls, PendingModuleFunction, QualifiedNameEnv, TraitId,
-        Visibility, WrittenWhereClause, id::Id, unique_generated_name,
+        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecl, LocalFunctionId,
+        LocalTraitId, ModuleEnv, ModuleFunction, ModuleId, PendingImpls, PendingModuleFunction,
+        QualifiedNameEnv, TraitId, Visibility, WrittenWhereClause,
+        id::{Id, IdVec},
+        unique_generated_name,
     },
     parser::location::Location,
     std::value::{
@@ -140,7 +142,7 @@ impl FormatWith<ModuleEnv<'_>> for TraitImplId {
 }
 
 /// A vector of trait definitions.
-pub type Traits = Vec<Trait>;
+pub type Traits = IdVec<LocalTraitId, Trait>;
 
 /// A pair of a trait id and a list of input types forming a key for a concrete trait implementations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, new)]
@@ -752,13 +754,13 @@ impl PendingFunctionCollector {
     /// Commit newly created pending functions as module placeholders.
     pub fn commit(
         mut self,
-        functions: &mut Vec<ModuleFunction>,
+        functions: &mut IdVec<LocalFunctionId, ModuleFunction>,
         def_table: &mut DefTable,
         pending_functions: &mut FxHashMap<LocalFunctionId, PendingModuleFunction>,
     ) -> Vec<LocalFunctionId> {
         let mut ids = Vec::with_capacity(self.new_elements.len());
         for (name, function, visibility) in self.new_elements.drain(..) {
-            let id = LocalFunctionId::from_index(functions.len());
+            let id = functions.next_id();
             let name = unique_generated_name(name, |name| def_table.get_by_name(&name).is_some());
             def_table.insert(name, Def::new(DefKind::Function(id), visibility));
             let function = function.expect("committing a reserved generated function without code");
@@ -881,7 +883,7 @@ pub struct TraitImpls {
     #[new(default)]
     pub(crate) generated_sources: Rc<FxHashMap<LocalImplId, GeneratedImplSource>>,
     #[new(default)]
-    pub(crate) data: Rc<Vec<TraitImpl>>,
+    pub(crate) data: Rc<IdVec<LocalImplId, TraitImpl>>,
     /// Same-module impls not emitted yet, empty once the module is complete.
     #[new(default)]
     pub(crate) pending: Rc<PendingImpls>,
@@ -1154,17 +1156,14 @@ impl TraitImpls {
         imp: TraitImpl,
     ) -> LocalImplId {
         assert_eq!(imp.trait_id, key.trait_id);
-        let id = LocalImplId::from_index(self.data.len());
-        Rc::make_mut(&mut self.data).push(imp);
+        let id = Rc::make_mut(&mut self.data).push(imp);
         Rc::make_mut(&mut self.concrete_key_to_id).insert(key, id);
         id
     }
 
     /// Add a module-owned runtime dictionary that is not a selectable trait impl.
     pub fn add_anonymous_dictionary_struct(&mut self, imp: TraitImpl) -> LocalImplId {
-        let id = LocalImplId::from_index(self.data.len());
-        Rc::make_mut(&mut self.data).push(imp);
-        id
+        Rc::make_mut(&mut self.data).push(imp)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1332,8 +1331,7 @@ impl TraitImpls {
     /// Add a blanket trait implementation structure, returning its local id.
     pub fn add_blanket_struct(&mut self, key: BlanketTraitImplKey, imp: TraitImpl) -> LocalImplId {
         assert_eq!(imp.trait_id, key.trait_id);
-        let id = LocalImplId::from_index(self.data.len());
-        Rc::make_mut(&mut self.data).push(imp);
+        let id = Rc::make_mut(&mut self.data).push(imp);
         Rc::make_mut(&mut self.blanket_key_to_id)
             .entry(key.trait_id)
             .or_default()
@@ -1468,7 +1466,7 @@ impl TraitImpls {
     }
 
     pub fn get_impl_by_local_id(&self, id: LocalImplId) -> &TraitImpl {
-        &self.data[id.as_index()]
+        &self.data[id]
     }
 
     /// The impls that the solver selects by a key: the concrete ones, then the blanket ones.

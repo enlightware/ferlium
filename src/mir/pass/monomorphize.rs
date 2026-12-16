@@ -3345,8 +3345,8 @@ mod tests {
              fn g() -> [int] { [0, 1, 2] |> iter() |> map(|x| x + 1) |> collect() }",
         );
         let module = session.expect_fresh_module(module_id);
-        let thunk_id = (0..module.function_count())
-            .map(LocalFunctionId::from_index)
+        let thunk_id = module
+            .function_ids()
             .find(|id| {
                 module
                     .get_function_name_by_id(*id)
@@ -3406,8 +3406,8 @@ mod tests {
             "a concrete thunk must instantiate every generic type parameter concretely"
         );
 
-        let from_iter_thunk_id = (0..module.function_count())
-            .map(LocalFunctionId::from_index)
+        let from_iter_thunk_id = module
+            .function_ids()
             .find(|id| {
                 module.get_function_name_by_id(*id).is_some_and(|name| {
                     name.starts_with("std::FromIterator<[std::int],")

@@ -6,8 +6,8 @@
 use crate::{
     hir::dictionary::DictionaryReq,
     module::{
-        FunctionId, LocalSubscriptId, Module, ModuleEnv, ModuleId, SubscriptId, SubscriptMember,
-        YieldProvenance, id::Id,
+        FunctionId, Module, ModuleEnv, ModuleId, SubscriptId, SubscriptMember, YieldProvenance,
+        id::Id,
     },
 };
 
@@ -79,9 +79,9 @@ impl PhysicalSubscriptCatalog {
         references: &PhysicalEvidenceReferences,
     ) -> Self {
         assert_eq!(source.module_id(), module);
-        let definitions = (0..source.subscript_count())
-            .map(|index| {
-                let local = LocalSubscriptId::from_index(index);
+        let definitions = source
+            .subscript_ids()
+            .map(|local| {
                 let definition = source
                     .get_subscript_by_id(local)
                     .expect("every subscript index has metadata");

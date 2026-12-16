@@ -232,11 +232,10 @@ impl Module {
             function,
             provenance: YieldProvenance::AddressorPlace,
         };
-        let id = LocalSubscriptId::from_index(self.subscripts.len());
         let mut subscript = SubscriptDefinition::resolved(signature);
         subscript.ref_member = Some(member.clone());
         subscript.mut_member = Some(member);
-        self.subscripts.push(subscript);
+        let id = self.subscripts.push(subscript);
         self.add_projection_subscript(
             key,
             id,

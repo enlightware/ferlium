@@ -10,8 +10,7 @@ use crate::{
     compiler::error::InternalCompilationError,
     hir::NodeArena,
     module::{
-        CurrentTypeItems, DefTable, Module, ModuleId, PendingFunctionCollector, TraitId,
-        TraitImpls, id::Id,
+        CurrentTypeItems, DefTable, Module, ModuleId, PendingFunctionCollector, TraitId, TraitImpls,
     },
     types::{
         effect_polarity::EffectPolarity, effects::EffType, r#type::Type,
@@ -362,10 +361,10 @@ impl<'a> TraitSolverProbe<'a> {
         if impls
             .concrete_key_to_id
             .values()
-            .any(|id| !impls.data[id.as_index()].public)
+            .any(|id| !impls.data[*id].public)
         {
             Rc::make_mut(&mut impls.concrete_key_to_id).retain(|_, id| {
-                let imp = &impls.data[id.as_index()];
+                let imp = &impls.data[*id];
                 imp.public || imp.source_span.is_some()
             });
         }

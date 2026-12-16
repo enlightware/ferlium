@@ -107,7 +107,7 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
         function,
         Visibility::Module,
     );
-    module.traits[trait_id.index.as_index()].default_methods[VALUE_NE_METHOD_INDEX.as_index()] =
+    module.traits[trait_id.index].default_methods[VALUE_NE_METHOD_INDEX.as_index()] =
         Some(TraitDefaultMethod {
             function: FunctionId::new(module.module_id(), id),
         });

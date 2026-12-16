@@ -722,7 +722,7 @@ pub(super) fn emit_auto_value_impls(
         let entry_requirements = function_ids
             .iter()
             .map(|id| {
-                output.functions[id.as_index()]
+                output.functions[*id]
                     .definition
                     .ty_scheme
                     .extra_parameters(ModuleEnv::new(output, others))

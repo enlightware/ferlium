@@ -4229,11 +4229,7 @@ mod tests {
             collect(&module).unwrap().contains_key(&function),
             "an unreferenced declared native is still an artifact root"
         );
-        module.functions[local.as_index()]
-            .definition
-            .ty_scheme
-            .ty
-            .ret = bool_type();
+        module.functions[local].definition.ty_scheme.ty.ret = bool_type();
         assert!(matches!(
             collect(&module),
             Err(BackendReadinessError::InvalidNativeEntry {
@@ -4241,17 +4237,8 @@ mod tests {
                 ..
             })
         ));
-        module.functions[local.as_index()]
-            .definition
-            .ty_scheme
-            .ty
-            .ret = int_type();
-        module.functions[local.as_index()]
-            .definition
-            .ty_scheme
-            .ty
-            .args[0]
-            .ty = Type::variable_id(0);
+        module.functions[local].definition.ty_scheme.ty.ret = int_type();
+        module.functions[local].definition.ty_scheme.ty.args[0].ty = Type::variable_id(0);
         assert!(matches!(
             collect(&module),
             Err(BackendReadinessError::InvalidNativeEntry {
@@ -4266,7 +4253,7 @@ mod tests {
             .std_module()
             .get_function(ustr("buffer_with_capacity"))
             .unwrap();
-        module.functions[local.as_index()].code = dyn_clone::clone_box(&*boxed.code);
+        module.functions[local].code = dyn_clone::clone_box(&*boxed.code);
         assert!(
             matches!(collect(&module), Err(BackendReadinessError::NativeRequirement(
             NativeRequirementError::MissingEntry(id)
@@ -4796,7 +4783,7 @@ mod tests {
             "user",
         );
         let base_module = session.expect_fresh_module(base);
-        assert_eq!(base_module.subscript_count(), 1);
+        assert_eq!(base_module.subscript_ids().count(), 1);
         let subscript = SubscriptId::new(base, LocalSubscriptId::from_index(0));
         let (base_physical, _) = lower(&mut session, base).unwrap();
         let (user_physical, _) = lower(&mut session, user).unwrap();

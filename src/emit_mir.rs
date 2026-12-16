@@ -154,8 +154,8 @@ pub(crate) fn emit_mir_with_source_map(
     others: &Modules,
     artifacts: &MirArtifacts,
 ) -> MirText {
-    let mut functions: Vec<(Ustr, LocalFunctionId)> = (0..module.function_count())
-        .map(LocalFunctionId::from_index)
+    let mut functions: Vec<(Ustr, LocalFunctionId)> = module
+        .function_ids()
         .filter_map(|id| {
             let f = module.get_function_by_id(id)?;
             // Only script functions have a body to lower.
@@ -947,10 +947,9 @@ impl<'a> Emitter<'a> {
         let impls = &module.impls;
         let drop_fn = impls
             .data
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                match impls.get_key_by_local_id(module::trait_impl::LocalImplId::from_index(*i)) {
+            .iter_enumerated()
+            .filter(|(id, _)| {
+                match impls.get_key_by_local_id(*id) {
                     Some(key) => key.trait_id() == value_trait_id,
                     // A generated (anonymous) dictionary impl — e.g. the compiler-provided
                     // `Value` impl of a function type — has no key; keep it as a candidate.
