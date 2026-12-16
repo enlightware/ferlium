@@ -373,6 +373,14 @@ impl<I: Id, T> IdVec<I, T> {
         Self::from(Vec::new())
     }
 
+    /// A vector holding `value` for each of `len` ids.
+    pub fn from_elem(value: T, len: usize) -> Self
+    where
+        T: Clone,
+    {
+        Self::from(vec![value; len])
+    }
+
     /// An empty vector with room for `capacity` values.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::from(Vec::with_capacity(capacity))

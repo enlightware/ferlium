@@ -2904,7 +2904,7 @@ mod tests {
                 "evidence_arguments".into(),
                 convention,
                 None,
-                vec![
+                IdVec::from([
                     Parameter {
                         ty: flag.ty,
                         kind: ParameterKind::Dictionary,
@@ -2913,8 +2913,7 @@ mod tests {
                         ty: output.ty,
                         kind: ParameterKind::Return,
                     },
-                ]
-                .into(),
+                ]),
                 IdVec::new(),
                 IdVec::new(),
             );

@@ -285,7 +285,7 @@ impl<'a> TraitSolver<'a> {
             trait_def.methods.len(),
         );
         let definitions = trait_def.instantiate_for_tys(input_types, output_types, output_effs);
-        let mut methods = IdVec::new();
+        let mut methods = IdVec::with_capacity(definitions.len());
         let mut tys = Vec::with_capacity(definitions.len());
 
         for (method_index, definition) in definitions.into_iter().enumerate() {
@@ -758,7 +758,7 @@ impl<'a> TraitSolver<'a> {
                 let getter_requirements = vec![Vec::new(); getters.len()];
                 (values, getters, getter_requirements)
             } else {
-                let mut getters = IdVec::new();
+                let mut getters = IdVec::with_capacity(associated_const_tys.len());
                 let mut getter_requirements = Vec::with_capacity(associated_const_tys.len());
                 for index in
                     (0..associated_const_tys.len()).map(TraitAssociatedConstIndex::from_index)
@@ -986,7 +986,7 @@ impl<'a> TraitSolver<'a> {
             let trait_def = trait_def_from_parts(self.current_type_items, self.others, trait_id);
             let definitions = trait_def.instantiate_for_tys(input_tys, &output_tys, &output_effs);
             let gen_functions = imp.methods.clone(); // clone to avoid borrowing issues
-            let mut methods = IdVec::new();
+            let mut methods = IdVec::with_capacity(gen_functions.len());
             let mut tys = Vec::with_capacity(gen_functions.len());
             for (method_index, (fn_id, def)) in gen_functions.iter().zip(definitions).enumerate() {
                 let requirements = &method_requirements[method_index];

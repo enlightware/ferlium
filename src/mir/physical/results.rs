@@ -73,14 +73,14 @@ pub(super) fn select(
             entries[index] = Some(body);
             continue;
         };
-        let mut parameters = body.parameters().as_slice().to_vec();
+        let mut parameters = body.parameters().clone();
         parameters.push(Parameter {
             ty: result_ty,
             kind: ParameterKind::Return,
         });
         entries[index] = Some(build_adapter(
             body.name,
-            &parameters,
+            parameters,
             FunctionId::new(module, implementation),
             may_fail(&body),
             zero_sized_result(result_ty, &env).expect("NoValue result has bounded synthesis"),
@@ -240,7 +240,7 @@ pub(super) fn valid_adapter(
     // the same fallibility as the original body used to construct this adapter.
     let expected = build_adapter(
         adapter.name,
-        adapter.parameters().as_slice(),
+        adapter.parameters().clone(),
         target,
         may_fail(direct),
         decoded.result.representation.clone(),
@@ -255,15 +255,20 @@ pub(super) fn valid_adapter(
 
 fn build_adapter(
     name: Ustr,
-    parameters: &[Parameter],
+    parameters: IdVec<ParameterId, Parameter>,
     implementation: FunctionId,
     fallible: bool,
     result_value: LiteralValue,
     env: ModuleEnv<'_>,
 ) -> Function {
     let span = Location::new_synthesized();
-    let inputs = &parameters[..parameters.len() - 1];
-    let result_ty = parameters.last().unwrap().ty;
+    // The last parameter is the result's place, the others are the implementation's inputs.
+    let result = parameters
+        .ids()
+        .next_back()
+        .expect("an adapter has a result parameter");
+    let (result_parameter, inputs) = parameters.as_slice().split_last().unwrap();
+    let result_ty = result_parameter.ty;
     let ty = FnType::new_mut_resolved(
         inputs
             .iter()
@@ -284,7 +289,7 @@ fn build_adapter(
     let mut call = Operation::call(
         span,
         Value::Function(implementation),
-        (0..inputs.len()).map(|i| Value::Parameter(ParameterId::from_index(i))),
+        parameters.ids().take(inputs.len()).map(Value::Parameter),
         CallImplType::new(ty, CallResultConvention::NoValue),
     );
     let mut metadata = CallMetadata::default();
@@ -305,26 +310,26 @@ fn build_adapter(
     }
     let ret = Terminator::ret(span);
     let blocks = if fallible {
-        vec![
+        IdVec::from([
             BasicBlock::new(
                 vec![],
                 Terminator::invoke(span, call, BlockId::from_index(1), BlockId::from_index(2)),
             ),
             BasicBlock::new(vec![], ret),
             BasicBlock::new(vec![], Terminator::propagate_error(span)),
-        ]
+        ])
     } else {
-        vec![BasicBlock::new(vec![call], ret)]
+        IdVec::from([BasicBlock::new(vec![call], ret)])
     };
     let mut edit = FunctionEdit::new(Function::new(
         name,
         CallResultConvention::Value,
         None,
-        parameters.to_vec().into(),
+        parameters,
         IdVec::new(),
-        blocks.into(),
+        blocks,
     ));
-    let result = Value::Parameter(ParameterId::from_index(inputs.len()));
+    let result = Value::Parameter(result);
     let value = Constant {
         ty: result_ty,
         representation: result_value,
@@ -555,10 +560,10 @@ mod tests {
         let target = FunctionId::new(STD_MODULE_ID, LocalFunctionId::from_index(0));
         let adapter = build_adapter(
             ustr("large_result"),
-            &[Parameter {
+            IdVec::from([Parameter {
                 ty,
                 kind: ParameterKind::Return,
-            }],
+            }]),
             target,
             false,
             literal,
@@ -570,11 +575,10 @@ mod tests {
             None,
             IdVec::new(),
             IdVec::new(),
-            vec![BasicBlock::new(
+            IdVec::from([BasicBlock::new(
                 vec![],
                 Terminator::ret(Location::new_synthesized()),
-            )]
-            .into(),
+            )]),
         );
         assert!(valid_adapter(&adapter, &direct, target, env));
 

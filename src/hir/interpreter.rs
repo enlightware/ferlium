@@ -3509,12 +3509,8 @@ mod tests {
                 Type::unit(),
                 span,
             );
-            let mut locals = IdVec::from(vec![owned_local(
-                "target",
-                MutType::mutable(),
-                int_type(),
-                span,
-            )]);
+            let mut locals =
+                IdVec::from([owned_local("target", MutType::mutable(), int_type(), span)]);
             LocalDecl::assign_sequential_slots(&mut locals);
             let locals = locals
                 .into_iter()
@@ -3651,7 +3647,7 @@ mod tests {
             int_ty,
             EffType::empty(),
         );
-        let mut accessor_locals = IdVec::from(vec![
+        let mut accessor_locals = IdVec::from([
             local("log", MutType::mutable(), int_ty, span),
             owned_local("scratch", MutType::mutable(), int_ty, span),
         ]);
@@ -3806,7 +3802,7 @@ mod tests {
             span,
         );
 
-        let mut accessor_locals = IdVec::from(vec![
+        let mut accessor_locals = IdVec::from([
             local("log", MutType::mutable(), int_ty, span),
             owned_local("scratch", MutType::mutable(), int_ty, span),
         ]);
@@ -3828,7 +3824,7 @@ mod tests {
             accessor_locals,
         );
 
-        let mut caller_locals = IdVec::from(vec![
+        let mut caller_locals = IdVec::from([
             owned_local("log", MutType::mutable(), int_ty, span),
             owned_local("result", MutType::mutable(), int_ty, span),
             local("$yielded", MutType::mutable(), int_ty, span),
@@ -3936,12 +3932,8 @@ mod tests {
             span,
         );
 
-        let mut accessor_locals = IdVec::from(vec![owned_local(
-            "scratch",
-            MutType::mutable(),
-            int_ty,
-            span,
-        )]);
+        let mut accessor_locals =
+            IdVec::from([owned_local("scratch", MutType::mutable(), int_ty, span)]);
         LocalDecl::assign_sequential_slots(&mut accessor_locals);
         let accessor_locals = accessor_locals
             .into_iter()
@@ -3960,8 +3952,7 @@ mod tests {
             accessor_locals,
         );
 
-        let mut caller_locals =
-            IdVec::from(vec![local("$yielded", MutType::mutable(), int_ty, span)]);
+        let mut caller_locals = IdVec::from([local("$yielded", MutType::mutable(), int_ty, span)]);
         LocalDecl::assign_sequential_slots(&mut caller_locals);
         let caller_locals = caller_locals
             .into_iter()
@@ -4079,7 +4070,7 @@ mod tests {
             span,
         );
 
-        let mut caller_locals = IdVec::from(vec![
+        let mut caller_locals = IdVec::from([
             owned_local("log", MutType::mutable(), int_ty, span),
             local("$outer_yielded", MutType::mutable(), int_ty, span),
             local("$inner_yielded", MutType::mutable(), int_ty, span),
@@ -4215,7 +4206,7 @@ mod tests {
             Type::unit(),
             span,
         );
-        let mut locals = IdVec::from(vec![owned_local(
+        let mut locals = IdVec::from([owned_local(
             "leaked",
             MutType::constant(),
             Type::unit(),

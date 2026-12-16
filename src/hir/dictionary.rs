@@ -808,7 +808,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
 
     pub(crate) fn set_evidence_plan(&mut self, mut plan: EvidencePlan) {
         plan.default_unquantified_effects(&self.retained_effect_vars);
-        self.planned_bindings = IdVec::from(vec![None; plan.nodes.len()]);
+        self.planned_bindings = IdVec::from_elem(None, plan.nodes.len());
         self.evidence_plan = plan;
     }
 

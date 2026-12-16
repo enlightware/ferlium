@@ -2358,7 +2358,7 @@ fn function_value_clone_body(ty: Type, arena: &mut NodeArena) -> (NodeId, LocalD
     use hir::hir_syn::*;
 
     let source_id = LocalDeclId::from_index(0);
-    let locals = IdVec::from(vec![local("source", ty)]);
+    let locals = IdVec::from([local("source", ty)]);
     let root = function_value_clone_root(ty, source_id, arena);
     (root, locals)
 }
@@ -2376,7 +2376,7 @@ fn function_value_drop_root(ty: Type, target_id: LocalDeclId, arena: &mut NodeAr
 
 fn function_value_drop_body(ty: Type, arena: &mut NodeArena) -> (NodeId, LocalDecls) {
     let target_id = LocalDeclId::from_index(0);
-    let locals = IdVec::from(vec![LocalDecl::new(
+    let locals = IdVec::from([LocalDecl::new(
         (crate::ustr("target"), Location::new_synthesized()),
         MutType::mutable(),
         ty,
@@ -2427,7 +2427,7 @@ pub(crate) fn function_value_method_function(
                 ["left", "right"],
                 "Compiler-generated function Value equality.",
             );
-            let locals = IdVec::from(vec![local("left", ty), local("right", ty)]);
+            let locals = IdVec::from([local("left", ty), local("right", ty)]);
             // Function equality is always false, so its default inequality specializes to true.
             let root = alloc_synth_node(
                 &mut arena,
@@ -2443,7 +2443,7 @@ pub(crate) fn function_value_method_function(
                 ["self"],
                 "Compiler-generated function Value string conversion.",
             );
-            let mut locals = IdVec::from(vec![local("self", ty)]);
+            let mut locals = IdVec::from([local("self", ty)]);
             let root =
                 materialize_static_string(&mut arena, &mut locals, solver, "<function>", span)?;
             (definition, root, locals)
@@ -2469,7 +2469,7 @@ pub(crate) fn function_value_method_function(
                 "Compiler-generated function Value hashing.",
             );
             let state_id = LocalDeclId::from_index(1);
-            let mut locals = IdVec::from(vec![
+            let mut locals = IdVec::from([
                 local("self", ty),
                 LocalDecl::new(
                     (crate::ustr("state"), Location::new_synthesized()),
@@ -2651,7 +2651,7 @@ fn derive_structural_text_body(
         Ok(n(arena, block(statements), string_type()))
     };
 
-    let locals = IdVec::from(vec![local("self", ty)]);
+    let locals = IdVec::from([local("self", ty)]);
     let l_self_id = LocalDeclId::from_index(0);
 
     let ty_data = ty.data();
@@ -2994,7 +2994,7 @@ fn derive_value_eq_body(
     let n = alloc_synth_node;
 
     let bool_ty = bool_type();
-    let mut locals = IdVec::from(vec![local("left", ty), local("right", ty)]);
+    let mut locals = IdVec::from([local("left", ty), local("right", ty)]);
     let l_left_id = LocalDeclId::from_index(0);
     let l_right_id = LocalDeclId::from_index(1);
 
@@ -3193,7 +3193,7 @@ fn derive_value_hash_body(
         crate::ustr("hasher_write_static_str"),
     )?;
 
-    let mut locals = IdVec::from(vec![
+    let mut locals = IdVec::from([
         local("self", ty),
         LocalDecl::new(
             (crate::ustr("state"), Location::new_synthesized()),
@@ -3387,7 +3387,7 @@ fn derive_value_clone_body(
     let n = alloc_synth_node;
 
     let source_id = LocalDeclId::from_index(0);
-    let mut locals = IdVec::from(vec![local("source", ty)]);
+    let mut locals = IdVec::from([local("source", ty)]);
     let build_assign_whole = |arena: &mut NodeArena| n(arena, load_local(source_id), ty);
 
     // A generated structural `Value` impl has no custom ownership behaviour of its own. If its
@@ -3562,7 +3562,7 @@ fn derive_value_drop_body(
 
     let n = alloc_synth_node;
     let target_id = LocalDeclId::from_index(0);
-    let locals = IdVec::from(vec![LocalDecl::new(
+    let locals = IdVec::from([LocalDecl::new(
         (crate::ustr("target"), Location::new_synthesized()),
         MutType::mutable(),
         ty,

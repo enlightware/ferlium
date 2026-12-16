@@ -202,7 +202,7 @@ impl EvidencePlan {
     /// Coalescing outputs can identify previously distinct applications. Check the final graph,
     /// too; only generated Value entries' explicit self edges are construction recursion.
     fn check_construction_cycles(&self) -> Result<(), InternalCompilationError> {
-        let mut states = IdVec::<EvidenceNodeId, u8>::from(vec![0; self.nodes.len()]);
+        let mut states = IdVec::<EvidenceNodeId, u8>::from_elem(0, self.nodes.len());
         for (root, _) in self.nodes.iter_enumerated() {
             let mut pending = vec![(root, false)];
             while let Some((id, finish)) = pending.pop() {

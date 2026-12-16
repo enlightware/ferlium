@@ -241,7 +241,7 @@ impl Deriver for AlgebraicTypeSerializeDeriver {
 
         let mut body_arena = NodeArena::default();
         let arena = &mut body_arena;
-        let mut locals = IdVec::from(vec![local("self", ty)]);
+        let mut locals = IdVec::from([local("self", ty)]);
         let l_self_id = LocalDeclId::from_index(0);
 
         // derive tuple, record, and enum serialization
@@ -511,7 +511,7 @@ impl Deriver for AlgebraicTypeDeserializeDeriver {
 
         let mut body_arena = NodeArena::default();
         let arena = &mut body_arena;
-        let mut locals = IdVec::from(vec![local("data", data_value_type())]);
+        let mut locals = IdVec::from([local("data", data_value_type())]);
         let l_data_value_id = LocalDeclId::from_index(0);
         let load_data_value = n(arena, load_local(l_data_value_id), data_value_type());
         let node = if let TypeKind::Tuple(tys) = ty_data {

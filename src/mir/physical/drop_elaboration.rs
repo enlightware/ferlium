@@ -836,7 +836,7 @@ mod tests {
         let allocating_body = edit.finish_unverified();
         let allocating_places = Places::of(&allocating_body, env);
         let allocation = allocating_places.values[&allocation];
-        let mut state = InitStates::from(vec![Live; allocating_places.nodes.len()]);
+        let mut state = InitStates::from_elem(Live, allocating_places.nodes.len());
         allocating_places.transfer(
             &mut state,
             allocating_body.block(repeat).operations().last().unwrap(),

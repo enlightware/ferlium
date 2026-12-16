@@ -157,7 +157,7 @@ pub(crate) fn generic_value_methods_for_type(
         ),
         &mut code_entries,
     );
-    let mut methods = IdVec::new();
+    let mut methods = IdVec::with_capacity(code_entries.len());
     for (method_index, (mut definition, (body, locals))) in
         definitions.into_iter().zip(code_entries).enumerate()
     {
@@ -624,7 +624,7 @@ pub(super) fn emit_auto_value_impls(
             ),
             &mut code_entries,
         );
-        let mut function_ids = IdVec::new();
+        let mut function_ids = IdVec::with_capacity(code_entries.len());
 
         for (method_index, (definition, (body, locals))) in
             definitions.into_iter().zip(code_entries).enumerate()

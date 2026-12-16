@@ -846,7 +846,7 @@ pub(crate) fn analyze(func: &Function, env: ModuleEnv<'_>) -> Analysis {
     // There is no successor state for the solver to discover, so avoid duplicating that replay.
     if block_count == 1 {
         return Analysis {
-            entry_states: IdVec::from(vec![Some(initial)]),
+            entry_states: IdVec::from([Some(initial)]),
             escaped,
             register_places,
         };

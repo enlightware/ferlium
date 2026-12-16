@@ -64,8 +64,8 @@ use crate::{
         terminator::TerminatorKind,
     },
     module::{
-        self, FunctionId, GenericScope, LocalFunctionId, Module, ModuleEnv, ModuleFunction,
-        ModuleId, Path, ResolvedValueLayout, Uses,
+        self, FunctionId, GenericScope, LocalDecls, LocalFunctionId, Module, ModuleEnv,
+        ModuleFunction, ModuleId, Path, ResolvedValueLayout, Uses,
         id::{Id, NamedIndexed},
     },
     parser::{self, describe_parse_error},
@@ -929,7 +929,7 @@ impl CompilerSession {
             .clone();
         self.expect_fresh_module(module_id);
 
-        let (locals, values): (Vec<_>, Vec<_>) = bindings
+        let (locals, values): (LocalDecls, Vec<_>) = bindings
             .into_iter()
             .map(|(name, ty, value)| (local(name, ty), value))
             .unzip();
@@ -978,7 +978,7 @@ impl CompilerSession {
             &arena,
             &mut scratch,
             &self.modules,
-            locals.into(),
+            locals,
             self.capabilities,
             module_id,
         ) {

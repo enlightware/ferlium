@@ -1093,7 +1093,7 @@ fn emit_module_contents(
             )?;
             // Pre-allocate placeholder functions for each trait method.
             let method_defs = trait_def.instantiate_for_tys(&input_tys, &output_tys, &output_effs);
-            let mut method_ids = IdVec::new();
+            let mut method_ids = IdVec::with_capacity(method_defs.len());
             for def in method_defs {
                 // Placeholder ModuleFunction that will be replaced later.
                 let module_fn = ModuleFunction::placeholder(def, None);

@@ -1260,7 +1260,7 @@ impl Settlement {
             .map(|requirements| vec![0; requirements.len()])
             .collect();
         self.reference_effects =
-            IdVec::from(vec![EffectsInstSubst::default(); self.references.len()]);
+            IdVec::from_elem(EffectsInstSubst::default(), self.references.len());
         self.alike.clear();
         for contract in &self.contracts {
             for requirement in &contract.scheme.constraints {
@@ -1560,7 +1560,7 @@ impl Settlement {
         quantifier_counts: &ByMember<usize>,
         ty_inf: &mut UnifiedTypeInference,
     ) -> ByMember<FxHashMap<Location, Vec<EffType>>> {
-        let mut recorded = IdVec::from(vec![FxHashMap::default(); numbered.len()]);
+        let mut recorded = IdVec::from_elem(FxHashMap::default(), numbered.len());
         let mut ambiguous = FxHashSet::default();
         for ((owner, callee, _, span), given) in self.references.iter().zip(&self.reference_effects)
         {
@@ -1818,7 +1818,7 @@ fn baseline_requirements<'a>(
 
     // The requirements that were replaced, and for each function those that replace them.
     let mut replaced = FxHashSet::default();
-    let mut added = IdVec::<GroupMemberId, _>::from(vec![Vec::new(); functions.len()]);
+    let mut added = IdVec::<GroupMemberId, _>::from_elem(Vec::new(), functions.len());
     for ((((input, (index, id)), roots), requirements), added) in inputs
         .zip(functions.iter_enumerated())
         .zip(written_roots)
@@ -4914,7 +4914,7 @@ where
                 ty_inf,
             )
         }
-        None => IdVec::from(vec![FxHashMap::default(); local_fns.len()]),
+        None => IdVec::from_elem(FxHashMap::default(), local_fns.len()),
     };
     elaborate_functions(
         output,

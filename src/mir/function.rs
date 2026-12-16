@@ -210,7 +210,7 @@ impl Function {
 
     /// A table with `value` for each block.
     pub(crate) fn block_table<T: Clone>(&self, value: T) -> IdVec<BlockId, T> {
-        IdVec::from(vec![value; self.blocks.len()])
+        IdVec::from_elem(value, self.blocks.len())
     }
 
     /// The number of non-terminating operations in this function.

@@ -1658,7 +1658,6 @@ impl<'a> PhysicalLowerer<'a> {
             )
         });
         let (_, bindings) = escaping_roots(&body, &|_| false);
-        let parameters = body.parameters().as_slice().to_vec();
         let mut edit = FunctionEdit::new(body);
         let mut cleanups = Vec::new();
         let mut cleanup_flag_values = None;
@@ -1713,7 +1712,7 @@ impl<'a> PhysicalLowerer<'a> {
             // the callee's local cleanup, so a partial construction records its allocation here.
             if has_error_exit
                 && let Some(Root::Parameter(parameter)) = bindings.root_of(&base)
-                && parameters[parameter.as_index()].kind == ParameterKind::Return
+                && edit.parameters()[parameter].kind == ParameterKind::Return
             {
                 let (false_value, true_value) = cleanup_flag_values.get_or_insert_with(|| {
                     (

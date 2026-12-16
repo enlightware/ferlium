@@ -1451,7 +1451,7 @@ impl ast::TraitDefinition {
             parent_constraints,
             parent_slots: Vec::new(),
             constraints,
-            default_methods: IdVec::from(vec![None; methods.len()]),
+            default_methods: IdVec::from_elem(None, methods.len()),
             methods,
             associated_consts,
             derivers: vec![],

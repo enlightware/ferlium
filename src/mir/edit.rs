@@ -156,8 +156,9 @@ impl FunctionEdit {
     /// Panics if a removed parameter is still named by an operand, which is what makes "this
     /// parameter is dead" a checked claim rather than the caller's assertion.
     pub(crate) fn remove_parameters(&mut self, mut remove: impl FnMut(&Parameter) -> bool) {
-        let mut renumbered = IdVec::<ParameterId, Option<ParameterId>>::new();
-        let mut retained = IdVec::new();
+        let mut renumbered =
+            IdVec::<ParameterId, Option<ParameterId>>::with_capacity(self.parameters.len());
+        let mut retained = IdVec::with_capacity(self.parameters.len());
         for parameter in mem::take(&mut self.parameters) {
             let new_id = if remove(&parameter) {
                 None
@@ -393,7 +394,7 @@ impl FunctionEdit {
                 next += 1;
             }
         }
-        let mut retained = IdVec::new();
+        let mut retained = IdVec::with_capacity(next);
         for (id, mut block) in mem::take(&mut self.blocks).into_iter_enumerated() {
             if !reachable.contains(&id) {
                 continue;
@@ -559,7 +560,7 @@ impl FunctionEdit {
         }
 
         let mut renumbered = FxHashMap::default();
-        let mut retained = IdVec::new();
+        let mut retained = IdVec::with_capacity(used.len());
         for (id, constant) in mem::take(&mut self.constants)
             .into_table()
             .into_iter_enumerated()

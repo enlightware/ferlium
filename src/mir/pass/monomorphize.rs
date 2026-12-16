@@ -3288,11 +3288,10 @@ mod tests {
                 Some(ty),
                 IdVec::new(),
                 IdVec::new(),
-                vec![BasicBlock::new(
+                IdVec::from([BasicBlock::new(
                     vec![],
                     Terminator::ret(Location::new_synthesized()),
-                )]
-                .into(),
+                )]),
             )
         };
         let unit = body(Type::unit());

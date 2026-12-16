@@ -7,7 +7,8 @@ use crate::{
     hir,
     hir::function::CallableDefinition,
     module::{
-        LocalDeclId, Module, PendingFunctionBody, PendingLocalClone, TraitId, TraitImplId, id::Id,
+        LocalDeclId, Module, PendingFunctionBody, PendingLocalClone, TraitId, TraitImplId,
+        id::{Id, IdVec},
     },
     types::effects::{EffType, PrimitiveEffect},
     types::r#trait::{DerivedRequirements, Deriver, Trait},
@@ -57,7 +58,7 @@ impl Deriver for SelfCastDeriver {
         // Identity implementation: clone from borrowed argument storage into
         // the returned value.
         let mut body_arena = hir::NodeArena::default();
-        let locals = vec![local("value", from_ty)];
+        let locals = IdVec::from([local("value", from_ty)]);
         let id = LocalDeclId::from_index(0);
         let source_id = body_arena.alloc(hir::Node::new(
             load_local(id),
@@ -76,7 +77,7 @@ impl Deriver for SelfCastDeriver {
         ));
         let local_impl_id = solver.add_concrete_impl_from_code(
             PendingFunctionBody::new(body_arena, code_id),
-            locals.into(),
+            locals,
             trait_id,
             input_types,
             [],

@@ -1899,11 +1899,10 @@ mod tests {
                 None,
                 IdVec::new(),
                 IdVec::new(),
-                vec![
+                IdVec::from([
                     BasicBlock::new(vec![], Terminator::goto(span, next)),
                     BasicBlock::new(operations, Terminator::goto(span, entry)),
-                ]
-                .into(),
+                ]),
             );
             assert!(super::used_after(&function, entry, root, &origins, false));
             assert_eq!(
@@ -1925,15 +1924,14 @@ mod tests {
             None,
             IdVec::new(),
             IdVec::new(),
-            vec![
+            IdVec::from([
                 BasicBlock::new(
                     vec![],
                     Terminator::invoke(span, Operation::check_fuel(span), normal, error),
                 ),
                 BasicBlock::new(vec![Operation::check_fuel(span)], Terminator::ret(span)),
                 BasicBlock::new(vec![], Terminator::propagate_error(span)),
-            ]
-            .into(),
+            ]),
         );
 
         assert!(!site_dominates_exits(
