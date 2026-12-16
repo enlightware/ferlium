@@ -17,8 +17,11 @@
 use std::{collections::VecDeque, mem};
 
 use crate::{
-    mir::{Function, Operation, OperationKind, Value, terminator::TerminatorKind},
-    module::{FunctionId, LocalFunctionId, ModuleId, id::Id},
+    mir::{BlockId, Function, Operation, OperationKind, Value, terminator::TerminatorKind},
+    module::{
+        FunctionId, LocalFunctionId, ModuleId,
+        id::{Id, IdVec},
+    },
 };
 
 /// Whether termination has been proved for every valid invocation of a function.
@@ -112,7 +115,7 @@ fn derive(
         }) == WillReturn::Proven
     };
 
-    for block in body.blocks().filter(|block| reachable[block.as_index()]) {
+    for block in body.blocks().filter(|block| reachable[*block]) {
         let basic = body.block(block);
         if basic
             .operations()
@@ -205,11 +208,11 @@ pub(super) fn operation_calls_only(
     }
 }
 
-fn reachable_blocks(body: &Function) -> Vec<bool> {
-    let mut reachable = vec![false; body.blocks().count()];
+fn reachable_blocks(body: &Function) -> IdVec<BlockId, bool> {
+    let mut reachable = body.block_table(false);
     let mut pending = vec![body.entry()];
     while let Some(block) = pending.pop() {
-        if mem::replace(&mut reachable[block.as_index()], true) {
+        if mem::replace(&mut reachable[block], true) {
             continue;
         }
         pending.extend(body.block(block).terminator().successors());
@@ -219,28 +222,28 @@ fn reachable_blocks(body: &Function) -> Vec<bool> {
 
 /// Kahn's algorithm over the reachable CFG. Anything left after removing indegree-zero blocks is
 /// on or downstream of a directed cycle; only the count matters here.
-fn has_cycle(body: &Function, reachable: &[bool]) -> bool {
+fn has_cycle(body: &Function, reachable: &IdVec<BlockId, bool>) -> bool {
     let mut indegree = vec![0usize; reachable.len()];
     let reachable_count = reachable
         .iter()
         .filter(|&&is_reachable| is_reachable)
         .count();
-    for block in body.blocks().filter(|block| reachable[block.as_index()]) {
+    for block in body.blocks().filter(|block| reachable[*block]) {
         for successor in body.block(block).terminator().successors() {
-            if reachable[successor.as_index()] {
+            if reachable[successor] {
                 indegree[successor.as_index()] += 1;
             }
         }
     }
     let mut pending: VecDeque<_> = body
         .blocks()
-        .filter(|block| reachable[block.as_index()] && indegree[block.as_index()] == 0)
+        .filter(|block| reachable[*block] && indegree[block.as_index()] == 0)
         .collect();
     let mut removed = 0;
     while let Some(block) = pending.pop_front() {
         removed += 1;
         for successor in body.block(block).terminator().successors() {
-            if !reachable[successor.as_index()] {
+            if !reachable[successor] {
                 continue;
             }
             indegree[successor.as_index()] -= 1;

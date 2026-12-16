@@ -1716,19 +1716,20 @@ impl<'a> Interpreter<'a> {
         let offset = leading.len();
         let mut args: Vec<Binding> = Vec::with_capacity(offset + arg_ops.len() + 1);
         // A scalar capture is a `Let` parameter, which receives its value.
-        args.extend(
-            leading
-                .into_iter()
-                .enumerate()
-                .map(|(k, binding)| match binding {
-                    Binding::Place(place)
-                        if func.parameters().get(k).is_some_and(Parameter::is_value) =>
-                    {
-                        Binding::Value(self.load_copy(&place))
-                    }
-                    binding => binding,
-                }),
-        );
+        args.extend(leading.into_iter().enumerate().map(|(k, binding)| {
+            match binding {
+                Binding::Place(place)
+                    if func
+                        .parameters()
+                        .as_slice()
+                        .get(k)
+                        .is_some_and(Parameter::is_value) =>
+                {
+                    Binding::Value(self.load_copy(&place))
+                }
+                binding => binding,
+            }
+        }));
         for (k, op) in arg_ops.iter().enumerate() {
             let binding = if param_tags.get(offset + k) == Some(&ParameterKind::Dictionary) {
                 self.evidence_binding(slots, op, span)
@@ -1736,6 +1737,7 @@ impl<'a> Interpreter<'a> {
                 let value = read_copy(value).expect("a scalar value argument is copyable");
                 let takes_value = func
                     .parameters()
+                    .as_slice()
                     .get(offset + k)
                     .is_some_and(Parameter::is_value);
                 if takes_value {

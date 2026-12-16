@@ -21,6 +21,7 @@ use crate::{
     },
     mir::{
         BasicBlock, BlockId, Operation, OperationKind, ParameterId, Value as MirValue,
+        function::FunctionParts,
         pass::stack_region::no_op_stack_markers,
         physical::{
             lower_physical_mir, lower_unoptimized_physical_mir, prepare_physical_mir,
@@ -4018,8 +4019,14 @@ fn wasm_codegen_cleanup_failures_and_immediate_propagation() {
             .map(|index| module.get(LocalFunctionId::from_index(index)).cloned())
             .collect::<Vec<_>>();
         let body = entries[entry.function.as_index()].take().unwrap();
-        let (name, convention, direct_result_type, parameters, constants, mut blocks) =
-            body.into_parts();
+        let FunctionParts {
+            name,
+            result_convention: convention,
+            direct_result_type,
+            parameters,
+            constants,
+            mut blocks,
+        } = body.into_parts();
         let shared = BlockId::from_index(blocks.len());
         // Join the propagation exits explicitly, preserving all preceding cleanup and stack work.
         // This fixes the fixture's shape independently of the optimizer's block-merging policy.

@@ -41,7 +41,11 @@ use crate::{
         ParameterKind, ValueId, dominance::Dominance, edit::FunctionEdit, role::ValueRoles,
         terminator::TerminatorKind,
     },
-    module::{FunctionId, LocalFunctionId, ModuleEnv, ModuleId, id::Id, unique_generated_name},
+    module::{
+        FunctionId, LocalFunctionId, ModuleEnv, ModuleId,
+        id::{Id, IdVec},
+        unique_generated_name,
+    },
     std::value::type_has_static_layout,
 };
 
@@ -1111,7 +1115,7 @@ fn terminal_drops(
     operand: &mir::Value,
     root: ValueId,
     origins: &FxHashMap<ValueId, ValueId>,
-    predecessors: &[usize],
+    predecessors: &IdVec<BlockId, usize>,
 ) -> Option<Vec<Site>> {
     match call {
         Site::Operation { block, index } => {
@@ -1139,7 +1143,7 @@ fn terminal_drops(
             };
             let mut drops = Vec::with_capacity(2);
             for successor in [normal, error] {
-                if predecessors[successor.as_index()] != 1
+                if predecessors[successor] != 1
                     || !matches!(
                         function.block(successor).terminator().kind,
                         TerminatorKind::Return { .. } | TerminatorKind::PropagateError
@@ -1265,11 +1269,11 @@ fn operand_root(operand: &mir::Value, origins: &FxHashMap<ValueId, ValueId>) -> 
     origins.get(value).copied()
 }
 
-fn predecessor_counts(function: &Function) -> Vec<usize> {
-    let mut predecessors = vec![0; function.blocks().count()];
+fn predecessor_counts(function: &Function) -> IdVec<BlockId, usize> {
+    let mut predecessors = function.block_table(0);
     for block in function.blocks() {
         for successor in function.block(block).terminator().successors() {
-            predecessors[successor.as_index()] += 1;
+            predecessors[successor] += 1;
         }
     }
     predecessors
@@ -1374,7 +1378,10 @@ mod tests {
     use crate::{
         CompilerSession, Location, MirOptimization,
         mir::{BasicBlock, BlockId, Function, Operation, Value, ValueId, terminator::Terminator},
-        module::{ModuleEnv, id::Id},
+        module::{
+            ModuleEnv,
+            id::{Id, IdVec},
+        },
     };
 
     #[test]
@@ -1890,12 +1897,13 @@ mod tests {
                 "source_lifetimes".into(),
                 Default::default(),
                 None,
-                vec![],
-                vec![],
+                IdVec::new(),
+                IdVec::new(),
                 vec![
                     BasicBlock::new(vec![], Terminator::goto(span, next)),
                     BasicBlock::new(operations, Terminator::goto(span, entry)),
-                ],
+                ]
+                .into(),
             );
             assert!(super::used_after(&function, entry, root, &origins, false));
             assert_eq!(
@@ -1915,8 +1923,8 @@ mod tests {
             "fallible_before_sink".into(),
             Default::default(),
             None,
-            vec![],
-            vec![],
+            IdVec::new(),
+            IdVec::new(),
             vec![
                 BasicBlock::new(
                     vec![],
@@ -1924,7 +1932,8 @@ mod tests {
                 ),
                 BasicBlock::new(vec![Operation::check_fuel(span)], Terminator::ret(span)),
                 BasicBlock::new(vec![], Terminator::propagate_error(span)),
-            ],
+            ]
+            .into(),
         );
 
         assert!(!site_dominates_exits(

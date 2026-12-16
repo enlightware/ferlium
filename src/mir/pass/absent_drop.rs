@@ -48,7 +48,7 @@ pub(crate) fn remove_absent_drops(func: &Function, env: ModuleEnv<'_>) -> Option
     });
     let mut absent = FxHashMap::<BlockId, FxHashSet<usize>>::default();
     for block in func.blocks() {
-        let Some(mut state) = entries[block.as_index()].clone() else {
+        let Some(mut state) = entries[block].clone() else {
             continue;
         };
         for (index, op) in func.block(block).operations().iter().enumerate() {

@@ -521,7 +521,7 @@ mod tests {
         let env = ModuleEnv::new(session.expect_fresh_module(module), session.raw_modules());
         let mut builder = FunctionBuilder::new(template.name, CallResultConvention::Value);
         builder.set_value_result(int_type());
-        let parameter = template.parameters()[0].clone();
+        let parameter = template.parameters().as_slice()[0].clone();
         let base = mir::Value::Parameter(builder.add_parameter(parameter.ty, parameter.kind));
         let offset = mir::Value::Constant(builder.add_constant(
             int_type(),
@@ -663,7 +663,7 @@ mod tests {
         let mut builder = FunctionBuilder::new(template.name, CallResultConvention::Value);
         builder.set_value_result(int_type());
         let [condition, argument] = [0, 1].map(|index| {
-            let parameter = template.parameters()[index].clone();
+            let parameter = template.parameters().as_slice()[index].clone();
             mir::Value::Parameter(builder.add_parameter(parameter.ty, parameter.kind))
         });
         let [zero, offset] = [0isize, 8].map(|value| {

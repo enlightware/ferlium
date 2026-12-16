@@ -230,7 +230,7 @@ impl PlaceRoots {
                 };
                 for operand in lent {
                     if let mir::Value::Parameter(id) = operand
-                        && func.parameters()[id.as_index()].is_value()
+                        && func.parameters()[*id].is_value()
                     {
                         continue;
                     }
@@ -527,7 +527,7 @@ fn hoist_invariant_loads(
             match origin.root {
                 Root::Parameter(id)
                     if matches!(
-                        func.parameters()[id.as_index()].kind,
+                        func.parameters()[id].kind,
                         ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
                     ) => {}
                 Root::Alloca(id) => {
@@ -715,7 +715,7 @@ fn invariant_place(
 ) -> bool {
     let mir::Value::Register(id) = source else {
         return matches!(source, mir::Value::Parameter(id)
-            if matches!(func.parameters()[id.as_index()].kind,
+            if matches!(func.parameters()[*id].kind,
                 ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)));
     };
     let Some(site) = definitions.get(id).copied() else {

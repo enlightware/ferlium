@@ -45,11 +45,13 @@ use crate::{
     mir::{
         self, BlockId, Function, Operation, OperationKind,
         terminator::TerminatorKind,
+        value::ConstantId,
         value::{Constant, ParameterId, StaticEvidence, ValueId, same_literal_representation},
     },
     module::{
         FunctionId, ModuleEnv, ParentAccessor, ProjectionIndex, TraitDictionaryEntry,
-        TraitDictionaryId, id::Id,
+        TraitDictionaryId,
+        id::{Id, IdVec},
     },
     std::math::Int,
     types::{
@@ -423,7 +425,7 @@ impl State {
 /// The result of analysing a function: the state on entry to each block.
 pub(crate) struct Analysis {
     /// `None` is unreachable (the bottom of the flow lattice), not an unknown value fact.
-    entry_states: Vec<Option<State>>,
+    entry_states: IdVec<BlockId, Option<State>>,
     escaped: FxHashSet<Root>,
     /// Immutable structural bindings, discovered once before the fixpoint rather than copied into
     /// every flow state.
@@ -451,7 +453,7 @@ impl Analysis {
     pub(crate) fn read_fact(
         &self,
         operand: &mir::Value,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
         state: &State,
     ) -> Fact {
         match self.place_of(operand) {
@@ -507,7 +509,7 @@ impl Analysis {
     /// The state on entry to `block`.
     pub(crate) fn entry_state(&self, block: BlockId) -> State {
         self.entry_states
-            .get(block.as_index())
+            .get(block)
             .and_then(Option::as_ref)
             .cloned()
             .unwrap_or_default()
@@ -846,7 +848,7 @@ pub(crate) fn analyze(func: &Function, env: ModuleEnv<'_>) -> Analysis {
     // There is no successor state for the solver to discover, so avoid duplicating that replay.
     if block_count == 1 {
         return Analysis {
-            entry_states: vec![Some(initial)],
+            entry_states: IdVec::from(vec![Some(initial)]),
             escaped,
             register_places,
         };
@@ -865,27 +867,28 @@ pub(crate) fn analyze(func: &Function, env: ModuleEnv<'_>) -> Analysis {
     // Forward dataflow converges fastest when definitions precede their uses and loop back edges
     // come last. Block ids are only construction order after edits, so derive the priority from the
     // actual CFG rather than relying on their current numbering.
-    let entry = func.entry().as_index();
-    let mut reverse_postorder = vec![usize::MAX; block_count];
-    for (priority, block) in graph::reverse_postorder(&successor_lists, entry)
+    let entry = func.entry();
+    let mut reverse_postorder = func.block_table(usize::MAX);
+    for (priority, block) in graph::reverse_postorder(&successor_lists, entry.as_index())
         .into_iter()
         .enumerate()
     {
-        reverse_postorder[block] = priority;
+        reverse_postorder[BlockId::from_index(block)] = priority;
     }
 
-    let mut entry_states = vec![None; block_count];
+    let mut entry_states = func.block_table(None);
     entry_states[entry] = Some(initial);
-    let mut queued = vec![false; block_count];
+    let mut queued = func.block_table(false);
     queued[entry] = true;
-    let mut worklist = BinaryHeap::from([Reverse((reverse_postorder[entry], entry))]);
+    // The heap holds block positions, as ids have no order.
+    let mut worklist = BinaryHeap::from([Reverse((reverse_postorder[entry], entry.as_index()))]);
 
     // Only a changed entry can change a block's exit. Priority keeps forward edges ahead of loop
     // back edges; `queued` coalesces several changed predecessors into one transfer.
     while let Some(Reverse((_, block_index))) = worklist.pop() {
-        queued[block_index] = false;
         let block_id = BlockId::from_index(block_index);
-        let mut state = entry_states[block_index]
+        queued[block_id] = false;
+        let mut state = entry_states[block_id]
             .clone()
             .expect("only a reachable block is queued");
         let block = func.block(block_id);
@@ -905,7 +908,6 @@ pub(crate) fn analyze(func: &Function, env: ModuleEnv<'_>) -> Analysis {
             let Some(edge) = exit.on_edge(terminator, successor, &register_places) else {
                 continue;
             };
-            let successor = successor.as_index();
             let changed = match (&mut entry_states[successor], edge) {
                 (Some(existing), edge) => existing.join_from(&edge),
                 (entry, Cow::Owned(edge)) => {
@@ -927,7 +929,10 @@ pub(crate) fn analyze(func: &Function, env: ModuleEnv<'_>) -> Analysis {
             }
             if !queued[successor] {
                 queued[successor] = true;
-                worklist.push(Reverse((reverse_postorder[successor], successor)));
+                worklist.push(Reverse((
+                    reverse_postorder[successor],
+                    successor.as_index(),
+                )));
             }
         }
     }
@@ -986,7 +991,7 @@ fn transfer(
             }
             // A value parameter's slot holds the value it arrived with.
             let fact = match &operation.operands[0] {
-                mir::Value::Parameter(id) if func.parameters()[id.as_index()].is_value() => {
+                mir::Value::Parameter(id) if func.parameters()[*id].is_value() => {
                     match place_of(&operation.operands[0]) {
                         Some(source) if tracked(source) => state.place(source),
                         _ => Fact::Unknown,
@@ -1449,14 +1454,18 @@ pub(super) fn static_evidence_operand(
 }
 
 /// The fact for an operand used as a materialized value.
-fn value_operand_fact(operand: &mir::Value, constants: &[Constant], state: &State) -> Fact {
+fn value_operand_fact(
+    operand: &mir::Value,
+    constants: &IdVec<ConstantId, Constant>,
+    state: &State,
+) -> Fact {
     match operand {
         mir::Value::Register(id) => state.registers.get(id).cloned().unwrap_or_default(),
         // A pool constant is the base case of the whole analysis: `let x = 5` lowers to a store of
         // one, and everything folding knows grows from there.
-        mir::Value::Constant(id) => Fact::Known(Const::literal(
-            constants[id.as_index()].representation.clone(),
-        )),
+        mir::Value::Constant(id) => {
+            Fact::Known(Const::literal(constants[*id].representation.clone()))
+        }
         mir::Value::Function(id) => Fact::Known(Const::Function(*id)),
         mir::Value::Dictionary(id) => Fact::Known(Const::Dictionary(*id)),
         mir::Value::Evidence(evidence) => {
@@ -1590,7 +1599,7 @@ pub(crate) fn escaping_roots(
     let escape_operand = |operand: &mir::Value, escaped: &mut FxHashSet<Root>| {
         // A value parameter is no storage, so passing or storing it exposes nothing.
         if let mir::Value::Parameter(id) = operand
-            && func.parameters()[id.as_index()].is_value()
+            && func.parameters()[*id].is_value()
         {
             return;
         }
@@ -2483,7 +2492,7 @@ mod tests {
         builder.set_terminator(join, Terminator::ret(span));
         let func = builder.finish(env);
         let analysis = analyze(&func, env);
-        assert!(analysis.entry_states[dead.as_index()].is_none());
+        assert!(analysis.entry_states[dead].is_none());
         assert_eq!(
             analysis
                 .entry_state(join)
@@ -2533,7 +2542,7 @@ mod tests {
         builder.set_terminator(exit, Terminator::ret(span));
         let func = builder.finish(env);
         let analysis = analyze(&func, env);
-        assert!(analysis.entry_states[exit.as_index()].is_some());
+        assert!(analysis.entry_states[exit].is_some());
         assert_eq!(
             analysis
                 .entry_state(exit)

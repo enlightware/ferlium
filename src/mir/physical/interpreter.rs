@@ -398,10 +398,11 @@ pub(crate) fn run_entry_with_profile(
     interpreter.prepare_frame(entry, body, &RuntimeTypes::default())?;
     // A function returning its result as a value is passed its result place all the same.
     let (result_ty, parameters) = match body.value_result() {
-        Some(ty) => (ty, body.parameters()),
+        Some(ty) => (ty, body.parameters().as_slice()),
         None => {
             let (result, parameters) = body
                 .parameters()
+                .as_slice()
                 .split_last()
                 .ok_or_else(|| invalid("missing result parameter"))?;
             (result.ty, parameters)
@@ -2733,7 +2734,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
-    use crate::{Location, mir::physical::program::resolve_physical_program};
+    use crate::{Location, mir::physical::program::resolve_physical_program, module::id::IdVec};
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -2912,9 +2913,10 @@ mod tests {
                         ty: output.ty,
                         kind: ParameterKind::Return,
                     },
-                ],
-                vec![],
-                vec![],
+                ]
+                .into(),
+                IdVec::new(),
+                IdVec::new(),
             );
             for argument in [
                 Binding::Evidence(Evidence::Storage(true)),
@@ -3193,9 +3195,9 @@ mod tests {
             "transfers".into(),
             CallResultConvention::Value,
             None,
-            vec![],
-            vec![],
-            vec![],
+            IdVec::new(),
+            IdVec::new(),
+            IdVec::new(),
         );
         let source = interpreter
             .memory

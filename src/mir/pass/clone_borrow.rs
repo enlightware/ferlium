@@ -146,7 +146,7 @@ fn borrow_once(
         };
         let eligible_source = match source {
             Root::Parameter(id) => matches!(
-                func.parameters()[id.as_index()].kind,
+                func.parameters()[id].kind,
                 ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
             ),
             Root::Alloca(id) => allocas.get(&id).is_some_and(|source| {

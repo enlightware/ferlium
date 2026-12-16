@@ -29,7 +29,10 @@ use crate::{
         role::{self, MirType, ValueRole, ValueRoles},
         terminator::TerminatorKind,
     },
-    module::{ModuleEnv, id::Id},
+    module::{
+        ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::{array::array_type, math::readable_as},
     types::{
         r#type::{CallImplType, CallResultConvention, FnType, Type, TypeKind},
@@ -891,13 +894,12 @@ impl<'a> Verifier<'a> {
     /// Storage paths and their type properties are only needed by semantic storage analysis.
     /// Physical verification does not need them, since its storage is byte-offset-based.
     fn collect_storage_roots(&mut self) {
-        for index in 0..self.func.parameters().len() {
-            let parameter = &self.func.parameters()[index];
+        for (id, parameter) in self.func.parameters().iter_enumerated() {
             if !matches!(parameter.kind, ParameterKind::Owned) {
                 continue;
             }
             let ty = parameter.ty;
-            let value = mir::Value::Parameter(ParameterId::from_index(index));
+            let value = mir::Value::Parameter(id);
             let root = self.roots.len();
             let exact = self.storage_paths_are_exact(ty, &mut Vec::new());
             self.roots.push(RootInfo {
@@ -2322,10 +2324,7 @@ impl<'a> Verifier<'a> {
 
     fn local_place(&self, value: &mir::Value) -> LocalPlace {
         if let mir::Value::Parameter(id) = value {
-            return if matches!(
-                self.func.parameters()[id.as_index()].kind,
-                ParameterKind::Owned
-            ) {
+            return if matches!(self.func.parameters()[*id].kind, ParameterKind::Owned) {
                 LocalPlace::Root {
                     root: self.root_index[value],
                     path: Some(vec![]),
@@ -2431,7 +2430,7 @@ impl<'a> Verifier<'a> {
 /// `convention` returns, if it returns one: its first source-visible parameter, as such a function
 /// captures nothing. The verifier checks with it the convention that HIR gave each parameter.
 fn place_base_parameter(
-    parameters: &[mir::Parameter],
+    parameters: &IdVec<ParameterId, mir::Parameter>,
     convention: CallResultConvention,
 ) -> Option<usize> {
     convention

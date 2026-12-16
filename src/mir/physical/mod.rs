@@ -1662,7 +1662,7 @@ impl<'a> PhysicalLowerer<'a> {
             )
         });
         let (_, bindings) = escaping_roots(&body, &|_| false);
-        let parameters = body.parameters().to_vec();
+        let parameters = body.parameters().as_slice().to_vec();
         let mut edit = FunctionEdit::new(body);
         let mut cleanups = Vec::new();
         let mut cleanup_flag_values = None;
@@ -2197,7 +2197,7 @@ fn value_drop_variant(
         return None;
     }
     let parameter = ParameterId::from_index(index);
-    let variant_ty = body.parameters()[parameter.as_index()].ty;
+    let variant_ty = body.parameters()[parameter].ty;
     let payload_ty = variant_indirect_payload_type(variant_ty, &env)?;
     if !is_value_drop_function(original, &env) {
         return None;
@@ -2904,7 +2904,7 @@ fn physical_call_arity(body: &Function, projection: bool) -> Option<usize> {
                 .all(|p| p.kind != ParameterKind::Return))
         .then_some(body.parameters().len());
     }
-    let (result, inputs) = body.parameters().split_last()?;
+    let (result, inputs) = body.parameters().as_slice().split_last()?;
     if result.kind != ParameterKind::Return
         || inputs
             .iter()

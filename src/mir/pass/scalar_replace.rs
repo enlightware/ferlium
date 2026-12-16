@@ -1068,10 +1068,10 @@ fn uninitialized_payload_reads(
             .all(|bit| !payload[bit] || state[bit / 64] & (1 << (bit % 64)) != 0)
     };
     let block_count = func.blocks().count();
-    let mut predecessors = vec![Vec::new(); block_count];
+    let mut predecessors = func.block_table(Vec::new());
     for block in func.blocks() {
         for successor in func.block(block).terminator().successors() {
-            predecessors[successor.as_index()].push(block);
+            predecessors[successor].push(block);
         }
     }
     let operations = |block| {
@@ -1118,7 +1118,7 @@ fn uninitialized_payload_reads(
             let mut state = if block == entry {
                 vec![0; words]
             } else {
-                meet(&predecessors[block.as_index()], &outputs, words)
+                meet(&predecessors[block], &outputs, words)
             };
             transfer(&mut state, block, None);
             if state != outputs[block.as_index()] {
@@ -1132,7 +1132,7 @@ fn uninitialized_payload_reads(
         let mut state = if block == entry {
             vec![0; words]
         } else {
-            meet(&predecessors[block.as_index()], &outputs, words)
+            meet(&predecessors[block], &outputs, words)
         };
         transfer(&mut state, block, Some(&mut rejected));
     }
@@ -1235,7 +1235,7 @@ fn uninitialized_payload_reads(
     while changed {
         changed = false;
         for block in func.blocks() {
-            let mut state = union(&predecessors[block.as_index()], &outputs);
+            let mut state = union(&predecessors[block], &outputs);
             may_transfer(&mut state, block, None);
             if state != outputs[block.as_index()] {
                 outputs[block.as_index()] = state;
@@ -1244,7 +1244,7 @@ fn uninitialized_payload_reads(
         }
     }
     for block in func.blocks() {
-        let mut state = union(&predecessors[block.as_index()], &outputs);
+        let mut state = union(&predecessors[block], &outputs);
         may_transfer(&mut state, block, Some(&mut rejected));
     }
     rejected

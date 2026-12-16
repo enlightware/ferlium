@@ -41,7 +41,7 @@ use crate::{
         self, BlockId, Function, Operation, OperationKind, edit::FunctionEdit, role::ValueRoles,
         terminator::TerminatorKind, value::ValueId,
     },
-    module::id::Id,
+    module::id::{Id, IdVec},
 };
 
 /// The markers known to equal the current allocation frontier, ordered by index.
@@ -124,7 +124,7 @@ pub(crate) fn remove_redundant_stack_markers(func: &Function) -> Option<Function
     let mut substitution: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut dead = FxHashMap::<BlockId, FxHashSet<OperationIndex>>::default();
     for block in func.blocks() {
-        let Some(state) = entry_states[block.as_index()].as_ref() else {
+        let Some(state) = entry_states[block].as_ref() else {
             continue;
         };
         let mut state = state.clone();
@@ -211,7 +211,7 @@ pub(crate) fn no_op_stack_markers(
 
     let entry_states = analyze(func, &changes_frontier, &terminator_changes_frontier);
     for block in func.blocks() {
-        let Some(mut state) = entry_states[block.as_index()].clone() else {
+        let Some(mut state) = entry_states[block].clone() else {
             continue;
         };
         let basic_block = func.block(block);
@@ -258,9 +258,9 @@ fn analyze(
     func: &Function,
     changes_frontier: &impl Fn(&Operation) -> bool,
     terminator_changes_frontier: &impl Fn(&TerminatorKind) -> bool,
-) -> Vec<Option<Frontier>> {
-    let mut entry_states = vec![None; func.blocks().count()];
-    entry_states[func.entry().as_index()] = Some(Frontier::default());
+) -> IdVec<BlockId, Option<Frontier>> {
+    let mut entry_states = func.block_table(None);
+    entry_states[func.entry()] = Some(Frontier::default());
     let mut pending = VecDeque::from([func.entry()]);
     let mut queued = vec![false; entry_states.len()];
     queued[func.entry().as_index()] = true;
@@ -269,7 +269,7 @@ fn analyze(
     // Revisit just the successors of a changed block rather than sweeping the whole function.
     while let Some(block) = pending.pop_front() {
         queued[block.as_index()] = false;
-        let mut state = entry_states[block.as_index()]
+        let mut state = entry_states[block]
             .clone()
             .expect("only reached blocks enter the frontier worklist");
         let basic_block = func.block(block);
@@ -283,7 +283,7 @@ fn analyze(
             state.clear();
         }
         for successor in basic_block.terminator().successors() {
-            let slot = &mut entry_states[successor.as_index()];
+            let slot = &mut entry_states[successor];
             let updated = slot
                 .as_ref()
                 .map_or_else(|| state.clone(), |existing| intersect(existing, &state));
@@ -363,15 +363,18 @@ fn step_allocation(operation: &Operation, allocation: ValueId, state: &mut Alloc
 
 /// The allocation's state on entry to every block, as a must-analysis: live only if live on every
 /// path. `None` for a block no path reaches.
-fn allocation_states(func: &Function, allocation: ValueId) -> Vec<Option<AllocationState>> {
-    let mut inputs = vec![None; func.blocks().count()];
-    inputs[func.entry().as_index()] = Some(AllocationState::default());
+fn allocation_states(
+    func: &Function,
+    allocation: ValueId,
+) -> IdVec<BlockId, Option<AllocationState>> {
+    let mut inputs = func.block_table(None);
+    inputs[func.entry()] = Some(AllocationState::default());
     let mut pending = VecDeque::from([func.entry()]);
     let mut queued = vec![false; inputs.len()];
     queued[func.entry().as_index()] = true;
     while let Some(block) = pending.pop_front() {
         queued[block.as_index()] = false;
-        let mut state = inputs[block.as_index()].clone().unwrap();
+        let mut state = inputs[block].clone().unwrap();
         let basic = func.block(block);
         for operation in basic.operations() {
             step_allocation(operation, allocation, &mut state);
@@ -383,7 +386,7 @@ fn allocation_states(func: &Function, allocation: ValueId) -> Vec<Option<Allocat
             state = AllocationState::default();
         }
         for successor in basic.terminator().successors() {
-            let slot = &mut inputs[successor.as_index()];
+            let slot = &mut inputs[successor];
             let updated = slot.as_ref().map_or_else(
                 || state.clone(),
                 |existing| AllocationState {
@@ -416,7 +419,7 @@ pub(crate) fn restores_preserving_alloca(
     let inputs = allocation_states(func, allocation);
     let mut preserving = FxHashSet::default();
     for block in func.blocks() {
-        let Some(mut state) = inputs[block.as_index()].clone() else {
+        let Some(mut state) = inputs[block].clone() else {
             continue;
         };
         for (index, operation) in func.block(block).operations().iter().enumerate() {
@@ -439,7 +442,7 @@ pub(crate) fn restores_preserving_alloca(
 /// Whether a local allocation is live after the operations of `block`, on every path reaching it:
 /// allocated, and not popped since by a restore to a marker saved before it.
 pub(crate) fn alloca_live_after(func: &Function, allocation: ValueId, block: BlockId) -> bool {
-    let Some(mut state) = allocation_states(func, allocation)[block.as_index()].clone() else {
+    let Some(mut state) = allocation_states(func, allocation)[block].clone() else {
         return false;
     };
     for operation in func.block(block).operations() {

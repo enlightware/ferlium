@@ -284,6 +284,7 @@ mod tests {
     use crate::{
         Location,
         mir::{BasicBlock, Value, terminator::Terminator, value::ConstantId},
+        module::id::IdVec,
         types::r#type::CallResultConvention,
     };
 
@@ -292,8 +293,8 @@ mod tests {
             "control_flow".into(),
             CallResultConvention::Value,
             None,
-            Vec::new(),
-            Vec::new(),
+            IdVec::new(),
+            IdVec::new(),
             terminators
                 .into_iter()
                 .map(|terminator| BasicBlock::new(Vec::new(), terminator))

@@ -61,9 +61,13 @@ use crate::{
         reify::{Reification, reify},
         role::{MirType, ValueRole, ValueRoles},
         terminator::{Terminator, TerminatorKind},
+        value::ConstantId,
         value::{Constant, StaticEvidence},
     },
-    module::{FunctionId, ModuleEnv, ModuleId, id::Id},
+    module::{
+        FunctionId, ModuleEnv, ModuleId,
+        id::{Id, IdVec},
+    },
     std::{
         array::{array_type, array_value_from_vec},
         math::Float,
@@ -1162,7 +1166,7 @@ fn fact_for_call_rewrite(
     rewrite: &CallRewrite,
     state: &State,
     analysis: &Analysis,
-    constants: &[Constant],
+    constants: &IdVec<ConstantId, Constant>,
 ) -> Fact {
     match rewrite {
         CallRewrite::Reification(reification) => fact_for_reification(reification),

@@ -15,7 +15,10 @@ use crate::{
     define_id_type,
     format::FormatWith,
     hir::value::LiteralValue,
-    module::{FunctionId, ModuleEnv, QualifiedNameEnv, SubscriptId, TraitDictionaryId, id::Id},
+    module::{
+        FunctionId, ModuleEnv, QualifiedNameEnv, SubscriptId, TraitDictionaryId,
+        id::{Id, IdVec},
+    },
     std::math::Float,
     types::{
         r#type::Type, type_like::TypeLike, type_mapper::TypeMapper,
@@ -264,30 +267,30 @@ pub(crate) fn same_literal_representation(left: &LiteralValue, right: &LiteralVa
 /// whenever the entries are changed in place.
 #[derive(Default)]
 pub(crate) struct ConstantPool {
-    constants: Vec<Constant>,
+    constants: IdVec<ConstantId, Constant>,
     /// The ids of the constants, by the hash of each.
     index: Option<FxHashMap<u64, SmallVec<[ConstantId; 1]>>>,
 }
 
 impl ConstantPool {
-    pub(crate) fn new(constants: Vec<Constant>) -> Self {
+    pub(crate) fn new(constants: IdVec<ConstantId, Constant>) -> Self {
         Self {
             constants,
             index: None,
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[Constant] {
+    pub(crate) fn table(&self) -> &IdVec<ConstantId, Constant> {
         &self.constants
     }
 
     /// The constants, for changing them in place.
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [Constant] {
+    pub(crate) fn table_mut(&mut self) -> &mut IdVec<ConstantId, Constant> {
         self.index = None;
         &mut self.constants
     }
 
-    pub(crate) fn into_vec(self) -> Vec<Constant> {
+    pub(crate) fn into_table(self) -> IdVec<ConstantId, Constant> {
         self.constants
     }
 
@@ -301,22 +304,18 @@ impl ConstantPool {
         let constants = &self.constants;
         let index = self.index.get_or_insert_with(|| {
             let mut index = FxHashMap::<u64, SmallVec<_>>::default();
-            for (position, constant) in constants.iter().enumerate() {
+            for (id, constant) in constants.iter_enumerated() {
                 let hash = FxBuildHasher.hash_one(constant);
-                index
-                    .entry(hash)
-                    .or_default()
-                    .push(ConstantId::from_index(position));
+                index.entry(hash).or_default().push(id);
             }
             index
         });
         let ids = index.entry(hash).or_default();
-        if let Some(&id) = ids.iter().find(|id| constants[id.as_index()] == constant) {
+        if let Some(&id) = ids.iter().find(|id| constants[**id] == constant) {
             return id;
         }
-        let id = ConstantId::from_index(constants.len());
+        let id = self.constants.push(constant);
         ids.push(id);
-        self.constants.push(constant);
         id
     }
 }

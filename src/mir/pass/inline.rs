@@ -839,7 +839,7 @@ fn bind_arguments(
     // Each operand to convert, whether it is a value, and the type of what it passes.
     let mut conversions = (0..ty.fn_ty.args.len())
         .filter_map(|offset| {
-            let parameter = &body.parameters()[visible_start + offset - 1];
+            let parameter = &body.parameters().as_slice()[visible_start + offset - 1];
             if !matches!(
                 parameter.kind,
                 ParameterKind::Value
@@ -861,7 +861,7 @@ fn bind_arguments(
     if captures != 0 {
         let roles = edit.value_roles();
         for index in visible_start - captures..visible_start {
-            let parameter = &body.parameters()[index - 1];
+            let parameter = &body.parameters().as_slice()[index - 1];
             let is_value = roles
                 .get(&call.operands[index], edit.constants())
                 .is_some_and(|role| role.is_materialized());

@@ -78,7 +78,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::ValueId,
     },
-    module::{ModuleEnv, id::Id},
+    module::{
+        ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::logic::bool_type,
     types::type_properties::concrete_type_is_trivial_copy,
 };
@@ -490,7 +493,7 @@ pub(crate) fn forward_variant_branches(func: &Function) -> Option<Function> {
 /// The function-wide facts variant join planning reads.
 struct VariantFacts<'a> {
     local_allocas: &'a FxHashSet<ValueId>,
-    incoming: &'a [Vec<BlockId>],
+    incoming: &'a IdVec<BlockId, Vec<BlockId>>,
     uses: &'a FxHashMap<ValueId, VariantUses>,
     extract_uses: &'a FxHashMap<ValueId, usize>,
     tag_loads: &'a FxHashMap<ValueId, (ValueId, OperationSite)>,
@@ -638,7 +641,7 @@ fn plan_variant_join(func: &Function, join: BlockId, facts: &VariantFacts<'_>) -
 fn sink_target(
     func: &Function,
     join: BlockId,
-    incoming: &[Vec<BlockId>],
+    incoming: &IdVec<BlockId, Vec<BlockId>>,
     save: &Operation,
 ) -> Option<(BlockId, Operation)> {
     let marker = mir::Value::Register(save.result_id()?);
@@ -659,9 +662,7 @@ fn sink_target(
         }
     }
     let consumer = consumer?;
-    (incoming[consumer.as_index()]
-        .iter()
-        .all(|&from| from == join)
+    (incoming[consumer].iter().all(|&from| from == join)
         && func
             .block(join)
             .terminator()
@@ -904,11 +905,11 @@ impl Exit {
     }
 }
 
-fn incoming_predecessors(func: &Function) -> Vec<Vec<BlockId>> {
-    let mut incoming = vec![Vec::new(); func.blocks().count()];
+fn incoming_predecessors(func: &Function) -> IdVec<BlockId, Vec<BlockId>> {
+    let mut incoming = func.block_table(Vec::new());
     for predecessor in func.blocks() {
         for target in func.block(predecessor).terminator().successors() {
-            incoming[target.as_index()].push(predecessor);
+            incoming[target].push(predecessor);
         }
     }
     incoming
@@ -965,7 +966,7 @@ fn census_uses(func: &Function, uses: &mut FxHashMap<ValueId, Uses>) -> FxHashMa
 fn plan_join(
     func: &Function,
     join: BlockId,
-    incoming: &[Vec<BlockId>],
+    incoming: &IdVec<BlockId, Vec<BlockId>>,
     uses: &FxHashMap<ValueId, Uses>,
     value_uses: &FxHashMap<ValueId, usize>,
 ) -> Option<Forward> {
@@ -1079,7 +1080,7 @@ fn reaching_stores<T: Copy>(
     func: &Function,
     join: BlockId,
     stores: &[Stored<T>],
-    incoming: &[Vec<BlockId>],
+    incoming: &IdVec<BlockId, Vec<BlockId>>,
 ) -> Option<Vec<Reaching<T>>> {
     let found = reaching_sources(func, join, incoming, |block| {
         let mut block_stores = stores.iter().filter(|store| store.block == block);
@@ -1097,12 +1098,12 @@ fn reaching_stores<T: Copy>(
 fn reaching_sources<T>(
     func: &Function,
     join: BlockId,
-    incoming: &[Vec<BlockId>],
+    incoming: &IdVec<BlockId, Vec<BlockId>>,
     step: impl Fn(BlockId) -> Step<T>,
 ) -> Option<Vec<Reaching<T>>> {
     let mut found: Vec<Reaching<T>> = Vec::new();
     let mut visited: FxHashSet<BlockId> = FxHashSet::default();
-    let mut pending: Vec<(BlockId, BlockId, Vec<Operation>)> = incoming[join.as_index()]
+    let mut pending: Vec<(BlockId, BlockId, Vec<Operation>)> = incoming[join]
         .iter()
         .map(|predecessor| (*predecessor, join, Vec::new()))
         .collect();
@@ -1149,7 +1150,7 @@ fn reaching_sources<T>(
         {
             return None;
         }
-        let predecessors = &incoming[block.as_index()];
+        let predecessors = &incoming[block];
         if predecessors.is_empty() {
             return None;
         }
@@ -1192,7 +1193,7 @@ fn exit_tags(
     func: &Function,
     storage: ValueId,
     stores: &[Stored<Option<Ustr>>],
-    incoming: &[Vec<BlockId>],
+    incoming: &IdVec<BlockId, Vec<BlockId>>,
 ) -> Vec<ExitTag> {
     // Stores are listed in operation order, so the last one in a block is the one it leaves.
     let mut stored = vec![None; incoming.len()];
@@ -1219,7 +1220,7 @@ fn exit_tags(
                 Some(Some(tag)) => ExitTag::Known(tag),
                 Some(None) => ExitTag::Unknown,
                 None if block == func.entry() => ExitTag::Unknown,
-                None => incoming[block.as_index()]
+                None => incoming[block]
                     .iter()
                     .fold(ExitTag::Unreached, |tag, predecessor| {
                         tag.meet(tags[predecessor.as_index()])

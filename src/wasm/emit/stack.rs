@@ -25,7 +25,6 @@
 use crate::{
     FxHashMap, FxHashSet,
     mir::{Function, Operation, OperationKind, Value, ValueId, terminator::TerminatorKind},
-    module::id::Id,
 };
 
 use super::control_flow::distinct_targets;
@@ -76,13 +75,11 @@ pub(super) fn check_nesting(body: &Function) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut states: Vec<Option<State>> = vec![None; body.blocks().count()];
-    states[body.entry().as_index()] = Some(State::default());
+    let mut states = body.block_table(None);
+    states[body.entry()] = Some(State::default());
     let mut pending = vec![body.entry()];
     while let Some(block) = pending.pop() {
-        let mut state = states[block.as_index()]
-            .clone()
-            .expect("pending blocks are reached");
+        let mut state = states[block].clone().expect("pending blocks are reached");
         let block = body.block(block);
         for operation in block.operations() {
             transfer(&mut state, operation)?;
@@ -113,7 +110,7 @@ pub(super) fn check_nesting(body: &Function) -> Result<(), String> {
                 .collect(),
         };
         for (target, state) in successors {
-            if merge(&mut states[target.as_index()], state) {
+            if merge(&mut states[target], state) {
                 pending.push(target);
             }
         }
@@ -205,6 +202,7 @@ mod tests {
     use crate::{
         Location,
         mir::{BasicBlock, BlockId, ParameterId, terminator::Terminator, value::ConstantId},
+        module::id::{Id, IdVec},
         types::{
             effects::no_effects,
             r#type::{CallImplType, CallResultConvention, FnType, Type},
@@ -260,8 +258,8 @@ mod tests {
             "stack".into(),
             CallResultConvention::Value,
             None,
-            Vec::new(),
-            Vec::new(),
+            IdVec::new(),
+            IdVec::new(),
             blocks
                 .into_iter()
                 .map(|(operations, terminator)| BasicBlock::new(operations, terminator))

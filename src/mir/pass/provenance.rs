@@ -26,7 +26,10 @@ use crate::{
         self, Function, Operation, OperationKind, ParameterId, ParameterKind, ValueId,
         const_eval::effects_allow_const_eval, role::ValueRoles, terminator::TerminatorKind,
     },
-    module::{FunctionId, LocalFunctionId, ModuleEnv, ModuleId, id::Id},
+    module::{
+        FunctionId, LocalFunctionId, ModuleEnv, ModuleId,
+        id::{Id, IdVec},
+    },
     types::r#type::{ArgumentId, CallResultConvention},
 };
 
@@ -408,11 +411,14 @@ fn declared(id: LocalFunctionId, env: ModuleEnv<'_>) -> AddressorSummary {
 ///
 /// Hidden evidence comes first and is not an argument, and neither is `@ret`. A place in an argument
 /// that the callee owns does not outlive the call. A root landing on any of these stays unknown.
-fn argument_of(parameters: &[mir::Parameter], id: ParameterId) -> Option<ArgumentId> {
-    let index = id.as_index();
-    matches!(parameters.get(index)?.kind, ParameterKind::Place(_)).then(|| {
+fn argument_of(
+    parameters: &IdVec<ParameterId, mir::Parameter>,
+    id: ParameterId,
+) -> Option<ArgumentId> {
+    matches!(parameters.get(id)?.kind, ParameterKind::Place(_)).then(|| {
         let visible = |parameter: &&mir::Parameter| parameter.kind.is_visible();
-        ArgumentId::from_index(parameters[..index].iter().filter(visible).count())
+        let before = &parameters.as_slice()[..id.as_index()];
+        ArgumentId::from_index(before.iter().filter(visible).count())
     })
 }
 
@@ -509,7 +515,7 @@ fn is_result_slot(body: &Function, operand: &mir::Value) -> bool {
     matches!(
         operand,
         mir::Value::Parameter(id)
-            if matches!(body.parameters()[id.as_index()].kind, ParameterKind::Return)
+            if matches!(body.parameters()[*id].kind, ParameterKind::Return)
     )
 }
 
@@ -530,7 +536,7 @@ fn is_repeatable(
     // The origin of a place, `Err` if it is not known, and `Ok(None)` for what is not a place.
     let origin_of = |operand: &mir::Value| {
         if let mir::Value::Parameter(id) = operand {
-            match parameters[id.as_index()].kind {
+            match parameters[*id].kind {
                 ParameterKind::Place(_) => {}
                 ParameterKind::Value | ParameterKind::Dictionary => return Ok(None),
                 ParameterKind::Owned | ParameterKind::Return => return Err(()),

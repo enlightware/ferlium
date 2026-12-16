@@ -397,6 +397,11 @@ impl<I: Id, T> IdVec<I, T> {
         &self.data
     }
 
+    /// Exchanges the values of `a` and `b`.
+    pub fn swap(&mut self, a: I, b: I) {
+        self.data.swap(a.as_index(), b.as_index())
+    }
+
     /// The id of the first value that `predicate` accepts.
     pub fn position(&self, predicate: impl FnMut(&T) -> bool) -> Option<I> {
         self.data.iter().position(predicate).map(I::from_index)
@@ -424,6 +429,14 @@ impl<I: Id, T> IdVec<I, T> {
     pub fn iter_enumerated(&self) -> impl DoubleEndedIterator<Item = (I, &T)> {
         self.data
             .iter()
+            .enumerate()
+            .map(|(index, value)| (I::from_index(index), value))
+    }
+
+    /// The values with their ids, in order, taking them.
+    pub fn into_iter_enumerated(self) -> impl DoubleEndedIterator<Item = (I, T)> {
+        self.data
+            .into_iter()
             .enumerate()
             .map(|(index, value)| (I::from_index(index), value))
     }

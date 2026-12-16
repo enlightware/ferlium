@@ -8,7 +8,7 @@ use crate::{
     mir::{
         BlockId, Function, OperationKind, ParameterKind, Value, ValueId, terminator::TerminatorKind,
     },
-    module::id::Id,
+    module::id::{Id, IdVec},
 };
 
 use super::{control_flow::distinct_targets, operations};
@@ -38,13 +38,13 @@ impl Crossing {
             ref kind => distinct_targets(kind),
         };
         let before = reachable(body, [body.entry()], successors);
-        let mut resumes = body
-            .blocks()
-            .filter(|block| before[block.as_index()])
-            .filter_map(|block| match body.block(block).terminator().kind {
-                TerminatorKind::Yield { resume, .. } => Some(resume),
-                _ => None,
-            });
+        let mut resumes =
+            body.blocks()
+                .filter(|block| before[*block])
+                .filter_map(|block| match body.block(block).terminator().kind {
+                    TerminatorKind::Yield { resume, .. } => Some(resume),
+                    _ => None,
+                });
         // The front end rejects several reachable yields, and no pass duplicates one.
         let resume = resumes.next();
         if resumes.any(|other| Some(other) != resume) {
@@ -70,14 +70,12 @@ impl Crossing {
             ..Self::default()
         };
         let mut pending = Vec::new();
-        for block in body.blocks().filter(|block| after[block.as_index()]) {
+        for block in body.blocks().filter(|block| after[*block]) {
             let block = body.block(block);
             for operation in operations(block) {
                 if matches!(operation.kind, OperationKind::EndProject)
                     && let Value::Register(id) = operation.operands[0]
-                    && definitions
-                        .get(&id)
-                        .is_some_and(|block| before[block.as_index()])
+                    && definitions.get(&id).is_some_and(|block| before[*block])
                 {
                     crossing.projection_frames.insert(id);
                     continue;
@@ -92,15 +90,13 @@ impl Crossing {
         while let Some(value) = pending.pop() {
             match value {
                 Value::Parameter(id) => {
-                    if body.parameters()[id.as_index()].kind != ParameterKind::Return {
+                    if body.parameters()[*id].kind != ParameterKind::Return {
                         crossing.inputs[id.as_index()] = true;
                     }
                 }
                 Value::Register(id) => {
                     if !visited.insert(*id)
-                        || !definitions
-                            .get(id)
-                            .is_some_and(|block| before[block.as_index()])
+                        || !definitions.get(id).is_some_and(|block| before[*block])
                     {
                         continue;
                     }
@@ -123,19 +119,19 @@ fn reachable(
     body: &Function,
     roots: impl IntoIterator<Item = BlockId>,
     successors: impl Fn(BlockId) -> Vec<BlockId>,
-) -> Vec<bool> {
-    let mut reached = vec![false; body.blocks().count()];
+) -> IdVec<BlockId, bool> {
+    let mut reached = body.block_table(false);
     let mut stack = Vec::new();
     for root in roots {
-        if !reached[root.as_index()] {
-            reached[root.as_index()] = true;
+        if !reached[root] {
+            reached[root] = true;
             stack.push(root);
         }
     }
     while let Some(block) = stack.pop() {
         for target in successors(block) {
-            if !reached[target.as_index()] {
-                reached[target.as_index()] = true;
+            if !reached[target] {
+                reached[target] = true;
                 stack.push(target);
             }
         }

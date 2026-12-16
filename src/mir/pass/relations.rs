@@ -1544,11 +1544,11 @@ const MAX_ROUNDS: usize = 64;
 fn run(context: &Context<'_>, dominance: Option<&Dominance>, mut interner: Interner) -> Run {
     let func = context.func;
     let block_count = func.blocks().count();
-    let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
+    let mut predecessors = func.block_table(Vec::new());
     let mut successor_lists: Vec<Vec<usize>> = vec![Vec::new(); block_count];
     for block in func.blocks() {
         for successor in func.block(block).terminator().successors() {
-            predecessors[successor.as_index()].push(block);
+            predecessors[successor].push(block);
             successor_lists[block.as_index()].push(successor.as_index());
         }
     }
@@ -1556,12 +1556,12 @@ fn run(context: &Context<'_>, dominance: Option<&Dominance>, mut interner: Inter
     // Forward dataflow converges fastest when definitions are visited before their uses and loop
     // back edges last. Block ids are only construction order after edits, so derive reverse
     // postorder from the actual CFG and use it as worklist priority.
-    let mut reverse_postorder = vec![usize::MAX; block_count];
+    let mut reverse_postorder = func.block_table(usize::MAX);
     for (index, block) in graph::reverse_postorder(&successor_lists, func.entry().as_index())
         .into_iter()
         .enumerate()
     {
-        reverse_postorder[block] = index;
+        reverse_postorder[BlockId::from_index(block)] = index;
     }
 
     let mut entry_states: FxHashMap<BlockId, State> = FxHashMap::default();
@@ -1570,19 +1570,19 @@ fn run(context: &Context<'_>, dominance: Option<&Dominance>, mut interner: Inter
     // A worklist rather than a sweep over every block each round: a block's entry can only have
     // moved if a predecessor's exit did, so sweeping recomputes states that cannot have changed and
     // clones each of them to do it.
-    let mut queued = vec![false; block_count];
+    let mut queued = func.block_table(false);
     let mut worklist = BinaryHeap::new();
     worklist.push(Reverse((
-        reverse_postorder[func.entry().as_index()],
+        reverse_postorder[func.entry()],
         func.entry().as_index(),
     )));
-    queued[func.entry().as_index()] = true;
+    queued[func.entry()] = true;
     let mut steps = 0usize;
     let budget = MAX_ROUNDS * block_count.max(1);
 
     while let Some(Reverse((_, block))) = worklist.pop() {
         let block_id = BlockId::from_index(block);
-        queued[block_id.as_index()] = false;
+        queued[block_id] = false;
         steps += 1;
         if steps > budget {
             return Run {
@@ -1598,7 +1598,7 @@ fn run(context: &Context<'_>, dominance: Option<&Dominance>, mut interner: Inter
             State::default()
         } else {
             let mut joined: Option<State> = None;
-            for predecessor in &predecessors[block_id.as_index()] {
+            for predecessor in &predecessors[block_id] {
                 let Some(exit) = exit_states.get(predecessor) else {
                     continue;
                 };
@@ -1649,10 +1649,10 @@ fn run(context: &Context<'_>, dominance: Option<&Dominance>, mut interner: Inter
         }
         exit_states.insert(block_id, state);
         for successor in block.terminator().successors() {
-            if !queued[successor.as_index()] {
-                queued[successor.as_index()] = true;
+            if !queued[successor] {
+                queued[successor] = true;
                 worklist.push(Reverse((
-                    reverse_postorder[successor.as_index()],
+                    reverse_postorder[successor],
                     successor.as_index(),
                 )));
             }

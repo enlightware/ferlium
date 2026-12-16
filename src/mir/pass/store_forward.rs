@@ -363,7 +363,7 @@ impl Census<'_> {
         match place {
             mir::Value::Parameter(id) => {
                 matches!(
-                    func.parameters()[id.as_index()].kind,
+                    func.parameters()[*id].kind,
                     ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
                 )
             }

@@ -144,7 +144,7 @@ impl Sources<'_> {
         let defined_before = |register: &ValueId| self.defined_before(*register);
         match holder {
             Holder::Place(mir::Value::Parameter(parameter)) => {
-                let parameter = &self.func.parameters()[parameter.as_index()];
+                let parameter = &self.func.parameters()[*parameter];
                 parameter.ty == int_type()
                     && matches!(
                         parameter.kind,
@@ -163,7 +163,7 @@ impl Sources<'_> {
                     })
             }
             Holder::Value(mir::Value::Parameter(parameter)) => {
-                self.func.parameters()[parameter.as_index()].ty == int_type()
+                self.func.parameters()[*parameter].ty == int_type()
             }
             Holder::Place(_) | Holder::Value(_) => false,
         }

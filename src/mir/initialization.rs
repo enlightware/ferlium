@@ -10,11 +10,14 @@ use std::collections::VecDeque;
 use crate::{
     FxHashMap, define_id_type,
     mir::{
-        Function, Operation, OperationKind, ParameterId, ParameterKind, Value, ValueId,
+        BlockId, Function, Operation, OperationKind, ParameterId, ParameterKind, Value, ValueId,
         role::{MirType, ValueRole, ValueRoles},
         terminator::TerminatorKind,
     },
-    module::{ModuleEnv, ProjectionIndex, id::Id},
+    module::{
+        ModuleEnv, ProjectionIndex,
+        id::{Id, IdVec},
+    },
     std::value::{product_member_types, structural_variant},
     types::r#type::{Type, TypeKind},
 };
@@ -604,7 +607,7 @@ impl Places {
         }
     }
 
-    pub fn analyze(&self, body: &Function) -> Vec<Option<Vec<InitState>>> {
+    pub fn analyze(&self, body: &Function) -> IdVec<BlockId, Option<Vec<InitState>>> {
         self.analyze_with(body, |state, op, success| self.transfer(state, op, success))
     }
 
@@ -613,16 +616,15 @@ impl Places {
         &self,
         body: &Function,
         transfer: impl Fn(&mut [InitState], &Operation, bool),
-    ) -> Vec<Option<Vec<InitState>>> {
-        let mut entries = vec![None; body.blocks().count()];
-        entries[body.entry().as_index()] =
-            Some(self.nodes.iter().map(|n| n.initial).collect::<Vec<_>>());
+    ) -> IdVec<BlockId, Option<Vec<InitState>>> {
+        let mut entries = body.block_table(None);
+        entries[body.entry()] = Some(self.nodes.iter().map(|n| n.initial).collect::<Vec<_>>());
         let mut pending = VecDeque::from([body.entry()]);
         let mut queued = vec![false; entries.len()];
         queued[body.entry().as_index()] = true;
         while let Some(id) = pending.pop_front() {
             queued[id.as_index()] = false;
-            let mut state = entries[id.as_index()].clone().unwrap();
+            let mut state = entries[id].clone().unwrap();
             let block = body.block(id);
             for op in block.operations() {
                 transfer(&mut state, op, true);
@@ -672,7 +674,7 @@ impl Places {
                 _ => vec![],
             };
             for (target, state) in edges {
-                let old = &mut entries[target.as_index()];
+                let old = &mut entries[target];
                 let changed = if let Some(old) = old {
                     let mut changed = false;
                     for (old, value) in old.iter_mut().zip(&state) {

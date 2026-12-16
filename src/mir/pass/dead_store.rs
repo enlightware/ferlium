@@ -61,23 +61,22 @@ pub(crate) fn remove_overwritten_trivial_copy_stores(
         .filter_map(Operation::result_id)
         .collect::<FxHashSet<_>>();
 
-    let block_count = func.blocks().count();
-    let mut predecessors = vec![Vec::new(); block_count];
+    let mut predecessors = func.block_table(Vec::new());
     for block in func.blocks() {
         for successor in func.block(block).terminator().successors() {
-            predecessors[successor.as_index()].push(block);
+            predecessors[successor].push(block);
         }
     }
 
     // `live_in[b]` is the set of candidate roots whose incoming contents may be read before an
     // overwrite on a path starting at b.  A worklist makes loops linear in the number of newly-live
     // root/block pairs rather than repeatedly sweeping the complete CFG.
-    let mut live_in = vec![FxHashSet::default(); block_count];
+    let mut live_in = func.block_table(FxHashSet::default());
     let mut pending: Vec<BlockId> = func.blocks().collect();
     while let Some(block) = pending.pop() {
         let mut live = FxHashSet::default();
         for successor in func.block(block).terminator().successors() {
-            live.extend(live_in[successor.as_index()].iter().copied());
+            live.extend(live_in[successor].iter().copied());
         }
         transfer_block(
             func,
@@ -87,18 +86,18 @@ pub(crate) fn remove_overwritten_trivial_copy_stores(
             &mut live,
             None,
         );
-        if live == live_in[block.as_index()] {
+        if live == live_in[block] {
             continue;
         }
-        live_in[block.as_index()] = live;
-        pending.extend(predecessors[block.as_index()].iter().copied());
+        live_in[block] = live;
+        pending.extend(predecessors[block].iter().copied());
     }
 
     let mut removed = FxHashMap::<BlockId, FxHashSet<OperationIndex>>::default();
     for block in func.blocks() {
         let mut live = FxHashSet::default();
         for successor in func.block(block).terminator().successors() {
-            live.extend(live_in[successor.as_index()].iter().copied());
+            live.extend(live_in[successor].iter().copied());
         }
         transfer_block(
             func,

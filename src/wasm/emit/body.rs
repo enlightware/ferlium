@@ -34,7 +34,10 @@ use crate::{
         terminator::TerminatorKind,
         value::ConstantId,
     },
-    module::{FunctionId, ModuleEnv, TraitId, id::Id},
+    module::{
+        FunctionId, ModuleEnv, TraitId,
+        id::{Id, IdVec},
+    },
     std::{
         STD_MODULE_ID,
         logic::bool_type,
@@ -322,7 +325,7 @@ pub(super) struct Body<'a, 's> {
     expressions: ExpressionPlan,
     no_op_stack_markers: FxHashSet<ValueId>,
     /// The blocks emitted so far, indexed by block.
-    emitted: Vec<bool>,
+    emitted: IdVec<BlockId, bool>,
     /// `raw_float_to_float` calls only reachable once their operand has been checked finite.
     checked_float_conversions: FxHashSet<ExpressionSource>,
     /// The local an unchecked `raw_float_to_float` holds its operand in, for its fallback.
@@ -453,7 +456,7 @@ impl<'a, 's> Body<'a, 's> {
             analysis,
             expressions,
             no_op_stack_markers,
-            emitted: vec![false; body.blocks().count()],
+            emitted: body.block_table(false),
             code: Code::new(WasmFunction::new([])),
             source_map,
             sources: Vec::new(),
@@ -2680,7 +2683,7 @@ impl<'a, 's> Body<'a, 's> {
     }
 
     fn parameter_local(&self, id: ParameterId) -> WasmLocalId {
-        if self.body.parameters()[id.as_index()].kind == ParameterKind::Return {
+        if self.body.parameters()[id].kind == ParameterKind::Return {
             self.input_local(self.signature.parameters.len())
         } else {
             self.input_local(id.as_index())
@@ -2894,8 +2897,8 @@ impl<'a, 's> Body<'a, 's> {
             .get(value, self.body.constants())
             .ok_or("missing operand role")?;
         let storage_parameter = matches!(value, Value::Parameter(id)
-            if self.body.parameters()[id.as_index()].kind == ParameterKind::Dictionary
-                && self.body.parameters()[id.as_index()].ty == bool_type());
+            if self.body.parameters()[*id].kind == ParameterKind::Dictionary
+                && self.body.parameters()[*id].ty == bool_type());
         if matches!(&*role, ValueRole::VariantPayloadStorage) || storage_parameter {
             let ty = ScalarType::native(NativeScalar::Bool);
             self.value(value)?;
@@ -2992,20 +2995,21 @@ impl<'a, 's> Body<'a, 's> {
                 self.i(I::I64Const(0));
                 self.i(I::I64Store(memarg_at(2, offset)));
             }
-            for (index, constant) in self.body.constants().iter().enumerate() {
-                let value = Value::Constant(ConstantId::from_index(index));
+            for (id, constant) in self.body.constants().iter_enumerated() {
+                let value = Value::Constant(id);
                 if self.storage.contains_key(&value) {
                     self.initialize_literal(&value, constant.ty, &constant.representation, 0)?;
                 }
             }
             for (index, transport) in self.signature.parameters.iter().enumerate() {
-                let value = Value::Parameter(ParameterId::from_index(index));
+                let id = ParameterId::from_index(index);
+                let value = Value::Parameter(id);
                 if matches!(transport, ParameterTransport::Direct(_))
                     && matches!(self.storage.get(&value), Some(Storage::Stack(_)))
                 {
                     let offset = self.address_base(&value)?;
                     self.i(I::LocalGet(self.input_local(index).as_u32()));
-                    ScalarType::in_env(self.body.parameters()[index].ty, &self.env)?
+                    ScalarType::in_env(self.body.parameters()[id].ty, &self.env)?
                         .store_at(&mut self.code, offset);
                 }
             }
@@ -3058,7 +3062,7 @@ impl<'a, 's> Body<'a, 's> {
         }
         debug_assert!(
             self.expressions
-                .is_fully_emitted(|block| self.emitted[block.as_index()]),
+                .is_fully_emitted(|block| self.emitted[block]),
             "every stackified scalar expression and place is consumed"
         );
         debug_assert!(self.sources.is_empty(), "every source region is closed");
@@ -3328,7 +3332,7 @@ impl<'a, 's> Body<'a, 's> {
     }
 
     fn emit_operations(&mut self, block_id: BlockId) -> Result<(), String> {
-        self.emitted[block_id.as_index()] = true;
+        self.emitted[block_id] = true;
         let operations = self.body.block(block_id).operations();
         let mut index = 0;
         while index < operations.len() {

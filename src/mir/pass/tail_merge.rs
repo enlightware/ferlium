@@ -367,11 +367,11 @@ fn equivalent_region(
 /// How many source failures are in flight in each block, by block index. Normal and error flow
 /// never join, so every reachable block has exactly one depth: an `invoke`'s error edge adds one.
 fn failure_depths(function: &Function) -> Vec<usize> {
-    let mut depths = vec![None; function.blocks().count()];
-    depths[function.entry().as_index()] = Some(0);
+    let mut depths = function.block_table(None);
+    depths[function.entry()] = Some(0);
     let mut pending = vec![function.entry()];
     while let Some(block) = pending.pop() {
-        let depth = depths[block.as_index()].expect("a pending block has its depth");
+        let depth = depths[block].expect("a pending block has its depth");
         let terminator = &function.block(block).terminator().kind;
         let error = match terminator {
             TerminatorKind::Invoke { error, .. } => Some(*error),
@@ -379,8 +379,8 @@ fn failure_depths(function: &Function) -> Vec<usize> {
         };
         for successor in terminator.successors() {
             let successor_depth = depth + usize::from(Some(successor) == error);
-            if depths[successor.as_index()].is_none() {
-                depths[successor.as_index()] = Some(successor_depth);
+            if depths[successor].is_none() {
+                depths[successor] = Some(successor_depth);
                 pending.push(successor);
             }
         }

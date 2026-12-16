@@ -43,11 +43,15 @@ use crate::{
     mir::{
         self, BasicBlock, BlockId, DebugLocation, Function, Operation, OperationResult, Parameter,
         ParameterId, ParameterKind, ValueId,
+        function::FunctionParts,
         role::ValueRoles,
         terminator::{Terminator, TerminatorKind},
         value::{Constant, ConstantId, ConstantPool},
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     types::r#type::{CallResultConvention, Type},
 };
 
@@ -62,9 +66,9 @@ pub(crate) struct FunctionEdit {
     name: Ustr,
     result_convention: CallResultConvention,
     direct_result_type: Option<Type>,
-    parameters: Vec<Parameter>,
+    parameters: IdVec<ParameterId, Parameter>,
     constants: ConstantPool,
-    blocks: Vec<EditBlock>,
+    blocks: IdVec<BlockId, EditBlock>,
     /// One past the highest result identity in use, so fresh identities never collide with an
     /// existing one — including one whose defining operation has just been removed.
     next_value_index: usize,
@@ -96,8 +100,14 @@ impl FunctionEdit {
             .max()
             .unwrap_or(0);
 
-        let (name, result_convention, direct_result_type, parameters, constants, blocks) =
-            func.into_parts();
+        let FunctionParts {
+            name,
+            result_convention,
+            direct_result_type,
+            parameters,
+            constants,
+            blocks,
+        } = func.into_parts();
         let blocks = blocks
             .into_iter()
             .map(|block| {
@@ -119,7 +129,7 @@ impl FunctionEdit {
         }
     }
 
-    pub(crate) fn parameters(&self) -> &[Parameter] {
+    pub(crate) fn parameters(&self) -> &IdVec<ParameterId, Parameter> {
         &self.parameters
     }
 
@@ -132,8 +142,8 @@ impl FunctionEdit {
     /// The parameters, for a pass that rewrites their types. Their count and kinds are the
     /// function's calling convention; changing those goes through [`Self::remove_parameters`],
     /// which renumbers the operands that name them.
-    pub(crate) fn parameters_mut(&mut self) -> &mut [Parameter] {
-        &mut self.parameters
+    pub(crate) fn parameters_mut(&mut self) -> impl Iterator<Item = &mut Parameter> {
+        self.parameters.iter_mut()
     }
 
     /// Removes the parameters `remove` selects, renumbering every remaining `Parameter` operand.
@@ -146,21 +156,16 @@ impl FunctionEdit {
     /// Panics if a removed parameter is still named by an operand, which is what makes "this
     /// parameter is dead" a checked claim rather than the caller's assertion.
     pub(crate) fn remove_parameters(&mut self, mut remove: impl FnMut(&Parameter) -> bool) {
-        let mut renumbered: Vec<Option<ParameterId>> = Vec::with_capacity(self.parameters.len());
-        let mut retained = Vec::with_capacity(self.parameters.len());
+        let mut renumbered = IdVec::<ParameterId, Option<ParameterId>>::new();
+        let mut retained = IdVec::new();
         for parameter in mem::take(&mut self.parameters) {
-            if remove(&parameter) {
-                renumbered.push(None);
-            } else {
-                renumbered.push(Some(ParameterId::from_index(retained.len())));
-                retained.push(parameter);
-            }
+            renumbered.push((!remove(&parameter)).then(|| retained.push(parameter)));
         }
         self.parameters = retained;
         let name = self.name;
         self.visit_operands_mut(|operand| {
             if let mir::Value::Parameter(id) = operand {
-                *id = renumbered[id.as_index()].unwrap_or_else(|| {
+                *id = renumbered[*id].unwrap_or_else(|| {
                     panic!(
                         "MIR function `{name}`: removed parameter @p{} is still used",
                         id.as_index()
@@ -180,7 +185,7 @@ impl FunctionEdit {
             .expect("a definition returning through a place has a result parameter");
         let parameter = mir::Value::Parameter(ParameterId::from_index(index));
         let entry = self.entry();
-        let span = self.blocks[entry.as_index()].terminator.span;
+        let span = self.blocks[entry].terminator.span;
         let mut alloca = Operation::alloca(span, ty);
         let slot = self
             .assign_new_result(&mut alloca)
@@ -190,9 +195,9 @@ impl FunctionEdit {
                 *operand = slot.clone();
             }
         });
-        self.blocks[entry.as_index()].operations.insert(0, alloca);
+        self.blocks[entry].operations.insert(0, alloca);
         self.remove_parameters(|parameter| parameter.kind == ParameterKind::Return);
-        for index in 0..self.blocks.len() {
+        for index in self.blocks.ids() {
             let terminator = &self.blocks[index].terminator;
             if !matches!(terminator.kind, TerminatorKind::Return { value: None }) {
                 continue;
@@ -219,7 +224,7 @@ impl FunctionEdit {
             return;
         };
         let parameter = mir::Value::Parameter(ParameterId::from_index(index));
-        let span = self.blocks[self.entry().as_index()].terminator.span;
+        let span = self.blocks[self.entry()].terminator.span;
         let mut alloca = Operation::alloca(span, ty);
         let slot = self.assign_new_result(&mut alloca).unwrap();
         self.visit_operands_mut(|operand| {
@@ -237,12 +242,12 @@ impl FunctionEdit {
     /// The constant pool, for a pass that rewrites the *types* of existing entries. Adding one goes
     /// through [`Self::add_constant`], which dedups; removing one is [`Self::prune_constants`],
     /// which renumbers.
-    pub(crate) fn constants_mut(&mut self) -> &mut [Constant] {
-        self.constants.as_mut_slice()
+    pub(crate) fn constants_mut(&mut self) -> impl Iterator<Item = &mut Constant> {
+        self.constants.table_mut().iter_mut()
     }
 
-    pub(crate) fn constants(&self) -> &[Constant] {
-        self.constants.as_slice()
+    pub(crate) fn constants(&self) -> &IdVec<ConstantId, Constant> {
+        self.constants.table()
     }
 
     /// The roles of the body as it currently stands; see [`ValueRoles::derive`].
@@ -250,7 +255,7 @@ impl FunctionEdit {
         ValueRoles::derive_from_parts(
             &self.parameters,
             self.result_convention,
-            self.constants.as_slice(),
+            self.constants.table(),
             self.blocks
                 .iter()
                 .map(|block| (block.operations.as_slice(), &block.terminator.kind)),
@@ -258,7 +263,7 @@ impl FunctionEdit {
     }
 
     pub(crate) fn constant(&self, id: ConstantId) -> &Constant {
-        &self.constants.as_slice()[id.as_index()]
+        &self.constants.table()[id]
     }
 
     pub(crate) fn result_convention(&self) -> CallResultConvention {
@@ -275,8 +280,8 @@ impl FunctionEdit {
             .flatten()
     }
 
-    pub(crate) fn blocks(&self) -> impl Iterator<Item = BlockId> + '_ {
-        (0..self.blocks.len()).map(BlockId::from_index)
+    pub(crate) fn blocks(&self) -> impl DoubleEndedIterator<Item = BlockId> + use<> {
+        self.blocks.ids()
     }
 
     pub(crate) fn entry(&self) -> BlockId {
@@ -285,21 +290,19 @@ impl FunctionEdit {
     }
 
     pub(crate) fn block(&self, block: BlockId) -> &EditBlock {
-        &self.blocks[block.as_index()]
+        &self.blocks[block]
     }
 
     pub(crate) fn block_mut(&mut self, block: BlockId) -> &mut EditBlock {
-        &mut self.blocks[block.as_index()]
+        &mut self.blocks[block]
     }
 
     /// Appends an empty block, terminated by `terminator`.
     pub(crate) fn add_block(&mut self, terminator: Terminator) -> BlockId {
-        let id = BlockId::from_index(self.blocks.len());
         self.blocks.push(EditBlock {
             operations: Vec::new(),
             terminator,
-        });
-        id
+        })
     }
 
     /// Allocates a result identity for an operation this pass introduces.
@@ -339,7 +342,7 @@ impl FunctionEdit {
         index: usize,
         operations: impl IntoIterator<Item = Operation>,
     ) {
-        self.blocks[block.as_index()]
+        self.blocks[block]
             .operations
             .splice(index..=index, operations);
     }
@@ -385,9 +388,9 @@ impl FunctionEdit {
                 next += 1;
             }
         }
-        let mut retained = Vec::with_capacity(next);
-        for (index, mut block) in mem::take(&mut self.blocks).into_iter().enumerate() {
-            if !reachable.contains(&BlockId::from_index(index)) {
+        let mut retained = IdVec::new();
+        for (index, mut block) in mem::take(&mut self.blocks).into_iter_enumerated() {
+            if !reachable.contains(&index) {
                 continue;
             }
             for target in successors_mut(&mut block.terminator) {
@@ -499,16 +502,16 @@ impl FunctionEdit {
             let Some(successor) = self.mergeable_successor(predecessor, &incoming) else {
                 continue;
             };
-            let operations = mem::take(&mut self.blocks[successor.as_index()].operations);
-            let span = self.blocks[successor.as_index()].terminator.span;
+            let operations = mem::take(&mut self.blocks[successor].operations);
+            let span = self.blocks[successor].terminator.span;
             // Leave the emptied block terminal. The predecessor's old edge to the successor
             // disappears, while every outgoing edge of the successor is transferred one-for-one
             // to the predecessor, so no other incoming count changes.
             let terminator = mem::replace(
-                &mut self.blocks[successor.as_index()].terminator,
+                &mut self.blocks[successor].terminator,
                 Terminator::ret(span),
             );
-            let block = &mut self.blocks[predecessor.as_index()];
+            let block = &mut self.blocks[predecessor];
             block.operations.extend(operations);
             block.terminator = terminator;
             debug_assert_eq!(incoming[successor.as_index()], 1);
@@ -551,16 +554,13 @@ impl FunctionEdit {
         }
 
         let mut renumbered = FxHashMap::default();
-        let mut retained = Vec::with_capacity(used.len());
-        for (index, constant) in mem::take(&mut self.constants)
-            .into_vec()
-            .into_iter()
-            .enumerate()
+        let mut retained = IdVec::new();
+        for (id, constant) in mem::take(&mut self.constants)
+            .into_table()
+            .into_iter_enumerated()
         {
-            let id = ConstantId::from_index(index);
             if used.contains(&id) {
-                renumbered.insert(id, ConstantId::from_index(retained.len()));
-                retained.push(constant);
+                renumbered.insert(id, retained.push(constant));
             }
         }
         self.constants = ConstantPool::new(retained);
@@ -657,7 +657,7 @@ impl FunctionEdit {
             self.result_convention,
             self.direct_result_type,
             self.parameters,
-            self.constants.into_vec(),
+            self.constants.into_table(),
             blocks,
         )
     }

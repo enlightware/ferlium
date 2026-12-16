@@ -15,7 +15,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::{Constant, ConstantId},
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::value::TypeLayoutEnv,
     types::r#type::{CallResultConvention, Type},
 };
@@ -118,9 +121,9 @@ pub struct Function {
     /// The result type when no output parameter carries it: a scalar returned as a value or
     /// an omitted zero-sized product. Physical helpers may omit this metadata.
     direct_result_type: Option<Type>,
-    parameters: Vec<Parameter>,
-    constants: Vec<Constant>,
-    blocks: Vec<BasicBlock>,
+    parameters: IdVec<ParameterId, Parameter>,
+    constants: IdVec<ConstantId, Constant>,
+    blocks: IdVec<BlockId, BasicBlock>,
 }
 
 /// One source-linked range in the textual rendering of a MIR function.
@@ -141,9 +144,9 @@ impl Function {
         name: Ustr,
         result_convention: CallResultConvention,
         direct_result_type: Option<Type>,
-        parameters: Vec<Parameter>,
-        constants: Vec<Constant>,
-        blocks: Vec<BasicBlock>,
+        parameters: IdVec<ParameterId, Parameter>,
+        constants: IdVec<ConstantId, Constant>,
+        blocks: IdVec<BlockId, BasicBlock>,
     ) -> Self {
         Self {
             name,
@@ -183,26 +186,31 @@ impl Function {
         self.direct_result_type
     }
 
-    pub fn parameters(&self) -> &[Parameter] {
+    pub fn parameters(&self) -> &IdVec<ParameterId, Parameter> {
         &self.parameters
     }
 
     pub fn constant(&self, id: ConstantId) -> &Constant {
-        &self.constants[id.as_index()]
+        &self.constants[id]
     }
 
-    pub fn constants(&self) -> &[Constant] {
+    pub fn constants(&self) -> &IdVec<ConstantId, Constant> {
         &self.constants
     }
 
     /// The canonical blocks in storage order.
     #[cfg(feature = "std-snapshot")]
     pub(crate) fn block_slice(&self) -> &[BasicBlock] {
-        &self.blocks
+        self.blocks.as_slice()
     }
 
-    pub fn blocks(&self) -> impl Iterator<Item = BlockId> + '_ {
-        (0..self.blocks.len()).map(BlockId::from_index)
+    pub fn blocks(&self) -> impl DoubleEndedIterator<Item = BlockId> + ExactSizeIterator + use<> {
+        self.blocks.ids()
+    }
+
+    /// A table with `value` for each block.
+    pub(crate) fn block_table<T: Clone>(&self, value: T) -> IdVec<BlockId, T> {
+        IdVec::from(vec![value; self.blocks.len()])
     }
 
     /// The number of non-terminating operations in this function.
@@ -222,7 +230,7 @@ impl Function {
     }
 
     pub fn block(&self, block: BlockId) -> &BasicBlock {
-        &self.blocks[block.as_index()]
+        &self.blocks[block]
     }
 
     /// Renders this function and records the spans of each non-synthesized operation and
@@ -377,25 +385,26 @@ impl Function {
     /// Decomposes the function for editing. Canonical form is restored by either the checked
     /// [`FunctionEdit::finish`](crate::mir::edit::FunctionEdit::finish) boundary or the optimizer's
     /// internal unchecked finish before final artifact verification.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Ustr,
-        CallResultConvention,
-        Option<Type>,
-        Vec<Parameter>,
-        Vec<Constant>,
-        Vec<BasicBlock>,
-    ) {
-        (
-            self.name,
-            self.result_convention,
-            self.direct_result_type,
-            self.parameters,
-            self.constants,
-            self.blocks,
-        )
+    pub(crate) fn into_parts(self) -> FunctionParts {
+        FunctionParts {
+            name: self.name,
+            result_convention: self.result_convention,
+            direct_result_type: self.direct_result_type,
+            parameters: self.parameters,
+            constants: self.constants,
+            blocks: self.blocks,
+        }
     }
+}
+
+/// The parts of a [`Function`], see [`Function::into_parts`].
+pub(crate) struct FunctionParts {
+    pub(crate) name: Ustr,
+    pub(crate) result_convention: CallResultConvention,
+    pub(crate) direct_result_type: Option<Type>,
+    pub(crate) parameters: IdVec<ParameterId, Parameter>,
+    pub(crate) constants: IdVec<ConstantId, Constant>,
+    pub(crate) blocks: IdVec<BlockId, BasicBlock>,
 }
 
 impl FormatWith<ModuleEnv<'_>> for Function {

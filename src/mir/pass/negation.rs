@@ -381,7 +381,7 @@ impl<'a> Resolver<'a> {
                 ) && self.is_boolean(value)
             }),
             mir::Value::Parameter(id) => {
-                self.func.parameters()[id.as_index()].is_value() && self.is_boolean(value)
+                self.func.parameters()[*id].is_value() && self.is_boolean(value)
             }
             _ => false,
         }

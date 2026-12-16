@@ -73,8 +73,9 @@ use crate::{
         value::StaticEvidence,
     },
     module::{
-        FunctionId, LocalFunctionId, ModuleEnv, ModuleId, id::Id, stable_generated_name_hash,
-        unique_generated_name,
+        FunctionId, LocalFunctionId, ModuleEnv, ModuleId,
+        id::{Id, IdVec},
+        stable_generated_name_hash, unique_generated_name,
     },
     std::value::{dynamic_product_member_layouts, type_has_static_layout},
     types::{
@@ -1067,8 +1068,7 @@ fn bind_callbacks(edit: &mut FunctionEdit, callbacks: &[(ParameterId, Callback)]
     for (parameter, callback) in callbacks {
         match callback {
             Callback::Function(function) => {
-                let mut alloca =
-                    Operation::alloca(span, edit.parameters()[parameter.as_index()].ty);
+                let mut alloca = Operation::alloca(span, edit.parameters()[*parameter].ty);
                 let place = edit.assign_new_result(&mut alloca).unwrap();
                 setup.push(alloca);
                 setup.push(Operation::store(
@@ -2138,7 +2138,8 @@ fn flipped_captures(
     let end = operation.call_visible_start();
     (end - captures..end)
         .filter(|&index| {
-            after.parameters()[index - 1].is_value() && !before.parameters()[index - 1].is_value()
+            after.parameters().as_slice()[index - 1].is_value()
+                && !before.parameters().as_slice()[index - 1].is_value()
         })
         .collect()
 }
@@ -2190,7 +2191,7 @@ fn repeated_callback_parameters(body: &Function, identity: FunctionId) -> FxHash
             let mir::Value::Parameter(parameter) = *callee else {
                 return None;
             };
-            let definition = &body.parameters()[parameter.as_index()];
+            let definition = &body.parameters()[parameter];
             (matches!(
                 definition.kind,
                 ParameterKind::Place(ArgConvention::Let | ArgConvention::Base)
@@ -2232,7 +2233,7 @@ fn visible_start(operation: &Operation) -> Option<usize> {
 }
 
 /// Visible positions exclude dictionary and result parameters, even after evidence narrowing.
-fn visible_parameters(parameters: &[mir::Parameter]) -> Vec<ParameterId> {
+fn visible_parameters(parameters: &IdVec<ParameterId, mir::Parameter>) -> Vec<ParameterId> {
     parameters
         .iter()
         .enumerate()
@@ -3292,12 +3293,13 @@ mod tests {
                 "empty".into(),
                 CallResultConvention::NoValue,
                 Some(ty),
-                vec![],
-                vec![],
+                IdVec::new(),
+                IdVec::new(),
                 vec![BasicBlock::new(
                     vec![],
                     Terminator::ret(Location::new_synthesized()),
-                )],
+                )]
+                .into(),
             )
         };
         let unit = body(Type::unit());
@@ -3740,7 +3742,6 @@ fn use_it(x: int) { with_zero(x) }",
         let mut edit = FunctionEdit::new(positive.clone());
         let zero = edit
             .constants_mut()
-            .iter_mut()
             .find(|constant| {
                 constant
                     .representation

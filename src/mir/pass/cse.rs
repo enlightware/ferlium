@@ -106,7 +106,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::{ConstantId, ValueId},
     },
-    module::{FunctionId, ModuleEnv, ProjectionIndex, TraitId, id::Id},
+    module::{
+        FunctionId, ModuleEnv, ProjectionIndex, TraitId,
+        id::{Id, IdVec},
+    },
     types::{
         r#trait::TraitDictionaryEntryIndex,
         r#type::{CallImplType, CallResultConvention, Type},
@@ -811,7 +814,7 @@ fn redundant_expressions(
     let entry_states = available_call_states(func, calls, origins);
     let mut replacements = Vec::new();
     for block_id in func.blocks() {
-        let Some(mut state) = entry_states[block_id.as_index()].clone() else {
+        let Some(mut state) = entry_states[block_id].clone() else {
             continue;
         };
         let block = func.block(block_id);
@@ -955,8 +958,7 @@ fn available_call_states(
     func: &Function,
     calls: &CallSteps<'_>,
     origins: &PlaceOrigins,
-) -> Vec<Option<AvailableCalls>> {
-    let block_count = func.blocks().count();
+) -> IdVec<BlockId, Option<AvailableCalls>> {
     let successors: Vec<Vec<usize>> = func
         .blocks()
         .map(|block| {
@@ -967,40 +969,42 @@ fn available_call_states(
     // Each predecessor, with whether it reaches the block through an `invoke`'s error edge, on
     // which no call result is available. Empty is deliberately more conservative than preserving
     // expressions from before the invoke.
-    let mut predecessors = vec![Vec::new(); block_count];
+    let mut predecessors = func.block_table(Vec::new());
     for block in func.blocks() {
         match &func.block(block).terminator().kind {
             TerminatorKind::Invoke { normal, error, .. } => {
-                predecessors[normal.as_index()].push((block.as_index(), false));
-                predecessors[error.as_index()].push((block.as_index(), true));
+                predecessors[*normal].push((block, false));
+                predecessors[*error].push((block, true));
             }
             terminator => {
                 for successor in terminator.successors() {
-                    predecessors[successor.as_index()].push((block.as_index(), false));
+                    predecessors[successor].push((block, false));
                 }
             }
         }
     }
-    let entry = func.entry().as_index();
-    let mut priority = vec![usize::MAX; block_count];
-    for (order, block) in reverse_postorder(&successors, entry)
+    let entry = func.entry();
+    let mut priority = func.block_table(usize::MAX);
+    for (order, block) in reverse_postorder(&successors, entry.as_index())
         .into_iter()
         .enumerate()
     {
-        priority[block] = order;
+        priority[BlockId::from_index(block)] = order;
     }
 
-    let mut entries = vec![None; block_count];
-    let mut exits: Vec<Option<AvailableCalls>> = vec![None; block_count];
-    let mut queued = vec![false; block_count];
+    let mut entries = func.block_table(None);
+    let mut exits = func.block_table(None);
+    let mut queued = func.block_table(false);
     queued[entry] = true;
-    let mut worklist = BinaryHeap::from([Reverse((priority[entry], entry))]);
+    // The heap holds block positions, as ids have no order.
+    let mut worklist = BinaryHeap::from([Reverse((priority[entry], entry.as_index()))]);
     while let Some(Reverse((_, block_index))) = worklist.pop() {
-        queued[block_index] = false;
-        let mut state = if block_index == entry {
+        let block_id = BlockId::from_index(block_index);
+        queued[block_id] = false;
+        let mut state = if block_id == entry {
             AvailableCalls::default()
         } else {
-            let mut sent = predecessors[block_index]
+            let mut sent = predecessors[block_id]
                 .iter()
                 .filter_map(|&(predecessor, error)| {
                     let exit = exits[predecessor].as_ref()?;
@@ -1015,8 +1019,7 @@ fn available_call_states(
             }
             state
         };
-        entries[block_index] = Some(state.clone());
-        let block_id = BlockId::from_index(block_index);
+        entries[block_id] = Some(state.clone());
         let block = func.block(block_id);
         for (index, operation) in block.operations().iter().enumerate() {
             transfer(
@@ -1031,14 +1034,14 @@ fn available_call_states(
             let step = calls.step(block_id, block.operations().len());
             transfer(operation, step, calls, origins, &mut state);
         }
-        if exits[block_index].as_ref() == Some(&state) {
+        if exits[block_id].as_ref() == Some(&state) {
             continue;
         }
-        exits[block_index] = Some(state);
-        for &successor in &successors[block_index] {
+        exits[block_id] = Some(state);
+        for successor in block.terminator().successors() {
             if !queued[successor] {
                 queued[successor] = true;
-                worklist.push(Reverse((priority[successor], successor)));
+                worklist.push(Reverse((priority[successor], successor.as_index())));
             }
         }
     }

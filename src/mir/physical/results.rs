@@ -19,7 +19,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::Constant,
     },
-    module::{FunctionId, LocalFunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, LocalFunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::value::product_member_types,
     types::{
         effects::{PrimitiveEffect, effect, no_effects},
@@ -70,7 +73,7 @@ pub(super) fn select(
             entries[index] = Some(body);
             continue;
         };
-        let mut parameters = body.parameters().to_vec();
+        let mut parameters = body.parameters().as_slice().to_vec();
         parameters.push(Parameter {
             ty: result_ty,
             kind: ParameterKind::Return,
@@ -168,8 +171,8 @@ pub(super) fn decode_adapter(body: &Function) -> Option<ValueAdapter<'_>> {
     let [Value::Constant(constant), Value::Parameter(output)] = store.operands.as_ref() else {
         return None;
     };
-    let result = body.constants().get(constant.as_index())?;
-    let parameter = body.parameters().get(output.as_index())?;
+    let result = body.constants().get(*constant)?;
+    let parameter = body.parameters().get(*output)?;
     if parameter.kind != ParameterKind::Return || parameter.ty != result.ty {
         return None;
     }
@@ -214,7 +217,7 @@ pub(super) fn valid_adapter(
     target: FunctionId,
     env: ModuleEnv<'_>,
 ) -> bool {
-    let Some((result, inputs)) = adapter.parameters().split_last() else {
+    let Some((result, inputs)) = adapter.parameters().as_slice().split_last() else {
         return false;
     };
     let Some(decoded) = decode_adapter(adapter) else {
@@ -229,7 +232,7 @@ pub(super) fn valid_adapter(
             .is_some_and(|ty| ty != result.ty)
         || !is_zero_sized_result(result.ty, &env)
         || !valid_result_literal(decoded.result, env)
-        || inputs != direct.parameters()
+        || inputs != direct.parameters().as_slice()
     {
         return false;
     }
@@ -237,7 +240,7 @@ pub(super) fn valid_adapter(
     // the same fallibility as the original body used to construct this adapter.
     let expected = build_adapter(
         adapter.name,
-        adapter.parameters(),
+        adapter.parameters().as_slice(),
         target,
         may_fail(direct),
         decoded.result.representation.clone(),
@@ -317,9 +320,9 @@ fn build_adapter(
         name,
         CallResultConvention::Value,
         None,
-        parameters.to_vec(),
-        vec![],
-        blocks,
+        parameters.to_vec().into(),
+        IdVec::new(),
+        blocks.into(),
     ));
     let result = Value::Parameter(ParameterId::from_index(inputs.len()));
     let value = Constant {
@@ -335,6 +338,8 @@ fn build_adapter(
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+
     use super::*;
     use crate::mir::results::{ZERO_SIZED_RESULT_DEPTH, check_result_limits};
     use crate::{
@@ -563,18 +568,24 @@ mod tests {
             ustr("direct"),
             CallResultConvention::NoValue,
             None,
-            vec![],
-            vec![],
+            IdVec::new(),
+            IdVec::new(),
             vec![BasicBlock::new(
                 vec![],
                 Terminator::ret(Location::new_synthesized()),
-            )],
+            )]
+            .into(),
         );
         assert!(valid_adapter(&adapter, &direct, target, env));
 
         let mut edit = FunctionEdit::new(adapter);
         let extra = edit.add_constant(int_type(), LiteralValue::new_native(7isize), &env);
-        edit.constants_mut().swap(0, extra.as_index());
+        // Swap the original constant, the first, with the added one, the last.
+        let mut constants = edit.constants_mut().collect::<Vec<_>>();
+        let [original, .., added] = constants.as_mut_slice() else {
+            unreachable!("the adapter has its constant and the added one");
+        };
+        mem::swap(*original, *added);
         edit.visit_operands_mut(|operand| {
             if matches!(operand, Value::Constant(_)) {
                 *operand = Value::Constant(extra);

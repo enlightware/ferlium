@@ -37,14 +37,17 @@ use crate::{
     containers::{B, b},
     format::FormatWith,
     mir::{
-        self, Function, Operation, OperationKind, OperationResult, Parameter, ParameterKind,
-        ValueId,
+        self, Function, Operation, OperationKind, OperationResult, Parameter, ParameterId,
+        ParameterKind, ValueId,
         operation::reads_argument,
         site::{OperationIndex, OperationSite},
         terminator::TerminatorKind,
         value::{Constant, ConstantId, StaticEvidence},
     },
-    module::{ModuleEnv, id::Id},
+    module::{
+        ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::math::int_type,
     types::r#type::{CallImplType, CallResultConvention, Type, TypeKind},
 };
@@ -248,7 +251,7 @@ impl ValueRoles {
 
     /// The roles a signature fixes, with no register defined yet.
     pub(crate) fn for_signature(
-        parameters: &[Parameter],
+        parameters: &IdVec<ParameterId, Parameter>,
         result_convention: CallResultConvention,
     ) -> Self {
         Self {
@@ -280,7 +283,7 @@ impl ValueRoles {
         value_id: ValueId,
         operation: &Operation,
         result: OperationResult,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
     ) {
         let role = self
             .compute(operation, result, constants)
@@ -321,9 +324,9 @@ impl ValueRoles {
 
     /// [`Self::derive`] over a function's parts, for a body that is still being edited.
     pub(crate) fn derive_from_parts<'a>(
-        parameters: &[Parameter],
+        parameters: &IdVec<ParameterId, Parameter>,
         result_convention: CallResultConvention,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
         blocks: impl Iterator<Item = (&'a [Operation], &'a TerminatorKind)>,
     ) -> Self {
         let mut roles = Self::for_signature(parameters, result_convention);
@@ -367,7 +370,7 @@ impl ValueRoles {
         &mut self,
         value_id: ValueId,
         definitions: &[Option<&Operation>],
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
         resolving: &mut Vec<ValueId>,
     ) {
         let index = value_id.as_index();
@@ -400,7 +403,7 @@ impl ValueRoles {
         &self,
         operation: &Operation,
         result: OperationResult,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
     ) -> Option<ValueRole> {
         if let OperationKind::Project { yielded, ty } = &operation.kind {
             return Some(ValueRole::OpenProjection {
@@ -420,7 +423,11 @@ impl ValueRoles {
         self.resolve_result(result, constants)
     }
 
-    fn resolve_result(&self, result: OperationResult, constants: &[Constant]) -> Option<ValueRole> {
+    fn resolve_result(
+        &self,
+        result: OperationResult,
+        constants: &IdVec<ConstantId, Constant>,
+    ) -> Option<ValueRole> {
         Some(match result {
             OperationResult::Lowered(ty) => ValueRole::Materialized(MirType::Lowered(ty)),
             OperationResult::Pointer(pointee) => {
@@ -448,7 +455,7 @@ impl ValueRoles {
     fn resolve_result_type(
         &self,
         result: OperationResult,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
     ) -> Option<MirType> {
         Some(match result {
             OperationResult::Lowered(ty) => MirType::Lowered(ty),
@@ -485,7 +492,7 @@ impl ValueRoles {
     pub(crate) fn get(
         &self,
         value: &mir::Value,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
     ) -> Option<Cow<'_, ValueRole>> {
         Some(match value {
             mir::Value::Constant(id) => Cow::Owned(ValueRole::Materialized(MirType::Lowered(
@@ -518,7 +525,7 @@ impl ValueRoles {
         &self,
         func_name: Ustr,
         value: &mir::Value,
-        constants: &[Constant],
+        constants: &IdVec<ConstantId, Constant>,
     ) -> Cow<'_, ValueRole> {
         self.get(value, constants).unwrap_or_else(|| {
             if let mir::Value::Register(id) = value
@@ -531,8 +538,8 @@ impl ValueRoles {
     }
 }
 
-fn constant_ty(constants: &[Constant], id: ConstantId) -> Type {
-    constants[id.as_index()].ty
+fn constant_ty(constants: &IdVec<ConstantId, Constant>, id: ConstantId) -> Type {
+    constants[id].ty
 }
 
 fn parameter_role(parameter: &Parameter, result_convention: CallResultConvention) -> ValueRole {
@@ -572,7 +579,7 @@ pub(crate) fn check_operand_roles(
     func_name: Ustr,
     at: &dyn fmt::Display,
     operation: &Operation,
-    constants: &[Constant],
+    constants: &IdVec<ConstantId, Constant>,
 ) {
     let operands = &operation.operands;
     let role = |index: usize| roles.expect(func_name, &operands[index], constants);
@@ -895,7 +902,7 @@ pub(crate) fn check_terminator_operand_roles(
     func_name: Ustr,
     at: &dyn fmt::Display,
     terminator: &TerminatorKind,
-    constants: &[Constant],
+    constants: &IdVec<ConstantId, Constant>,
 ) {
     match terminator {
         TerminatorKind::CondBr { condition, .. } => {

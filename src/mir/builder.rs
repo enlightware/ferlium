@@ -25,7 +25,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::{Constant, ConstantId, ConstantPool},
     },
-    module::{ModuleEnv, id::Id},
+    module::{
+        ModuleEnv,
+        id::{Id, IdVec},
+    },
     types::r#type::{CallResultConvention, Type},
 };
 
@@ -45,9 +48,9 @@ pub(crate) struct FunctionBuilder {
     name: Ustr,
     result_convention: CallResultConvention,
     direct_result_type: Option<Type>,
-    parameters: Vec<Parameter>,
+    parameters: IdVec<ParameterId, Parameter>,
     constants: ConstantPool,
-    blocks: Vec<PendingBlock>,
+    blocks: IdVec<BlockId, PendingBlock>,
     next_value_index: usize,
     /// The role of every value defined so far, maintained as operations are appended.
     ///
@@ -63,9 +66,9 @@ impl FunctionBuilder {
             name,
             result_convention,
             direct_result_type: None,
-            parameters: Vec::new(),
+            parameters: IdVec::new(),
             constants: ConstantPool::default(),
-            blocks: Vec::new(),
+            blocks: IdVec::new(),
             next_value_index: 0,
             #[cfg(any(debug_assertions, test))]
             roles: ValueRoles::default(),
@@ -84,13 +87,11 @@ impl FunctionBuilder {
     }
 
     pub(crate) fn add_parameter(&mut self, ty: Type, tag: ParameterKind) -> ParameterId {
-        let id = ParameterId::from_index(self.parameters.len());
         let parameter = Parameter { ty, kind: tag };
         #[cfg(any(debug_assertions, test))]
         self.roles
             .push_parameter(&parameter, self.result_convention);
-        self.parameters.push(parameter);
-        id
+        self.parameters.push(parameter)
     }
 
     pub(crate) fn add_constant(
@@ -107,16 +108,14 @@ impl FunctionBuilder {
     }
 
     pub(crate) fn add_block(&mut self) -> BlockId {
-        let id = BlockId::from_index(self.blocks.len());
         self.blocks.push(PendingBlock {
             operations: VecDeque::new(),
             terminator: None,
-        });
-        id
+        })
     }
 
     pub(crate) fn block_is_terminated(&self, block: BlockId) -> bool {
-        self.blocks[block.as_index()].terminator.is_some()
+        self.blocks[block].terminator.is_some()
     }
 
     /// Appends a non-terminating operation and returns its result value, if any.
@@ -144,12 +143,10 @@ impl FunctionBuilder {
             self.name,
             &self.insertion_site(block),
             &operation,
-            self.constants.as_slice(),
+            self.constants.table(),
         );
         let result = self.assign_result(&mut operation);
-        self.blocks[block.as_index()]
-            .operations
-            .push_back(operation);
+        self.blocks[block].operations.push_back(operation);
         result
     }
 
@@ -166,9 +163,7 @@ impl FunctionBuilder {
             "a prepended operation reads nothing defined before it"
         );
         let result = self.assign_result(&mut operation);
-        self.blocks[block.as_index()]
-            .operations
-            .push_front(operation);
+        self.blocks[block].operations.push_front(operation);
         result
     }
 
@@ -220,12 +215,10 @@ impl FunctionBuilder {
                 index: OperationIndex::from_index(index),
             },
             &operation,
-            self.constants.as_slice(),
+            self.constants.table(),
         );
         let result = self.assign_result(&mut operation);
-        self.blocks[block.as_index()]
-            .operations
-            .insert(index, operation);
+        self.blocks[block].operations.insert(index, operation);
         result
     }
 
@@ -245,13 +238,13 @@ impl FunctionBuilder {
             self.name,
             &self.insertion_site(block),
             &terminator.kind,
-            self.constants.as_slice(),
+            self.constants.table(),
         );
         let result = match &mut terminator.kind {
             TerminatorKind::Invoke { operation, .. } => self.assign_result(operation),
             _ => None,
         };
-        self.blocks[block.as_index()].terminator = Some(terminator);
+        self.blocks[block].terminator = Some(terminator);
         result
     }
 
@@ -261,7 +254,7 @@ impl FunctionBuilder {
     fn insertion_site(&self, block: BlockId) -> OperationSite {
         OperationSite {
             block,
-            index: OperationIndex::from_index(self.blocks[block.as_index()].operations.len()),
+            index: OperationIndex::from_index(self.blocks[block].operations.len()),
         }
     }
 
@@ -283,7 +276,7 @@ impl FunctionBuilder {
                 result_id,
                 operation,
                 result,
-                self.constants.as_slice(),
+                self.constants.table(),
             );
         }
         result_id.map(mir::Value::Register)
@@ -331,7 +324,7 @@ impl FunctionBuilder {
             self.result_convention,
             self.direct_result_type,
             self.parameters,
-            self.constants.into_vec(),
+            self.constants.into_table(),
             blocks,
         )
     }

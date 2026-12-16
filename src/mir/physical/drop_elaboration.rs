@@ -19,7 +19,10 @@ use crate::{
         },
         terminator::{Terminator, TerminatorKind},
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::{logic::bool_type, value::variant_indirect_payload_type},
     types::{
         effects::no_effects,
@@ -58,7 +61,7 @@ pub(super) fn elaborate(
         let entries = places.analyze(&body);
         let mut partial = None;
         'blocks: for block in body.blocks() {
-            let Some(mut state) = entries[block.as_index()].clone() else {
+            let Some(mut state) = entries[block].clone() else {
                 continue;
             };
             for (index, op) in body.block(block).operations().iter().enumerate() {
@@ -186,7 +189,7 @@ pub(super) fn failure_may_leave_result(body: &Function, env: ModuleEnv<'_>) -> b
     });
     let mut written = false;
     for block in failing {
-        let Some(mut state) = entries[block.as_index()].clone() else {
+        let Some(mut state) = entries[block].clone() else {
             continue;
         };
         for op in body.block(block).operations() {
@@ -245,12 +248,12 @@ fn transfer_owned_parts(places: &Places, state: &mut [InitState], op: &Operation
 fn emit_flags(
     body: Function,
     places: Places,
-    entries: Vec<Option<Vec<InitState>>>,
+    entries: IdVec<BlockId, Option<Vec<InitState>>>,
     env: ModuleEnv<'_>,
 ) -> Function {
     let mut needed = FxHashSet::default();
     for block in body.blocks() {
-        let Some(mut state) = entries[block.as_index()].clone() else {
+        let Some(mut state) = entries[block].clone() else {
             continue;
         };
         for op in body.block(block).operations() {
@@ -339,7 +342,7 @@ fn emit_flags(
         flags.insert(id, value);
     }
     for block in blocks {
-        let Some(mut state) = entries[block.as_index()].clone() else {
+        let Some(mut state) = entries[block].clone() else {
             continue;
         };
         let operations = mem::take(&mut edit.block_mut(block).operations);
@@ -720,7 +723,7 @@ mod tests {
             let body = builder.finish_unverified();
             let mut places = Places::of(&body, env);
             let entries = places.analyze(&body);
-            let mut state = entries[entry.as_index()].clone().unwrap();
+            let mut state = entries[entry].clone().unwrap();
             let parent = places.values[&parent];
             assert!(places.nodes[parent.as_index()].split);
             assert_eq!(places.status(&state, parent), Live);
@@ -810,7 +813,7 @@ mod tests {
         let places = Places::of(&body, env);
         let entries = places.analyze(&body);
         let id = places.values[&loaded];
-        let mut state = entries[repeat.as_index()].clone().unwrap();
+        let mut state = entries[repeat].clone().unwrap();
         assert_eq!(state[id.as_index()], MaybeLive);
         let load = &body.block(repeat).operations()[1];
         places.transfer(&mut state, load, false);
@@ -881,7 +884,8 @@ mod tests {
         let ty = semantic
             .get(source.get_local_function_id("dispose".into()).unwrap())
             .unwrap()
-            .parameters()[0]
+            .parameters()
+            .as_slice()[0]
             .ty;
         let env = ModuleEnv::new(source, session.raw_modules());
         let span = Location::new_synthesized();
@@ -1082,7 +1086,8 @@ mod tests {
             .unwrap()
             .get(callee.function)
             .unwrap()
-            .parameters()[0]
+            .parameters()
+            .as_slice()[0]
             .ty;
         let env = ModuleEnv::new(source, session.raw_modules());
         let span = Location::new_synthesized();
@@ -1134,7 +1139,7 @@ mod tests {
         let body = builder.finish_unverified();
         let places = Places::of(&body, env);
         let entries = places.analyze(&body);
-        let state = entries[absent.as_index()].as_ref().unwrap();
+        let state = entries[absent].as_ref().unwrap();
         assert_eq!(state[places.values[&parent].as_index()], Absent);
         assert_eq!(state[places.values[&payload].as_index()], MaybeLive);
         let body = emit_flags(body, places, entries, env);
@@ -1188,7 +1193,8 @@ mod tests {
             .unwrap()
             .get(source.get_local_function_id("dispose".into()).unwrap())
             .unwrap()
-            .parameters()[0]
+            .parameters()
+            .as_slice()[0]
             .ty;
         let env = ModuleEnv::new(source, session.raw_modules());
         let span = Location::new_synthesized();

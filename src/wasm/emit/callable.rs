@@ -559,7 +559,7 @@ impl Body<'_, '_> {
                 continue;
             }
             match &value {
-                Value::Parameter(id) if self.body.parameters()[id.as_index()].ty == expected => {
+                Value::Parameter(id) if self.body.parameters()[*id].ty == expected => {
                     return Some(value);
                 }
                 Value::Register(id) => {
@@ -905,7 +905,7 @@ impl Body<'_, '_> {
                 Some(ValueRole::VariantPayloadStorage)
             ) || matches!(self.roles.get(value, self.body.constants()).as_deref(),
                 Some(ValueRole::Materialized(MirType::Lowered(ty))) if *ty == bool_type())
-                || matches!(value, Value::Parameter(id) if self.body.parameters()[id.as_index()].ty == bool_type())
+                || matches!(value, Value::Parameter(id) if self.body.parameters()[*id].ty == bool_type())
             {
                 self.i(I::LocalGet(environment.as_u32()));
                 self.read(value)?;
