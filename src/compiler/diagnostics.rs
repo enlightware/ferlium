@@ -258,6 +258,8 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | GenericFixedByImpl { span, .. }
         | PrivateNameInPublicContract { span, .. }
         | InvalidBracesInStringFormatting { span }
+        | UnboundIndexElement { span }
+        | InvalidIndexReceiver { span, .. }
         | InvalidFieldCall { span, .. }
         | UndeclaredAssignment { span, .. }
         | InvalidVariantConstructor { span }

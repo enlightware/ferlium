@@ -44,7 +44,7 @@ enum PathPart {
 /// Only the actual std array index member guarantees that distinct non-negative indices select
 /// disjoint elements. Neither an addressor's argument values nor its result-root/repeatability
 /// metadata establishes that law. In particular, custom and indirect addressors stay opaque.
-fn array_index_members(modules: &Modules) -> [Option<FunctionId>; 2] {
+pub(super) fn array_index_members(modules: &Modules) -> [Option<FunctionId>; 2] {
     let subscript = modules
         .get(STD_MODULE_ID)
         .and_then(|module| module.module()?.get_subscript(Ustr::from("array_index")));

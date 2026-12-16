@@ -12,12 +12,12 @@ use crate::{
         CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, INVALID_FORMAT_BRACES,
         ImportKind, InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
         MutabilityMustBeContext, MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT,
-        PRIVATE_NAME_HINT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
-        WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
-        format_output_effect_mismatches, generic_fixed_by_impl_message,
-        impl_effect_restriction_message, missing_value_message, missing_variants_message,
-        output_effect_not_chosen_message, overlap_effects_hint, undeclared_assignment_message,
-        undeclared_requirement_message, wildcard_arm_message,
+        PRIVATE_NAME_HINT, UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE,
+        WhatIsNotAProductType, WhichProductTypeIsNot, applying_impl_unknown_message,
+        effect_arguments_message, format_output_effect_mismatches, generic_fixed_by_impl_message,
+        impl_effect_restriction_message, invalid_index_message, missing_value_message,
+        missing_variants_message, output_effect_not_chosen_message, overlap_effects_hint,
+        undeclared_assignment_message, undeclared_requirement_message, wildcard_arm_message,
     },
     module::id::Id,
     parser::location::SourceTable,
@@ -509,6 +509,14 @@ pub(super) fn compilation_error_to_data(
                 error_data_from_location(second_occurrence, text),
             ]
         }
+        UnboundIndexElement { span } => vec![error_data_from_location(
+            span,
+            UNBOUND_INDEX_ELEMENT.to_owned(),
+        )],
+        InvalidIndexReceiver { ty, span } => vec![error_data_from_location(
+            span,
+            invalid_index_message(ty),
+        )],
         InvalidFieldCall {
             field,
             span,

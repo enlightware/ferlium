@@ -549,6 +549,63 @@ fn mutability() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn scalar_indexing() {
+    let mut session = TestSession::new();
+    for source in [
+        "let x = 5; x[0]",
+        "let x = -5; x[0]",
+        "let x = 5; x[0]; 42",
+        "let x = [5]; x[0][0]",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(error.is_unbound_index_element(), "{source}: {error:?}");
+    }
+    // Neither access uniquely identifies the unresolved type.
+    session
+        .fail_compilation("let x = 5; (x[0], x[1])")
+        .expect_unbound_ty_var();
+    // Here the element type is known and the trait requirement failed.
+    for source in [
+        "let x = 5; x[0] + 1",
+        "let mut x = 5; x[0] = 1",
+        "let mut x = 5; x[0] += 1",
+    ] {
+        session
+            .fail_compilation(source)
+            .expect_trait_impl_not_found("Num", &["Self = [int]"]);
+    }
+    for source in [
+        "let x: int = 5; x[0]",
+        "let mut x: int = 5; x[0] = 1",
+        "fn f(x: bool) { x[0] }",
+        r#""abc"[0]"#,
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(error.is_invalid_index_receiver(), "{source}: {error:?}");
+    }
+    for source in [
+        "[1][true]",
+        "let x = 5; x[true]",
+        "let x: [int] = true; x[0]",
+        "let x: [int] = 5; x[0]",
+        "let a = [1]; let b: bool = a[0]; b",
+        "let a = []; a[true]",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(
+            !error.is_invalid_index_receiver() && !error.is_unbound_index_element(),
+            "{source}: {error:?}"
+        );
+    }
+    assert_val_eq!(session.run("let x = [5]; x[0] + 1"), int(6));
+    assert_val_eq!(
+        session.run("fn last(xs) { xs[-1] } last([[1], [2]])[0]"),
+        int(2)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn invalid_field_calls() {
     let mut session = TestSession::new();
     for source in [

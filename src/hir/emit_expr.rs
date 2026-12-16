@@ -10,12 +10,14 @@ use crate::{
     FxHashMap, FxHashSet, Location, Modules,
     ast::{PExprArena, PExprId},
     compiler::{
-        CompilationCapabilities, diagnostics::CompilationWarning, error::InternalCompilationError,
+        CompilationCapabilities,
+        diagnostics::CompilationWarning,
+        error::{CompilationErrorImpl, InternalCompilationError},
     },
     desugar::desugar_expr_with_empty_ctx,
     hir::{
-        self, Elaborated, UNodeArena,
-        borrow_checker::check_elaborated_borrows,
+        self, Elaborated, NodeKind, StaticCalleeMetadata, UNodeArena, UNodeId,
+        borrow_checker::{array_index_members, check_elaborated_borrows},
         dictionary::DictElaborationCtx,
         elaboration::{
             elaborate_generated_functions_with_private_impls, elaborate_hir_with_warnings,
@@ -588,7 +590,15 @@ fn emit_expr_unsafe_inner(
     }
     drop(mapper);
 
-    validate_safe_expr_type_scheme(&ty_scheme, expr_span)?;
+    if let Err(error) = validate_safe_expr_type_scheme(&ty_scheme, expr_span) {
+        if let CompilationErrorImpl::UnboundTypeVar { ty_var, .. } = &*error
+            && let Some(span) =
+                unresolved_index_span(expr_arena, node_id, Type::variable(*ty_var), others)
+        {
+            return Err(internal_compilation_error!(UnboundIndexElement { span }));
+        }
+        return Err(error);
+    }
 
     // Do borrow checking and dictionary elaboration.
     let dicts = ty_scheme.extra_parameters(ModuleEnv::new(module, others));
@@ -747,6 +757,37 @@ fn emit_expr_with_options(
         locals,
         evidence_bindings,
     })
+}
+
+/// The HIR and the expression scheme now use the same normalized variables.
+/// Only point at a unique access whose entire element type is unresolved.
+/// A variable inside a record or a function may have an unrelated origin.
+fn unresolved_index_span(
+    arena: &UNodeArena,
+    root: UNodeId,
+    unresolved: Type,
+    modules: &Modules,
+) -> Option<Location> {
+    let members = array_index_members(modules);
+    let mut pending = vec![root];
+    let mut found = None;
+    while let Some(id) = pending.pop() {
+        let node = &arena[id];
+        if node.ty == unresolved
+            && let NodeKind::StaticApply(call) = &node.kind
+            && call
+                .function
+                .functions()
+                .any(|id| members.contains(&Some(id)))
+        {
+            if found.is_some_and(|span| span != node.span) {
+                return None;
+            }
+            found = Some(node.span);
+        }
+        pending.extend(node.kind.child_node_ids());
+    }
+    found
 }
 
 fn validate_safe_expr_type_scheme(

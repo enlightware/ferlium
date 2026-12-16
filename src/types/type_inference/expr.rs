@@ -185,6 +185,13 @@ pub(crate) struct GroupReference {
     pub(crate) span: Location,
 }
 
+/// The receiver and full expression of a built-in array access.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexAccess {
+    pub receiver_span: Location,
+    pub span: Location,
+}
+
 /// A field used as the callee of a call. Its lookup can fail either while
 /// inferring the access chain or later when solving projection constraints.
 #[derive(Debug, Clone)]
@@ -269,6 +276,7 @@ impl FieldCall {
 pub struct TypeInference {
     pub(crate) pattern_names: PatternNames,
     pub(crate) variant_matches: Vec<VariantMatch>,
+    pub(super) indices: Vec<IndexAccess>,
     pub(super) field_calls: Vec<FieldCall>,
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
     pub(super) given_constraints: Vec<PubTypeConstraint>,
@@ -2915,12 +2923,12 @@ impl TypeInference {
             return Ok((node, MutType::constant()));
         }
 
-        self.add_sub_type_constraint(
-            env.ir_arena[array_node_id].ty,
-            array_span,
-            array_ty,
-            array_span,
-        );
+        let receiver = env.ir_arena[array_node_id].ty;
+        self.indices.push(IndexAccess {
+            receiver_span: array_span,
+            span: expr_span,
+        });
+        self.add_sub_type_constraint(receiver, array_span, array_ty, array_span);
         let index_node_id = self.check_expr(
             env,
             index,

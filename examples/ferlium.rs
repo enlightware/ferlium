@@ -10,7 +10,8 @@ use std::{env, fs};
 use ariadne::{Label, Source};
 use ferlium::compiler::error::{
     CALLABLE_ARGUMENT_HINT, CompilationError, CompilationErrorImpl, LocatedError,
-    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat, undeclared_assignment_message,
+    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat, UNBOUND_INDEX_ELEMENT, invalid_index_message,
+    undeclared_assignment_message,
 };
 use ferlium::format::FormatWith;
 use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
@@ -151,6 +152,8 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
                 .eprint(&mut cache)
                 .unwrap();
         }
+        UnboundIndexElement { span } => report_at(*span, UNBOUND_INDEX_ELEMENT.to_owned()),
+        InvalidIndexReceiver { ty, span } => report_at(*span, invalid_index_message(ty)),
         InvalidFieldCall { field, span, kind } => report_at(*span, kind.message(*field)),
         UndeclaredAssignment {
             name,

@@ -1299,6 +1299,38 @@ mod tests {
     }
 
     #[test]
+    fn scalar_indexing_highlights_the_full_access() {
+        let mut compiler = Compiler::new();
+        let unknown = "Cannot determine the type of this element";
+        for (prefix, access, suffix, expected) in [
+            ("let é = 5; ", "é[0]", "", unknown),
+            ("let a = []; to_string(", "a[0]", ")", unknown),
+            (
+                "let x: int = 5; ",
+                "x[0]",
+                "",
+                "Cannot index a value of type `int`. Indexing requires an array",
+            ),
+            ("let a = [1]; let x = 5; (a[0], ", "x[0]", ")", unknown),
+            ("let x = [5]; ", "x[0][0]", "", unknown),
+            ("let x = 5; ", "x[0][0]", "", unknown),
+        ] {
+            let source = format!("{prefix}{access}{suffix}");
+            let report = compiler.compile_report(&source);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{source}: {:?}", report.diagnostics)
+            };
+            assert_eq!(error.severity, DiagnosticSeverity::Error);
+            assert_eq!(error.text, expected, "{source}");
+            assert_eq!(error.from as usize, prefix.chars().count());
+            assert_eq!(
+                error.to as usize,
+                prefix.chars().count() + access.chars().count()
+            );
+        }
+    }
+
+    #[test]
     fn invalid_field_calls_highlight_the_callee_field() {
         let mut compiler = Compiler::new();
         for (prefix, field, suffix, expected) in [

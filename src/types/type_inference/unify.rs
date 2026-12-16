@@ -18,7 +18,7 @@ use super::{
     constraints::{EffectConstraint, MutConstraint, TypeConstraint},
     effect_solver::{EffectConstraintOrigin, EffectRelating, EffectSolver, EffectSolverSnapshot},
     evidence_uses::{EvidenceUses, GivenId},
-    expr::{FieldCall, GroupReference, TypeInference},
+    expr::{FieldCall, GroupReference, IndexAccess, TypeInference},
     ground_bounds::{Required, is_maximal},
     selection::SelectionStats,
     speculation::{Snapshotting, Speculation},
@@ -43,6 +43,7 @@ use crate::{
     module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId, id::Id},
     parser::location::Location,
     std::{
+        array::array_type_def,
         core_traits_names::{FROM_ITERATOR_TRAIT_NAME, REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
         value::{
             TypeLayoutEnv, is_compiler_provided_value_trait_application,
@@ -559,6 +560,42 @@ impl ConstraintPassAggregation<'_> {
             || self.records_field_is.contains_key(&ty)
             || self.variants_are.contains_key(&ty)
     }
+}
+
+fn is_array(ty: Type) -> bool {
+    ty.data()
+        .as_named()
+        .is_some_and(|named| named.def == array_type_def())
+}
+
+fn invalid_index_receiver(
+    error: &InternalCompilationError,
+    indices: &[IndexAccess],
+) -> Option<InternalCompilationError> {
+    let CompilationErrorImpl::TypeMismatch {
+        current_ty,
+        current_span,
+        expected_ty,
+        expected_span,
+        ..
+    } = &**error
+    else {
+        return None;
+    };
+    if current_span != expected_span
+        || !is_array(*expected_ty)
+        || is_array(*current_ty)
+        || current_ty.data().is_variable()
+    {
+        return None;
+    }
+    let index = indices
+        .iter()
+        .find(|index| index.receiver_span == *current_span)?;
+    Some(internal_compilation_error!(InvalidIndexReceiver {
+        ty: *current_ty,
+        span: index.span
+    }))
 }
 
 impl UnifiedTypeInference {
@@ -1598,6 +1635,7 @@ impl UnifiedTypeInference {
             mut_constraints,
             ty_coverage_constraints,
             variant_matches,
+            indices,
             field_calls,
             mut effects,
             applications_per_function,
@@ -1834,6 +1872,7 @@ impl UnifiedTypeInference {
             (Err(error), _) | (Ok(_), Some(error)) => {
                 let error = unified_ty_inf
                     .missing_match_variants(&error, &variant_matches, trait_solver)
+                    .or_else(|| invalid_index_receiver(&error, &indices))
                     .or_else(|| FieldCall::refine(&error, &unified_ty_inf.field_calls))
                     .unwrap_or(error);
                 return Err(unified_ty_inf.name_error(error));

@@ -493,6 +493,12 @@ impl InvalidFieldCallKind<String> {
     }
 }
 
+pub const UNBOUND_INDEX_ELEMENT: &str = "Cannot determine the type of this element";
+
+pub fn invalid_index_message(ty: &str) -> String {
+    format!("Cannot index a value of type `{ty}`. Indexing requires an array")
+}
+
 pub fn undeclared_assignment_message(name: Ustr, needs_mut: bool) -> String {
     let name = escape_identifier(&name);
     let binding = if needs_mut { "let mut" } else { "let" };
@@ -1499,6 +1505,13 @@ pub enum CompilationErrorImpl<S: Scope> {
         constructor_span: Location,
         ctx: DuplicatedFieldContext,
     },
+    UnboundIndexElement {
+        span: Location,
+    },
+    InvalidIndexReceiver {
+        ty: S::Type,
+        span: Location,
+    },
     InvalidFieldCall {
         field: Ustr,
         span: Location,
@@ -2440,6 +2453,12 @@ impl FormatWith<SourceTable> for CompilationError {
                     ctx.as_str(),
                     fmt_span(constructor_span)
                 )
+            }
+            UnboundIndexElement { span } => {
+                write!(f, "{UNBOUND_INDEX_ELEMENT} in {}", fmt_span(span))
+            }
+            InvalidIndexReceiver { ty, span } => {
+                write!(f, "{} in {}", invalid_index_message(ty), fmt_span(span))
             }
             InvalidFieldCall { field, span, kind } => {
                 write!(f, "{} in {}", kind.message(*field), fmt_span(span))
@@ -3537,6 +3556,11 @@ impl CompilationError {
                 second_occurrence,
                 constructor_span,
                 ctx,
+            }),
+            UnboundIndexElement { span } => compilation_error!(UnboundIndexElement { span }),
+            InvalidIndexReceiver { ty, span } => compilation_error!(InvalidIndexReceiver {
+                ty: ty.format_with(&display).to_string(),
+                span
             }),
             InvalidFieldCall { field, span, kind } => {
                 let show = |ty: Type| ty.format_with(&display).to_string();
