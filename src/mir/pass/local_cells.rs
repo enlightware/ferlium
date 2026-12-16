@@ -25,7 +25,7 @@ use super::{
 use crate::{
     define_id_type,
     mir::{self, Function, Operation, OperationKind, ValueId, terminator::TerminatorKind},
-    module::id::Id,
+    module::id::{Id, IdVec},
     types::r#type::Type,
 };
 
@@ -230,8 +230,9 @@ define_id_type!(
 /// Every local cell of a body, with the direct uses of each.
 pub(crate) struct LocalCells {
     /// The cell each register allocates, if any.
-    index: Vec<Option<CellId>>,
-    cells: Vec<Cell>,
+    index: IdVec<ValueId, Option<CellId>>,
+    cells: IdVec<CellId, Cell>,
+    /// The uses of each cell, contiguous, in the cells' order.
     uses: Vec<CellUse>,
 }
 
@@ -246,7 +247,7 @@ impl LocalCells {
         func: &Function,
         mut keep: impl FnMut(ValueId, &Allocation) -> bool,
     ) -> Self {
-        let mut cells = Vec::new();
+        let mut cells = IdVec::<CellId, Cell>::new();
         for block in func.blocks() {
             let mut marked = false;
             for (position, operation) in func.block(block).operations().iter().enumerate() {
@@ -280,15 +281,15 @@ impl LocalCells {
         }
         if cells.is_empty() {
             return Self {
-                index: Vec::new(),
+                index: IdVec::new(),
                 cells,
                 uses: Vec::new(),
             };
         }
         let registers = cells.iter().map(|cell| cell.id.as_index()).max().unwrap() + 1;
-        let mut index = vec![None; registers];
-        for (position, cell) in cells.iter().enumerate() {
-            index[cell.id.as_index()] = Some(CellId::from_index(position));
+        let mut index = IdVec::from_elem(None, registers);
+        for (position, cell) in cells.iter_enumerated() {
+            index[cell.id] = Some(position);
         }
 
         // Collect in program order, then group by cell with a counting sort that keeps that order.
@@ -298,7 +299,7 @@ impl LocalCells {
             |operands: &[mir::Value], site: OperationSite, classify: &dyn Fn(usize) -> Access| {
                 for (position, operand) in operands.iter().enumerate() {
                     if let mir::Value::Register(id) = operand
-                        && let Some(&Some(cell)) = index.get(id.as_index())
+                        && let Some(&Some(cell)) = index.get(*id)
                     {
                         let access = classify(position);
                         found.push((cell, CellUse { site, access }));
@@ -335,21 +336,21 @@ impl LocalCells {
         let advance =
             |id: &mut CellUseId, by: usize| *id = CellUseId::from_index(id.as_index() + by);
         for (cell, _) in &found {
-            advance(&mut cells[cell.as_index()].uses.end, 1);
+            advance(&mut cells[*cell].uses.end, 1);
         }
         let mut start = CellUseId::from_index(0);
-        for cell in &mut cells {
+        for cell in cells.iter_mut() {
             let count = cell.uses.end.as_index();
             cell.uses = start..start;
             advance(&mut start, count);
         }
         let placeholder = CellUse {
-            site: cells[0].site,
+            site: cells.iter().next().expect("there are cells").site,
             access: Access::Opaque,
         };
         let mut uses = vec![placeholder; found.len()];
         for (cell, found) in found {
-            let range = &mut cells[cell.as_index()].uses;
+            let range = &mut cells[cell].uses;
             uses[range.end.as_index()] = found;
             advance(&mut range.end, 1);
         }
@@ -367,12 +368,12 @@ impl LocalCells {
 
     /// The cell `id` allocates, if it is one.
     pub(crate) fn get(&self, id: ValueId) -> Option<&Cell> {
-        self.position(id).map(|cell| &self.cells[cell.as_index()])
+        self.position(id).map(|cell| &self.cells[cell])
     }
 
     /// The position of the cell `id` allocates in [`iter`](Self::iter), if it is one.
     pub(crate) fn position(&self, id: ValueId) -> Option<CellId> {
-        self.index.get(id.as_index()).copied().flatten()
+        self.index.get(id).copied().flatten()
     }
 
     /// The direct uses of `cell`, in block and operation order.

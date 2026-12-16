@@ -494,9 +494,9 @@ impl<'a, 's> Body<'a, 's> {
             this.borrowed_static_strings
                 .insert(Value::Register(id), reference);
         }
-        for (index, constant) in body.constants().iter().enumerate() {
-            let value = Value::Constant(ConstantId::from_index(index));
-            if !only_stored[index] && borrowed_strings[index] {
+        for (id, constant) in body.constants().iter_enumerated() {
+            let value = Value::Constant(id);
+            if !only_stored[id] && borrowed_strings[id] {
                 let text = constant
                     .representation
                     .as_primitive_ty::<StaticStr>()
@@ -505,7 +505,7 @@ impl<'a, 's> Body<'a, 's> {
                 this.borrowed_static_strings.insert(value, reference);
                 continue;
             }
-            if !only_stored[index]
+            if !only_stored[id]
                 && (this.analysis.is_addressed(&value)
                     || ScalarType::in_env(constant.ty, &this.env).is_err())
             {
@@ -830,8 +830,9 @@ impl<'a, 's> Body<'a, 's> {
             let mut retained = Vec::new();
             for (index, parameter) in signature.parameters.iter().enumerate() {
                 // A parameter held in the frame is read from there instead of from its local.
-                let value = Value::Parameter(ParameterId::from_index(index));
-                if crossing.inputs[index]
+                let id = ParameterId::from_index(index);
+                let value = Value::Parameter(id);
+                if crossing.inputs[id]
                     && !matches!(
                         this.storage.get(&value),
                         Some(Storage::Stack(_) | Storage::Expression)
@@ -4397,8 +4398,8 @@ fn immediate_propagation_blocks(
 }
 
 /// Which constants are only ever the value a `store` writes.
-fn constants_only_stored(body: &Function) -> Vec<bool> {
-    let mut only_stored = vec![true; body.constants().len()];
+fn constants_only_stored(body: &Function) -> IdVec<ConstantId, bool> {
+    let mut only_stored = IdVec::from_elem(true, body.constants().len());
     for block in body.blocks() {
         let block = body.block(block);
         let operations = block.operations().iter().flat_map(|operation| {
@@ -4422,7 +4423,7 @@ fn constants_only_stored(body: &Function) -> Vec<bool> {
             if let Value::Constant(id) = operand
                 && !stored
             {
-                only_stored[id.as_index()] = false;
+                only_stored[*id] = false;
             }
         }
     }
@@ -4435,8 +4436,8 @@ fn constants_only_stored(body: &Function) -> Vec<bool> {
 fn borrowed_static_strings(
     body: &Function,
     env: ModuleEnv<'_>,
-) -> (Vec<bool>, FxHashMap<ValueId, ConstantId>) {
-    let mut borrowed: Vec<_> = body
+) -> (IdVec<ConstantId, bool>, FxHashMap<ValueId, ConstantId>) {
+    let mut borrowed: IdVec<ConstantId, _> = body
         .constants()
         .iter()
         .map(|constant| {
@@ -4488,7 +4489,7 @@ fn borrowed_static_strings(
                                 })
                         });
                 if let Value::Constant(id) = operand {
-                    borrowed[id.as_index()] &=
+                    borrowed[*id] &=
                         read_only || operation.kind == OperationKind::Store && position == 0;
                 }
                 if let Value::Register(id) = operand
@@ -4518,7 +4519,7 @@ fn borrowed_static_strings(
         if invoked.is_none() {
             for operand in block.terminator().operands() {
                 if let Value::Constant(id) = operand {
-                    borrowed[id.as_index()] = false;
+                    borrowed[*id] = false;
                 }
                 if let Value::Register(id) = operand
                     && let Some((_, _, valid)) = places.get_mut(id)
@@ -4682,7 +4683,7 @@ fn has_fallthrough_return(
 pub(super) fn integer_constant(
     body: &Function,
     value: &Value,
-    definitions: &[Option<ExpressionSource>],
+    definitions: &IdVec<ValueId, Option<ExpressionSource>>,
     constants: &FxHashMap<ValueId, i32>,
 ) -> Option<i32> {
     if let Value::Register(id) = value
@@ -4700,7 +4701,7 @@ pub(super) fn integer_constant(
 pub(super) fn literal_constant<'a>(
     body: &'a Function,
     value: &'a Value,
-    definitions: &[Option<ExpressionSource>],
+    definitions: &IdVec<ValueId, Option<ExpressionSource>>,
     constants: Option<&FxHashMap<ValueId, ConstantId>>,
 ) -> Option<&'a LiteralValue> {
     let literal = |value: &'a Value| match value {
@@ -4717,7 +4718,7 @@ pub(super) fn literal_constant<'a>(
     let Value::Register(id) = value else {
         return None;
     };
-    let source = definitions.get(id.as_index()).copied().flatten()?;
+    let source = definitions.get(*id).copied().flatten()?;
     let operation = body
         .block(source.block)
         .operations()
@@ -4736,7 +4737,7 @@ pub(super) fn intrinsic_reads_input_repeatedly(
     input: usize,
     inputs: &[Value],
     body: &Function,
-    definitions: &[Option<ExpressionSource>],
+    definitions: &IdVec<ValueId, Option<ExpressionSource>>,
     constants: &FxHashMap<ValueId, i32>,
     scalar_constants: &FxHashMap<ValueId, ConstantId>,
     invoked: bool,

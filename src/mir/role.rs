@@ -233,10 +233,10 @@ impl ValueRole {
 /// from the signature, the constant pool, or the value itself.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValueRoles {
-    parameters: Vec<ValueRole>,
-    /// Indexed by [`mir::ValueId`], and sparse: dropping an operation does not renumber the ones
-    /// that remain, so an optimized body leaves ids nothing defines.
-    registers: Vec<Option<ValueRole>>,
+    parameters: IdVec<ParameterId, ValueRole>,
+    /// Sparse: dropping an operation does not renumber the ones that remain, so an optimized body
+    /// leaves ids nothing defines.
+    registers: IdVec<ValueId, Option<ValueRole>>,
     /// Registers whose result reads their own role, directly or through a chain. Empty in any
     /// well-formed function; kept so the diagnostic can say *why* a role is missing.
     cyclic: Vec<ValueId>,
@@ -259,7 +259,7 @@ impl ValueRoles {
                 .iter()
                 .map(|parameter| parameter_role(parameter, result_convention))
                 .collect(),
-            registers: Vec::new(),
+            registers: IdVec::new(),
             cyclic: Vec::new(),
         }
     }
@@ -293,15 +293,12 @@ impl ValueRoles {
                  result reads an operand with no role yet"
                 )
             });
-        let index = value_id.as_index();
-        if self.registers.len() <= index {
-            self.registers.resize(index + 1, None);
-        }
+        self.registers.grow_to(value_id, None);
         assert!(
-            self.registers[index].is_none(),
+            self.registers[value_id].is_none(),
             "MIR function `{func_name}`: value {value_id} has more than one definition"
         );
-        self.registers[index] = Some(role);
+        self.registers[value_id] = Some(role);
     }
 
     /// Derives every role in a finished function.
@@ -331,18 +328,18 @@ impl ValueRoles {
     ) -> Self {
         let mut roles = Self::for_signature(parameters, result_convention);
 
-        fn define<'a>(definitions: &mut Vec<Option<&'a Operation>>, operation: &'a Operation) {
+        fn define<'a>(
+            definitions: &mut IdVec<ValueId, Option<&'a Operation>>,
+            operation: &'a Operation,
+        ) {
             let Some(id) = operation.result_id() else {
                 return;
             };
-            let index = id.as_index();
-            if definitions.len() <= index {
-                definitions.resize(index + 1, None);
-            }
-            definitions[index] = Some(operation);
+            definitions.grow_to(id, None);
+            definitions[id] = Some(operation);
         }
 
-        let mut definitions: Vec<Option<&Operation>> = Vec::new();
+        let mut definitions = IdVec::new();
         for (operations, terminator) in blocks {
             for operation in operations {
                 define(&mut definitions, operation);
@@ -352,15 +349,12 @@ impl ValueRoles {
             }
         }
 
-        roles.registers.resize(definitions.len(), None);
+        if let Some(last) = definitions.ids().next_back() {
+            roles.registers.grow_to(last, None);
+        }
         let mut resolving = Vec::new();
-        for index in 0..definitions.len() {
-            roles.ensure(
-                ValueId::from_index(index),
-                &definitions,
-                constants,
-                &mut resolving,
-            );
+        for id in definitions.ids() {
+            roles.ensure(id, &definitions, constants, &mut resolving);
         }
         roles
     }
@@ -369,19 +363,18 @@ impl ValueRoles {
     fn ensure(
         &mut self,
         value_id: ValueId,
-        definitions: &[Option<&Operation>],
+        definitions: &IdVec<ValueId, Option<&Operation>>,
         constants: &IdVec<ConstantId, Constant>,
         resolving: &mut Vec<ValueId>,
     ) {
-        let index = value_id.as_index();
-        if self.registers.get(index).is_some_and(Option::is_some) {
+        if self.registers.get(value_id).is_some_and(Option::is_some) {
             return;
         }
         if resolving.contains(&value_id) {
             self.cyclic.push(value_id);
             return;
         }
-        let Some(Some(operation)) = definitions.get(index) else {
+        let Some(Some(operation)) = definitions.get(value_id) else {
             return;
         };
         let result = operation.result();
@@ -391,7 +384,7 @@ impl ValueRoles {
             resolving.pop();
         }
         if let Some(role) = self.compute(operation, result, constants) {
-            self.registers[index] = Some(role);
+            self.registers[value_id] = Some(role);
         }
     }
 
@@ -507,8 +500,8 @@ impl ValueRoles {
             }),
             mir::Value::Function(_) => Cow::Owned(ValueRole::Function),
             mir::Value::Pattern(_) => Cow::Owned(ValueRole::Pattern),
-            mir::Value::Parameter(id) => Cow::Borrowed(self.parameters.get(id.as_index())?),
-            mir::Value::Register(id) => Cow::Borrowed(self.registers.get(id.as_index())?.as_ref()?),
+            mir::Value::Parameter(id) => Cow::Borrowed(self.parameters.get(*id)?),
+            mir::Value::Register(id) => Cow::Borrowed(self.registers.get(*id)?.as_ref()?),
         })
     }
 }

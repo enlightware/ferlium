@@ -381,6 +381,16 @@ impl<I: Id, T> IdVec<I, T> {
         Self::from(vec![value; len])
     }
 
+    /// Grows the vector with `value` until it holds `id`.
+    pub fn grow_to(&mut self, id: I, value: T)
+    where
+        T: Clone,
+    {
+        if self.data.len() <= id.as_index() {
+            self.data.resize(id.as_index() + 1, value);
+        }
+    }
+
     /// An empty vector with room for `capacity` values.
     pub fn with_capacity(capacity: usize) -> Self {
         Self::from(Vec::with_capacity(capacity))

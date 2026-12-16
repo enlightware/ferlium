@@ -52,6 +52,25 @@ define_id_type!(
     DenseValueSlotId
 );
 
+// A place table holds the parameters, then the registers.
+impl PlaceSlotId {
+    fn of_parameter(id: ParameterId) -> Self {
+        Self::from_index(id.as_index())
+    }
+
+    fn of_register(id: ValueId, parameter_count: usize) -> Self {
+        Self::from_index(parameter_count + id.as_index())
+    }
+
+    /// The parameter or register that this slot holds.
+    fn value(self, parameter_count: usize) -> Value {
+        match self.as_index().checked_sub(parameter_count) {
+            None => Value::Parameter(ParameterId::from_index(self.as_index())),
+            Some(register) => Value::Register(ValueId::from_index(register)),
+        }
+    }
+}
+
 /// The location of an operation within a physical MIR function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Source {
@@ -128,11 +147,11 @@ pub(super) struct Analysis {
     parameter_count: usize,
     register_count: usize,
     operation_bases: IdVec<BlockId, FlatOperationId>,
-    addressed: Vec<bool>,
-    intrinsics: Vec<Option<KnownCallee>>,
-    comparison_fusions: Vec<Option<ComparisonFusion>>,
-    metadata_loads: Vec<bool>,
-    definitions: Vec<Option<Source>>,
+    addressed: IdVec<DenseValueSlotId, bool>,
+    intrinsics: IdVec<FlatOperationId, Option<KnownCallee>>,
+    comparison_fusions: IdVec<ValueId, Option<ComparisonFusion>>,
+    metadata_loads: IdVec<ValueId, bool>,
+    definitions: IdVec<ValueId, Option<Source>>,
     integer_constants: FxHashMap<ValueId, i32>,
     scalar_constants: FxHashMap<ValueId, ConstantId>,
     /// The direct result is left on the operand stack by each terminal writer.
@@ -168,7 +187,7 @@ impl Analysis {
         if let Some(id) = stack_return {
             // Terminal writers emit at their original position, rather than being deferred to a
             // synthetic return-place read. Other expression trees keep their ordinary planning.
-            inputs.place_roots[id.as_index()] = false;
+            inputs.place_roots[PlaceSlotId::of_parameter(id)] = false;
         }
         let comparison_fusions = comparison_fusions(body, &layout, &inputs);
         let plan = Plan::of(
@@ -218,19 +237,19 @@ impl Analysis {
     pub(super) fn skips_metadata_load(&self, operation: &Operation) -> bool {
         operation
             .result_id()
-            .is_some_and(|id| self.metadata_loads[id.as_index()])
+            .is_some_and(|id| self.metadata_loads[id])
     }
 
     pub(super) fn is_addressed(&self, value: &Value) -> bool {
         dense_value_index(value, self.parameter_count, self.register_count)
-            .and_then(|id| self.addressed.get(id.as_index()))
+            .and_then(|id| self.addressed.get(id))
             .copied()
             .unwrap_or(false)
     }
 
     pub(super) fn intrinsic(&self, source: Source) -> Option<KnownCallee> {
         self.intrinsics
-            .get(self.operation_index(source).as_index())
+            .get(self.operation_index(source))
             .copied()
             .flatten()
     }
@@ -243,7 +262,7 @@ impl Analysis {
 
     pub(super) fn comparison_fusion(&self, id: ValueId) -> Option<KnownCallee> {
         self.comparison_fusions
-            .get(id.as_index())
+            .get(id)
             .copied()
             .flatten()
             .and_then(|fusion| match fusion {
@@ -254,7 +273,7 @@ impl Analysis {
 
     pub(super) fn comparison_switch(&self, block: &BasicBlock) -> Option<KnownCallee> {
         let tag = block.operations().last()?.result_id()?;
-        match self.comparison_fusions[tag.as_index()]? {
+        match self.comparison_fusions[tag]? {
             ComparisonFusion::Switch(intrinsic) => Some(intrinsic),
             _ => None,
         }
@@ -311,10 +330,10 @@ fn stack_return(
 #[derive(Default)]
 pub(super) struct Plan {
     parameter_count: usize,
-    values: Vec<Option<Source>>,
-    selected_values: Vec<bool>,
-    places: Vec<Option<Source>>,
-    writes: Vec<bool>,
+    values: IdVec<ValueId, Option<Source>>,
+    selected_values: IdVec<ValueId, bool>,
+    places: IdVec<PlaceSlotId, Option<Source>>,
+    writes: IdVec<FlatOperationId, bool>,
 }
 
 impl Plan {
@@ -322,7 +341,7 @@ impl Plan {
         body: &Function,
         roles: &ValueRoles,
         inputs: &Inputs,
-        comparison_fusions: &[Option<ComparisonFusion>],
+        comparison_fusions: &IdVec<ValueId, Option<ComparisonFusion>>,
         layout: &OperationLayout,
         no_op_stack_markers: &FxHashSet<ValueId>,
         env: ModuleEnv<'_>,
@@ -330,14 +349,13 @@ impl Plan {
         let parameter_count = body.parameters().len();
         let value_count = roles.register_count();
         let place_count = parameter_count + value_count;
-        let mut candidates = Vec::new();
-        let mut definitions = vec![None; layout.operation_count];
+        let mut candidates = IdVec::<CandidateId, Candidate>::new();
+        let mut definitions = IdVec::<FlatOperationId, _>::from_elem(None, layout.operation_count);
 
-        for (index, definition) in inputs.value_definitions.iter().enumerate() {
+        for (id, definition) in inputs.value_definitions.iter_enumerated() {
             let Some(source) = definition else { continue };
-            let id = ValueId::from_index(index);
             let value = Value::Register(id);
-            let Some(consumer) = inputs.value_uses[index].one() else {
+            let Some(consumer) = inputs.value_uses[id].one() else {
                 continue;
             };
             if consumer.block != source.block
@@ -393,7 +411,7 @@ impl Plan {
             // including the address-exposure check. A place is not a scalar value.
             let address_result = address_consumer == Some(true);
             if !address_result && inputs.is_addressed(&value, parameter_count, value_count)
-                || comparison_fusions[id.as_index()].is_some()
+                || comparison_fusions[id].is_some()
             {
                 continue;
             }
@@ -405,24 +423,19 @@ impl Plan {
             if !scalar_result {
                 continue;
             }
-            let candidate = CandidateId::from_index(candidates.len());
-            candidates.push(Candidate {
+            let candidate = candidates.push(Candidate {
                 target: Target::Value(id),
                 source: *source,
                 consumer,
             });
-            definitions[layout.index(*source).as_index()] = Some(candidate);
+            definitions[layout.index(*source)] = Some(candidate);
         }
 
-        for index in 0..place_count {
-            if !inputs.place_roots[index] {
+        for (slot, &is_root) in inputs.place_roots.iter_enumerated() {
+            if !is_root {
                 continue;
             }
-            let value = if index < parameter_count {
-                Value::Parameter(ParameterId::from_index(index))
-            } else {
-                Value::Register(ValueId::from_index(index - parameter_count))
-            };
+            let value = slot.value(parameter_count);
             if inputs.is_addressed(&value, parameter_count, value_count)
                 || matches!(&value, Value::Register(id) if inputs.scalar_constants.contains_key(id))
                 || !roles
@@ -432,7 +445,7 @@ impl Plan {
             {
                 continue;
             }
-            let Some((first, second)) = inputs.place_accesses[index].pair() else {
+            let Some((first, second)) = inputs.place_accesses[slot].pair() else {
                 continue;
             };
             let (write, read) =
@@ -470,13 +483,12 @@ impl Plan {
             if !supported {
                 continue;
             }
-            let candidate = CandidateId::from_index(candidates.len());
-            candidates.push(Candidate {
-                target: Target::Place(PlaceSlotId::from_index(index)),
+            let candidate = candidates.push(Candidate {
+                target: Target::Place(slot),
                 source: write.source,
                 consumer: read.source,
             });
-            let source = layout.index(write.source).as_index();
+            let source = layout.index(write.source);
             debug_assert!(definitions[source].is_none());
             definitions[source] = Some(candidate);
         }
@@ -492,34 +504,32 @@ impl Plan {
         // rejected merely because it contains an independently accepted group.
         //
         // Processing definitions backwards makes both roots available without a walk.
-        let mut roots = vec![None; layout.operation_count];
-        let mut ultimate_roots = vec![None; layout.operation_count];
-        let mut depths = vec![0_usize; layout.operation_count];
-        let mut group_first = vec![None::<FlatOperationId>; layout.operation_count];
-        let mut group_depth = vec![0_usize; layout.operation_count];
-        let mut group_ultimate_root = vec![None::<FlatOperationId>; layout.operation_count];
+        // What each operation slot has, by its `FlatOperationId`.
+        let operations =
+            |value| IdVec::<FlatOperationId, _>::from_elem(value, layout.operation_count);
+        let mut roots = operations(None);
+        let mut ultimate_roots = operations(None);
+        let mut depths = IdVec::<FlatOperationId, usize>::from_elem(0, layout.operation_count);
+        let mut group_first = operations(None);
+        let mut group_depth = IdVec::<FlatOperationId, usize>::from_elem(0, layout.operation_count);
+        let mut group_ultimate_root = operations(None);
         for block_id in body.blocks() {
             for operation in (0..body.block(block_id).operations().len()).rev() {
                 let source = Source::from_index(block_id, operation);
                 let source_id = layout.index(source);
-                let source_index = source_id.as_index();
-                let Some(candidate_id) = definitions[source_index] else {
+                let Some(candidate_id) = definitions[source_id] else {
                     continue;
                 };
-                let candidate = candidates[candidate_id.as_index()];
+                let candidate = candidates[candidate_id];
                 let consumer = layout.index(candidate.consumer);
-                let dependency = definitions[consumer.as_index()];
-                depths[source_index] = dependency
-                    .map(|next| {
-                        depths[layout.index(candidates[next.as_index()].source).as_index()] + 1
-                    })
+                let dependency = definitions[consumer];
+                depths[source_id] = dependency
+                    .map(|next| depths[layout.index(candidates[next].source)] + 1)
                     .unwrap_or(1);
                 let ultimate_root = dependency
-                    .and_then(|next| {
-                        ultimate_roots[layout.index(candidates[next.as_index()].source).as_index()]
-                    })
+                    .and_then(|next| ultimate_roots[layout.index(candidates[next].source)])
                     .unwrap_or(consumer);
-                ultimate_roots[source_index] = Some(ultimate_root);
+                ultimate_roots[source_id] = Some(ultimate_root);
                 // A materialized ordering reads both inputs twice, so its operands are a group of
                 // their own, which the check below keeps in locals.
                 let rereads_operands = matches!(
@@ -530,41 +540,38 @@ impl Plan {
                     candidate.consumer.operation_id(),
                     comparison_fusions,
                 );
-                let root = definitions[consumer.as_index()]
+                let root = definitions[consumer]
                     .filter(|&next| {
                         !rereads_operands
                             && matches!(
-                                (candidate.target, candidates[next.as_index()].target),
+                                (candidate.target, candidates[next].target),
                                 (Target::Value(_), Target::Value(_))
                                     | (Target::Place(_), Target::Place(_))
                             )
                     })
-                    .and_then(|next| {
-                        roots[layout.index(candidates[next.as_index()].source).as_index()]
-                    })
+                    .and_then(|next| roots[layout.index(candidates[next].source)])
                     .unwrap_or(consumer);
-                roots[source_index] = Some(root);
-                let root_index = root.as_index();
-                group_first[root_index] = Some(
-                    group_first[root_index]
-                        .filter(|first| first.as_index() < source_index)
+                roots[source_id] = Some(root);
+                group_first[root] = Some(
+                    group_first[root]
+                        .filter(|first| first.as_index() < source_id.as_index())
                         .unwrap_or(source_id),
                 );
-                group_depth[root_index] = group_depth[root_index].max(depths[source_index]);
-                if let Some(group_root) = group_ultimate_root[root_index] {
+                group_depth[root] = group_depth[root].max(depths[source_id]);
+                if let Some(group_root) = group_ultimate_root[root] {
                     debug_assert_eq!(group_root, ultimate_root);
                 } else {
-                    group_ultimate_root[root_index] = Some(ultimate_root);
+                    group_ultimate_root[root] = Some(ultimate_root);
                 }
             }
         }
 
         // What each tree's producers read, by position. Deferral moves a producer down to its
         // tree's root, so it must not cross a write to one of these.
-        let mut tree_reads: FxHashMap<FlatOperationId, Vec<(usize, PlaceSlotId)>> =
+        let mut tree_reads: FxHashMap<FlatOperationId, Vec<(FlatOperationId, PlaceSlotId)>> =
             FxHashMap::default();
         for candidate in &candidates {
-            let source = layout.index(candidate.source).as_index();
+            let source = layout.index(candidate.source);
             let Some(ultimate_root) = ultimate_roots[source] else {
                 continue;
             };
@@ -581,18 +588,17 @@ impl Plan {
             }
         }
 
-        let mut accepted = vec![false; layout.operation_count];
+        let mut accepted = IdVec::<FlatOperationId, bool>::from_elem(false, layout.operation_count);
         for block_id in body.blocks() {
             let block = body.block(block_id);
             let base = layout.bases[block_id];
             for root_offset in 0..=block.operations().len() {
                 let root_source = Source::from_index(block_id, root_offset);
                 let root = layout.index(root_source);
-                let root_index = root.as_index();
-                let Some(first) = group_first[root_index] else {
+                let Some(first) = group_first[root] else {
                     continue;
                 };
-                if group_depth[root_index] > MAX_EXPRESSION_DEPTH {
+                if group_depth[root] > MAX_EXPRESSION_DEPTH {
                     continue;
                 }
                 if matches!(
@@ -607,16 +613,16 @@ impl Plan {
                     // in locals; adjacent predicate fusion has its own single-read path.
                     continue;
                 }
-                let ultimate_root =
-                    group_ultimate_root[root_index].expect("non-empty expression group");
+                let ultimate_root = group_ultimate_root[root].expect("non-empty expression group");
                 // Every other operation between the tree's first producer and its root is emitted
                 // before the tree. That is invisible unless it writes what an earlier producer
                 // reads, or it has effects of its own.
                 let reads = tree_reads
                     .get(&ultimate_root)
                     .map_or(&[][..], Vec::as_slice);
-                let unaffected = (first.as_index()..root_index).all(|operation| {
-                    let offset = operation - base.as_index();
+                let first_offset = first.as_index() - base.as_index();
+                let unaffected = (first_offset..root_offset).all(|offset| {
+                    let operation = layout.index(Source::from_index(block_id, offset));
                     let other = &block.operations()[offset];
                     ultimate_roots[operation] == Some(ultimate_root)
                         || is_neutral(other, no_op_stack_markers)
@@ -630,31 +636,31 @@ impl Plan {
                         )
                         .is_some_and(|writes| {
                             !reads.iter().any(|&(producer, slot)| {
-                                producer < operation && writes.contains(&slot)
+                                producer.as_index() < operation.as_index() && writes.contains(&slot)
                             })
                         })
                 });
-                accepted[root_index] = unaffected;
+                accepted[root] = unaffected;
             }
         }
 
-        let mut values = vec![None; value_count];
-        let mut selected_values = vec![false; value_count];
-        let mut places = vec![None; place_count];
-        let mut writes = vec![false; layout.operation_count];
+        let mut values = IdVec::from_elem(None, value_count);
+        let mut selected_values = IdVec::from_elem(false, value_count);
+        let mut places = IdVec::from_elem(None, place_count);
+        let mut writes = IdVec::from_elem(false, layout.operation_count);
         for candidate in candidates {
             let source = layout.index(candidate.source);
-            if !roots[source.as_index()].is_some_and(|root| accepted[root.as_index()]) {
+            if !roots[source].is_some_and(|root| accepted[root]) {
                 continue;
             }
             match candidate.target {
                 Target::Value(id) => {
-                    values[id.as_index()] = Some(candidate.source);
-                    selected_values[id.as_index()] = true;
+                    values[id] = Some(candidate.source);
+                    selected_values[id] = true;
                 }
                 Target::Place(id) => {
-                    places[id.as_index()] = Some(candidate.source);
-                    writes[source.as_index()] = true;
+                    places[id] = Some(candidate.source);
+                    writes[source] = true;
                 }
             }
         }
@@ -668,38 +674,35 @@ impl Plan {
     }
 
     pub(super) fn has_value(&self, id: ValueId) -> bool {
-        self.selected_values
-            .get(id.as_index())
-            .copied()
-            .unwrap_or(false)
+        self.selected_values.get(id).copied().unwrap_or(false)
     }
 
     pub(super) fn has_pending_value(&self, id: ValueId) -> bool {
-        self.values.get(id.as_index()).is_some_and(Option::is_some)
+        self.values.get(id).is_some_and(Option::is_some)
     }
 
     pub(super) fn pending_value(&self, id: ValueId) -> Option<Source> {
-        self.values.get(id.as_index()).copied().flatten()
+        self.values.get(id).copied().flatten()
     }
 
     pub(super) fn take_value(&mut self, id: ValueId) -> Option<Source> {
-        self.values.get_mut(id.as_index())?.take()
+        self.values.get_mut(id)?.take()
     }
 
     pub(super) fn has_place(&self, value: &Value) -> bool {
         place_index(value, self.parameter_count)
-            .and_then(|id| self.places.get(id.as_index()))
+            .and_then(|id| self.places.get(id))
             .is_some_and(Option::is_some)
     }
 
     pub(super) fn take_place(&mut self, value: &Value) -> Option<Source> {
         let id = place_index(value, self.parameter_count)?;
-        self.places.get_mut(id.as_index())?.take()
+        self.places.get_mut(id)?.take()
     }
 
     pub(super) fn skips(&self, source: Source, analysis: &Analysis) -> bool {
         self.writes
-            .get(analysis.operation_index(source).as_index())
+            .get(analysis.operation_index(source))
             .copied()
             .unwrap_or(false)
     }
@@ -716,8 +719,8 @@ impl Plan {
 
 fn place_index(value: &Value, parameter_count: usize) -> Option<PlaceSlotId> {
     match value {
-        Value::Parameter(id) => Some(PlaceSlotId::from_index(id.as_index())),
-        Value::Register(id) => Some(PlaceSlotId::from_index(parameter_count + id.as_index())),
+        Value::Parameter(id) => Some(PlaceSlotId::of_parameter(*id)),
+        Value::Register(id) => Some(PlaceSlotId::of_register(*id, parameter_count)),
         _ => None,
     }
 }
@@ -831,13 +834,13 @@ struct Inputs {
     /// Actual MIR occurrences, excluding synthetic reads and intrinsic rereads.
     return_uses: usize,
     return_blocks: SmallVec<[BlockId; 2]>,
-    value_uses: Vec<Uses>,
-    value_definitions: Vec<Option<Source>>,
-    definitions: Vec<Option<Source>>,
-    place_roots: Vec<bool>,
-    place_accesses: Vec<Accesses>,
-    addressed: Vec<bool>,
-    intrinsics: Vec<Option<KnownCallee>>,
+    value_uses: IdVec<ValueId, Uses>,
+    value_definitions: IdVec<ValueId, Option<Source>>,
+    definitions: IdVec<ValueId, Option<Source>>,
+    place_roots: IdVec<PlaceSlotId, bool>,
+    place_accesses: IdVec<PlaceSlotId, Accesses>,
+    addressed: IdVec<DenseValueSlotId, bool>,
+    intrinsics: IdVec<FlatOperationId, Option<KnownCallee>>,
     integer_constants: FxHashMap<ValueId, i32>,
     scalar_constants: FxHashMap<ValueId, ConstantId>,
 }
@@ -845,11 +848,11 @@ struct Inputs {
 impl Inputs {
     fn is_addressed(&self, value: &Value, parameter_count: usize, register_count: usize) -> bool {
         dense_value_index(value, parameter_count, register_count)
-            .is_some_and(|id| self.addressed[id.as_index()])
+            .is_some_and(|id| self.addressed[id])
     }
 
     fn intrinsic(&self, layout: &OperationLayout, source: Source) -> Option<KnownCallee> {
-        self.intrinsics[layout.index(source).as_index()]
+        self.intrinsics[layout.index(source)]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -866,22 +869,20 @@ impl Inputs {
         let value_count = roles.register_count();
         let parameter_count = body.parameters().len();
         let place_count = parameter_count + value_count;
-        let mut value_definitions = vec![None; value_count];
-        let mut definitions = vec![None; value_count];
-        let mut place_roots = vec![false; place_count];
+        let mut value_definitions = IdVec::from_elem(None, value_count);
+        let mut definitions = IdVec::from_elem(None, value_count);
+        let mut place_roots = IdVec::from_elem(false, place_count);
         let mut scan = OperandScan::new(body, roles, parameter_count, value_count, env);
         if returns_direct_place {
             scan.return_parameter = body
                 .parameters()
-                .iter()
-                .position(|parameter| parameter.kind == ParameterKind::Return)
-                .map(ParameterId::from_index);
+                .position(|parameter| parameter.kind == ParameterKind::Return);
             if let Some(id) = scan.return_parameter {
-                place_roots[id.as_index()] = true;
+                place_roots[PlaceSlotId::of_parameter(id)] = true;
             }
         }
         let mut return_blocks = SmallVec::new();
-        let mut intrinsics = vec![None; layout.operation_count];
+        let mut intrinsics = IdVec::from_elem(None, layout.operation_count);
         let mut intrinsic_calls = Vec::new();
         for block_id in body.blocks() {
             let block = body.block(block_id);
@@ -889,13 +890,13 @@ impl Inputs {
                 let source = Source::from_index(block_id, operation);
                 let intrinsic = wasm_intrinsic(session, op);
                 if let Some(id) = op.result_id() {
-                    definitions[id.as_index()] = Some(source);
+                    definitions[id] = Some(source);
                     if matches!(
                         op.kind,
                         OperationKind::Alloca { .. } | OperationKind::AllocaPlace { .. }
                     ) && op.operands.is_empty()
                     {
-                        place_roots[parameter_count + id.as_index()] = true;
+                        place_roots[PlaceSlotId::of_register(id, parameter_count)] = true;
                     } else if matches!(
                         op.kind,
                         OperationKind::Load
@@ -908,10 +909,10 @@ impl Inputs {
                     {
                         // A call defining its result register; see `Plan::of` for where it can
                         // move.
-                        value_definitions[id.as_index()] = Some(source);
+                        value_definitions[id] = Some(source);
                     }
                 }
-                intrinsics[layout.index(source).as_index()] = intrinsic;
+                intrinsics[layout.index(source)] = intrinsic;
                 if let Some(known) = intrinsic {
                     intrinsic_calls.push((source, op, known));
                 }
@@ -926,7 +927,7 @@ impl Inputs {
             match &block.terminator().kind {
                 TerminatorKind::Invoke { operation, .. } => {
                     let intrinsic = wasm_intrinsic(session, operation);
-                    intrinsics[layout.index(source).as_index()] = intrinsic;
+                    intrinsics[layout.index(source)] = intrinsic;
                     if let Some(known) = intrinsic {
                         intrinsic_calls.push((source, operation, known));
                     }
@@ -945,7 +946,7 @@ impl Inputs {
                     if let Some(id) = scan.return_parameter {
                         return_blocks.push(block_id);
                         // This implicit ABI read is not an occurrence in the MIR use count.
-                        scan.place_accesses[id.as_index()].add(Access {
+                        scan.place_accesses[PlaceSlotId::of_parameter(id)].add(Access {
                             source,
                             kind: AccessKind::Read,
                         });
@@ -977,12 +978,15 @@ impl Inputs {
         }
         // Direct literal stores are covered above. Also specialize a single-read integer place
         // initialized by a load of a literal; its store must still consume that producer.
-        for (index, &is_root) in place_roots.iter().enumerate().skip(parameter_count) {
-            let id = ValueId::from_index(index - parameter_count);
-            if !is_root || scan.addressed[index] {
+        for (slot, &is_root) in place_roots.iter_enumerated().skip(parameter_count) {
+            let value = slot.value(parameter_count);
+            let Value::Register(id) = value else {
+                unreachable!("the registers follow the parameters")
+            };
+            if !is_root || scan.is_addressed(&value) {
                 continue;
             }
-            let Some((first, second)) = scan.place_accesses[index].pair() else {
+            let Some((first, second)) = scan.place_accesses[slot].pair() else {
                 continue;
             };
             let (write, read) = match (first.kind, second.kind) {
@@ -1056,18 +1060,21 @@ impl Inputs {
 /// Same-block reads need only instruction ordering; build block dominance lazily for other reads.
 fn scalar_constants(
     body: &Function,
-    place_roots: &[bool],
+    place_roots: &IdVec<PlaceSlotId, bool>,
     scan: &OperandScan<'_>,
 ) -> FxHashMap<ValueId, ConstantId> {
     let mut constants = FxHashMap::default();
-    for (index, accesses) in scan
+    for (slot, accesses) in scan
         .place_accesses
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .skip(scan.parameter_count)
     {
-        if !place_roots[index]
-            || scan.addressed[index]
+        let value = slot.value(scan.parameter_count);
+        let Value::Register(id) = value else {
+            unreachable!("the registers follow the parameters")
+        };
+        if !place_roots[slot]
+            || scan.is_addressed(&value)
             || accesses.multiple_writes
             || accesses.unsupported
         {
@@ -1092,7 +1099,7 @@ fn scalar_constants(
         // Restrict this to primitive literals; pointer slots and aggregate/tag representations
         // require their own materialization and ownership rules.
         if super::ScalarType::host_primitive(body.constant(constant).ty).is_ok() {
-            constants.insert(ValueId::from_index(index - scan.parameter_count), constant);
+            constants.insert(id, constant);
         }
     }
     if constants.is_empty() {
@@ -1104,7 +1111,7 @@ fn scalar_constants(
         if !constants.contains_key(id) {
             return;
         }
-        let write = scan.place_accesses[scan.parameter_count + id.as_index()]
+        let write = scan.place_accesses[PlaceSlotId::of_register(*id, scan.parameter_count)]
             .write
             .unwrap()
             .source;
@@ -1165,9 +1172,9 @@ struct OperandScan<'a> {
     register_count: usize,
     return_parameter: Option<ParameterId>,
     return_uses: usize,
-    value_uses: Vec<Uses>,
-    place_accesses: Vec<Accesses>,
-    addressed: Vec<bool>,
+    value_uses: IdVec<ValueId, Uses>,
+    place_accesses: IdVec<PlaceSlotId, Accesses>,
+    addressed: IdVec<DenseValueSlotId, bool>,
 }
 
 impl<'a> OperandScan<'a> {
@@ -1186,9 +1193,12 @@ impl<'a> OperandScan<'a> {
             register_count,
             return_parameter: None,
             return_uses: 0,
-            value_uses: vec![Uses::None; register_count],
-            place_accesses: vec![Accesses::default(); parameter_count + register_count],
-            addressed: vec![false; parameter_count + register_count + body.constants().len()],
+            value_uses: IdVec::from_elem(Uses::None, register_count),
+            place_accesses: IdVec::from_elem(Accesses::default(), parameter_count + register_count),
+            addressed: IdVec::from_elem(
+                false,
+                parameter_count + register_count + body.constants().len(),
+            ),
         }
     }
 
@@ -1210,9 +1220,9 @@ impl<'a> OperandScan<'a> {
             if is_metadata_operand(operation, index) {
                 self.count_return_use(operand);
                 if let Value::Register(id) = operand
-                    && matches!(self.value_uses[id.as_index()], Uses::None)
+                    && matches!(self.value_uses[*id], Uses::None)
                 {
-                    self.value_uses[id.as_index()] = Uses::Metadata;
+                    self.value_uses[*id] = Uses::Metadata;
                 }
                 continue;
             }
@@ -1230,7 +1240,7 @@ impl<'a> OperandScan<'a> {
 
     fn elidable_operand(&mut self, operand: &Value) {
         if let Value::Register(id) = operand {
-            self.value_uses[id.as_index()] = Uses::Elidable;
+            self.value_uses[*id] = Uses::Elidable;
         }
     }
 
@@ -1245,18 +1255,23 @@ impl<'a> OperandScan<'a> {
     fn operand(&mut self, operand: &Value, source: Source, kind: Option<AccessKind>) {
         self.count_return_use(operand);
         if let Value::Register(id) = operand {
-            self.value_uses[id.as_index()].add(source);
+            self.value_uses[*id].add(source);
         }
         let Some(kind) = kind else { return };
         let Some(id) = place_index(operand, self.parameter_count) else {
             return;
         };
-        self.place_accesses[id.as_index()].add(Access { source, kind });
+        self.place_accesses[id].add(Access { source, kind });
+    }
+
+    fn is_addressed(&self, value: &Value) -> bool {
+        dense_value_index(value, self.parameter_count, self.register_count)
+            .is_some_and(|id| self.addressed[id])
     }
 
     fn mark_addressed(&mut self, value: &Value) {
         if let Some(id) = dense_value_index(value, self.parameter_count, self.register_count) {
-            self.addressed[id.as_index()] = true;
+            self.addressed[id] = true;
         }
     }
 }
@@ -1345,13 +1360,12 @@ fn metadata_loads(
     inputs: &Inputs,
     plan: &Plan,
     env: ModuleEnv<'_>,
-) -> Vec<bool> {
+) -> IdVec<ValueId, bool> {
     inputs
         .definitions
-        .iter()
-        .enumerate()
-        .map(|(index, source)| {
-            if !matches!(inputs.value_uses[index], Uses::Metadata) {
+        .iter_enumerated()
+        .map(|(id, source)| {
+            if !matches!(inputs.value_uses[id], Uses::Metadata) {
                 return false;
             }
             let Some(source) = source else { return false };
@@ -1369,7 +1383,7 @@ fn metadata_loads(
                 return false;
             }
             // Evidence and aggregate loads keep their ownership and materialization work.
-            let value = Value::Register(ValueId::from_index(index));
+            let value = Value::Register(id);
             roles.get(&value, body.constants()).is_some_and(
                 |role| matches!(&*role, ValueRole::Materialized(ty) if scalar(ty, &env).is_ok()),
             )
@@ -1438,9 +1452,8 @@ fn local_writes(
     };
     let place = &operation.operands[written];
     let slot = place_index(place, parameter_count)?;
-    (inputs.place_roots[slot.as_index()]
-        && !inputs.is_addressed(place, parameter_count, value_count))
-    .then(|| vec![slot])
+    (inputs.place_roots[slot] && !inputs.is_addressed(place, parameter_count, value_count))
+        .then(|| vec![slot])
 }
 
 fn is_neutral(operation: &Operation, no_op_stack_markers: &FxHashSet<ValueId>) -> bool {
@@ -1494,8 +1507,7 @@ fn stackifiable_address_consumer(
     ) {
         let mut source = &operation.operands[0];
         while let Value::Register(id) = source {
-            let Some(producer) =
-                inputs.definitions[id.as_index()].and_then(|site| site.operation(body))
+            let Some(producer) = inputs.definitions[*id].and_then(|site| site.operation(body))
             else {
                 break;
             };
@@ -1583,28 +1595,20 @@ fn stackifiable_consumer(body: &Function, source: Source) -> bool {
 fn fused_comparison_call(
     block: &BasicBlock,
     operation: OperationIndex,
-    comparison_fusions: &[Option<ComparisonFusion>],
+    comparison_fusions: &IdVec<ValueId, Option<ComparisonFusion>>,
 ) -> bool {
     let operations = block.operations();
     let offset = operation.as_index();
     operations
         .get(offset + 2)
         .and_then(Operation::result_id)
-        .is_some_and(|id| {
-            matches!(
-                comparison_fusions[id.as_index()],
-                Some(ComparisonFusion::Test(_))
-            )
-        })
+        .is_some_and(|id| matches!(comparison_fusions[id], Some(ComparisonFusion::Test(_))))
         || (offset + 2 == operations.len()
             && operations
                 .get(offset + 1)
                 .and_then(Operation::result_id)
                 .is_some_and(|id| {
-                    matches!(
-                        comparison_fusions[id.as_index()],
-                        Some(ComparisonFusion::Switch(_))
-                    )
+                    matches!(comparison_fusions[id], Some(ComparisonFusion::Switch(_)))
                 }))
 }
 
@@ -1616,8 +1620,8 @@ fn comparison_fusions(
     body: &Function,
     layout: &OperationLayout,
     inputs: &Inputs,
-) -> Vec<Option<ComparisonFusion>> {
-    let mut fused = vec![None; inputs.value_uses.len()];
+) -> IdVec<ValueId, Option<ComparisonFusion>> {
+    let mut fused = IdVec::<ValueId, _>::from_elem(None, inputs.value_uses.len());
     for block_id in body.blocks() {
         let operations = body.block(block_id).operations();
         for (index, pair) in operations.windows(2).enumerate() {
@@ -1625,7 +1629,7 @@ fn comparison_fusions(
                 unreachable!()
             };
             let Some(intrinsic @ (KnownCallee::IntCmp | KnownCallee::FloatCmp)) =
-                inputs.intrinsics[layout.index(Source::from_index(block_id, index)).as_index()]
+                inputs.intrinsics[layout.index(Source::from_index(block_id, index))]
             else {
                 continue;
             };
@@ -1636,12 +1640,12 @@ fn comparison_fusions(
             let fused_output = call.operands.len() == 3
                 && call.result_id().is_some_and(|output_id| {
                     extract.operands[0] == Value::Register(output_id)
-                        && inputs.value_uses[output_id.as_index()].one().is_some()
+                        && inputs.value_uses[output_id].one().is_some()
                 });
             let Some(tag_id) = extract.result_id() else {
                 continue;
             };
-            if !fused_output || inputs.value_uses[tag_id.as_index()].one().is_none() {
+            if !fused_output || inputs.value_uses[tag_id].one().is_none() {
                 continue;
             }
             if let Some(test) = operations.get(index + 2) {
@@ -1661,10 +1665,10 @@ fn comparison_fusions(
                     continue;
                 }
                 if let Some(result) = test.result_id() {
-                    fused[result.as_index()] = Some(ComparisonFusion::Test(intrinsic));
-                    fused[tag_id.as_index()] = Some(ComparisonFusion::Tag);
+                    fused[result] = Some(ComparisonFusion::Test(intrinsic));
+                    fused[tag_id] = Some(ComparisonFusion::Tag);
                     if let Some(ordering) = call.result_id() {
-                        fused[ordering.as_index()] = Some(ComparisonFusion::Tag);
+                        fused[ordering] = Some(ComparisonFusion::Tag);
                     }
                 }
             } else {
@@ -1687,9 +1691,9 @@ fn comparison_fusions(
                     && targets.iter().any(|target| *target != targets[0])
                     && conditional_targets(terminator).is_some_and(|(yes, no)| yes != no)
                 {
-                    fused[tag_id.as_index()] = Some(ComparisonFusion::Switch(intrinsic));
+                    fused[tag_id] = Some(ComparisonFusion::Switch(intrinsic));
                     if let Some(ordering) = call.result_id() {
-                        fused[ordering.as_index()] = Some(ComparisonFusion::Tag);
+                        fused[ordering] = Some(ComparisonFusion::Tag);
                     }
                 }
             }
@@ -1905,8 +1909,8 @@ mod tests {
             let Value::Register(id) = cell else {
                 unreachable!()
             };
-            let mut roots = vec![false; roles.register_count()];
-            roots[id.as_index()] = true;
+            let mut roots = IdVec::from_elem(false, roles.register_count());
+            roots[PlaceSlotId::of_register(id, 0)] = true;
             let constants = scalar_constants(&body, &roots, &scan);
             assert_eq!(
                 constants.get(&id).copied(),

@@ -6,9 +6,10 @@
 use crate::{
     FxHashMap, FxHashSet,
     mir::{
-        BlockId, Function, OperationKind, ParameterKind, Value, ValueId, terminator::TerminatorKind,
+        BlockId, Function, OperationKind, ParameterId, ParameterKind, Value, ValueId,
+        terminator::TerminatorKind,
     },
-    module::id::{Id, IdVec},
+    module::id::IdVec,
 };
 
 use super::{control_flow::distinct_targets, operations};
@@ -24,8 +25,8 @@ use super::{control_flow::distinct_targets, operations};
 pub(super) struct Crossing {
     /// Where the resumed half starts, if the accessor can yield.
     pub resume: Option<BlockId>,
-    /// Indexed by parameter.
-    pub inputs: Vec<bool>,
+    /// Whether the resumed half reads each parameter.
+    pub inputs: IdVec<ParameterId, bool>,
     pub registers: FxHashSet<ValueId>,
     pub projection_frames: FxHashSet<ValueId>,
 }
@@ -66,7 +67,7 @@ impl Crossing {
         }
         let mut crossing = Self {
             resume,
-            inputs: vec![false; body.parameters().len()],
+            inputs: IdVec::from_elem(false, body.parameters().len()),
             ..Self::default()
         };
         let mut pending = Vec::new();
@@ -91,7 +92,7 @@ impl Crossing {
             match value {
                 Value::Parameter(id) => {
                     if body.parameters()[*id].kind != ParameterKind::Return {
-                        crossing.inputs[id.as_index()] = true;
+                        crossing.inputs[*id] = true;
                     }
                 }
                 Value::Register(id) => {
