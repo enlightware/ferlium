@@ -6,7 +6,7 @@ use super::harness::{
 };
 use ferlium::{
     SourceId,
-    ast::{ModuleDisplay, PExprKind, SubscriptMemberMode},
+    ast::{ModuleDisplay, PExprKind, SubscriptAstIndex, SubscriptMemberMode},
     compiler::error::{
         CompilationError, CompilationErrorImpl, FieldAccessSite, InvalidRecordFieldContext,
         InvalidSubscriptDefinitionKind, InvalidYieldKind, MutabilityMustBeWhat, RuntimeErrorKind,
@@ -50,7 +50,7 @@ fn parses_subscript_bundle_members() {
     .expect("subscript module should parse");
 
     assert_eq!(module.subscripts.len(), 1);
-    let subscript = &module.subscripts[0];
+    let subscript = &module.subscripts[SubscriptAstIndex::new(0)];
     assert_eq!(subscript.name.0, ustr("pixel"));
     assert_eq!(subscript.members.len(), 2);
     assert_eq!(subscript.members[0].mode, SubscriptMemberMode::ref_());
@@ -74,7 +74,7 @@ fn parses_shared_subscript_bundle_member() {
     .expect("subscript module should parse");
 
     assert_eq!(module.subscripts.len(), 1);
-    let subscript = &module.subscripts[0];
+    let subscript = &module.subscripts[SubscriptAstIndex::new(0)];
     assert_eq!(subscript.name.0, ustr("pixel"));
     assert_eq!(subscript.members.len(), 1);
     assert_eq!(subscript.members[0].mode, SubscriptMemberMode::ref_mut());
@@ -97,7 +97,7 @@ fn parses_projection_subscript_definition() {
     .expect("projection subscript module should parse");
 
     assert_eq!(module.subscripts.len(), 1);
-    let subscript = &module.subscripts[0];
+    let subscript = &module.subscripts[SubscriptAstIndex::new(0)];
     assert_eq!(subscript.name.0, ustr("x"));
     assert!(subscript.projection_receiver.is_some());
 }

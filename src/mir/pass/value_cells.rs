@@ -209,18 +209,6 @@ pub(crate) fn dominates(
     }
 }
 
-/// The operation at `site`, an `invoke`'s operation taking the index past the block's operations.
-pub(crate) fn operation_at(func: &Function, site: OperationSite) -> &Operation {
-    let block = func.block(site.block);
-    match block.operations().get(site.index.as_index()) {
-        Some(operation) => operation,
-        None => match &block.terminator().kind {
-            TerminatorKind::Invoke { operation, .. } => operation,
-            _ => unreachable!("an operation site past the operations is the invoked one"),
-        },
-    }
-}
-
 /// A cell with one definition and otherwise only admitted reads.
 struct Shape {
     value: ValueCell,
@@ -297,7 +285,7 @@ fn shape(
         }
     }
     let (site, index) = found?;
-    let operation = operation_at(func, site);
+    let operation = func.operation(site);
     let definition = match (&operation.kind, &operation.operands[0]) {
         (OperationKind::Store, stored @ (mir::Value::Register(_) | mir::Value::Parameter(_))) => {
             Definition::Value(stored.clone())

@@ -53,7 +53,6 @@ use super::{
     peephole, scalar_arguments,
     site::{OperationIndex, OperationSite},
     stage::SemanticCallees,
-    value_cells,
 };
 use crate::{
     CompilerSession,
@@ -2067,7 +2066,7 @@ pub(crate) fn specialize_call_sites(
     let callees = SemanticCallees::new(session, Some(specializations));
     let mut reads = Vec::new();
     for (site, id) in rewrites {
-        let operation = operation_at_mut(&mut edit, site);
+        let operation = edit.operation_mut(site);
         let target = FunctionId {
             module: module_id,
             function: id,
@@ -2100,11 +2099,11 @@ pub(crate) fn specialize_call_sites(
     for (site, captures) in reads.into_iter().rev() {
         let mut loads = Vec::with_capacity(captures.len());
         for index in captures {
-            let operation = operation_at_mut(&mut edit, site);
+            let operation = edit.operation_mut(site);
             let place = operation.operands[index].clone();
             let mut load = Operation::load(operation.span, place);
             let value = edit.assign_new_result(&mut load).unwrap();
-            operation_at_mut(&mut edit, site).operands[index] = value;
+            edit.operation_mut(site).operands[index] = value;
             loads.push(load);
         }
         let at = site.index.as_index();
@@ -2141,24 +2140,6 @@ fn flipped_captures(
                 && !before.parameters().as_slice()[index - 1].is_value()
         })
         .collect()
-}
-
-/// The operation recorded at `site`, where the one-past-the-end index names an invoke terminator.
-fn operation_at_mut(edit: &mut FunctionEdit, site: OperationSite) -> &mut Operation {
-    let block = edit.block_mut(site.block);
-    let index = site.index.as_index();
-    if index < block.operations.len() {
-        return &mut block.operations[index];
-    }
-    assert_eq!(
-        index,
-        block.operations.len(),
-        "a specialization site must name an operation or invoke terminator"
-    );
-    match &mut block.terminator.kind {
-        TerminatorKind::Invoke { operation, .. } => operation,
-        _ => unreachable!("a one-past-the-end specialization site must name an invoke"),
-    }
 }
 
 /// Immutable callback parameters invoked in a loop or directly by a self-recursive function.
@@ -2631,7 +2612,7 @@ fn known_closures(
         for cell_use in cells.uses(cell) {
             match cell_use.access {
                 Access::Write(Write::Store) => {
-                    let store = value_cells::operation_at(func, cell_use.site);
+                    let store = func.operation(cell_use.site);
                     let mir::Value::Register(value) = store.operands[0] else {
                         continue 'cells;
                     };

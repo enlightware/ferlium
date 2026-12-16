@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use super::types::written_type;
 use super::{expr::desugar, *};
 use crate::{
-    ast::{Attribute, FunctionAstIndex},
+    ast::{Attribute, FunctionAstIndex, SubscriptAstIndex},
     compiler::error::{
         AttributeTarget, InvalidAttributeKind, InvalidRecursiveTypeKind, InvalidTraitDefinitionKind,
     },
@@ -1097,8 +1097,7 @@ impl PModule {
             let id = output.add_trait_with_visibility(desugared, visibility);
             let trait_id = TraitId::new(output.module_id(), id);
             for (index, function) in default_functions {
-                defaults.insert(FunctionAstIndex::new(functions.len()), (trait_id, index));
-                functions.push(function);
+                defaults.insert(functions.push(function), (trait_id, index));
             }
             env = ModuleEnv::new(output, others).with_capabilities(capabilities);
         }
@@ -1115,9 +1114,9 @@ impl PModule {
         let (subscript_map, projection_subscript_map) =
             subscript_maps(&subscripts, &subscript_member_nodes);
         let module_implementation_indices =
-            module_implementation_indices(functions.len(), &subscript_member_nodes);
+            module_implementation_indices(functions.ids(), &subscript_member_nodes);
         let mut desugared_arena = new_desugared_arena_sized_from_parsed_arena(parsed_arena);
-        let (functions, function_dep_graph): (Vec<ast::DModuleFunction>, Vec<DepGraphNode>) =
+        let (functions, function_dep_graph): (IdVec<_, ast::DModuleFunction>, Vec<DepGraphNode>) =
             process_results(
                 functions.into_iter().map(|f| {
                     f.desugar(
@@ -1146,7 +1145,7 @@ impl PModule {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (subscripts, mut subscript_dep_graphs): (Vec<_>, Vec<_>) =
+        let (subscripts, mut subscript_dep_graphs): (IdVec<_, _>, Vec<_>) =
             subscripts.into_iter().unzip();
         // The members of a subscript are bodies of one signature, so they are inferred together:
         // each depends on the others.
@@ -1201,7 +1200,7 @@ impl PModule {
             subscripts: &subscript_map,
             projection_subscripts: &projection_subscript_map,
         };
-        let (impls, impl_dependencies): (Vec<_>, Vec<_>) = process_results(
+        let (impls, impl_dependencies): (IdVec<_, _>, Vec<_>) = process_results(
             impls.into_iter().map(|i| {
                 i.desugar(
                     &module_names,
@@ -1237,10 +1236,11 @@ impl PModule {
     }
 }
 
+/// The dependency-graph node of each member of each subscript: they follow the functions' nodes.
 fn subscript_member_nodes(
     function_count: usize,
-    subscripts: &[ast::PSubscriptDefinition],
-) -> Vec<Vec<usize>> {
+    subscripts: &IdVec<SubscriptAstIndex, ast::PSubscriptDefinition>,
+) -> IdVec<SubscriptAstIndex, Vec<usize>> {
     let mut next = function_count;
     subscripts
         .iter()
@@ -1259,12 +1259,12 @@ fn subscript_member_nodes(
 }
 
 fn subscript_maps(
-    subscripts: &[ast::PSubscriptDefinition],
-    subscript_member_nodes: &[Vec<usize>],
+    subscripts: &IdVec<SubscriptAstIndex, ast::PSubscriptDefinition>,
+    subscript_member_nodes: &IdVec<SubscriptAstIndex, Vec<usize>>,
 ) -> (SubscriptMap, SubscriptMap) {
     let mut named = FxHashMap::default();
     let mut projection = FxHashMap::default();
-    for (index, subscript) in subscripts.iter().enumerate() {
+    for (index, subscript) in subscripts.iter_enumerated() {
         let target = if subscript.projection_receiver.is_some() {
             &mut projection
         } else {
@@ -1279,17 +1279,17 @@ fn subscript_maps(
 }
 
 fn module_implementation_indices(
-    function_count: usize,
-    subscript_member_nodes: &[Vec<usize>],
+    functions: impl Iterator<Item = FunctionAstIndex>,
+    subscript_member_nodes: &IdVec<SubscriptAstIndex, Vec<usize>>,
 ) -> Vec<ast::ModuleImplementationAstIndex> {
-    let mut indices = (0..function_count)
-        .map(|index| ast::ModuleImplementationAstIndex::Function(ast::FunctionAstIndex::new(index)))
+    let mut indices = functions
+        .map(ast::ModuleImplementationAstIndex::Function)
         .collect::<Vec<_>>();
-    for (subscript_index, member_nodes) in subscript_member_nodes.iter().enumerate() {
+    for (subscript, member_nodes) in subscript_member_nodes.iter_enumerated() {
         indices.extend(member_nodes.iter().enumerate().map(|(member_index, _)| {
             ast::ModuleImplementationAstIndex::SubscriptMember {
-                subscript: ast::SubscriptAstIndex::new(subscript_index),
-                member: ast::SubscriptMemberAstIndex::new(member_index),
+                subscript,
+                member: ast::SubscriptMemberAstIndex::from_index(member_index),
             }
         }));
     }

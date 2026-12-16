@@ -855,12 +855,12 @@ fn module_implementation_emissions<'a>(
         .flat_map(|implementation| match *implementation {
             ast::ModuleImplementationAstIndex::Function(index) => {
                 vec![ModuleImplementationEmission::Function {
-                    function: &source.functions[index.as_index()],
+                    function: &source.functions[index],
                     trait_default: trait_defaults.get(&index).copied(),
                 }]
             }
             ast::ModuleImplementationAstIndex::SubscriptMember { subscript, member } => {
-                let subscript_def = &source.subscripts[subscript.as_index()];
+                let subscript_def = &source.subscripts[subscript];
                 let member_def = &subscript_def.members[member.as_index()];
                 let subscript_id = subscript_ids[subscript.as_index()];
                 let provenance = subscript_member_provenance(member_def, desugared_arena);
@@ -1215,11 +1215,9 @@ fn emit_module_contents(
     }
     let public_functions = source
         .functions
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(index, function)| {
-            function.visibility.is_public()
-                && !trait_defaults.contains_key(&FunctionAstIndex::new(*index))
+            function.visibility.is_public() && !trait_defaults.contains_key(index)
         })
         .map(|(_, function)| function.name);
     let public_subscripts = source
@@ -1309,7 +1307,7 @@ impl ModuleEmission<'_> {
         imp_idx: ImplAstIndex,
         warnings: &mut Vec<CompilationWarning>,
     ) -> Result<(), InternalCompilationError> {
-        let imp = &self.source.impls[imp_idx.as_index()];
+        let imp = &self.source.impls[imp_idx];
         let output = &mut *ctx.output;
         let others = self.others;
         let capabilities = self.capabilities;

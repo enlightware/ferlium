@@ -45,6 +45,7 @@ use crate::{
         ParameterId, ParameterKind, ValueId,
         function::FunctionParts,
         role::ValueRoles,
+        site::OperationSite,
         terminator::{Terminator, TerminatorKind},
         value::{Constant, ConstantId, ConstantPool},
     },
@@ -301,6 +302,25 @@ impl FunctionEdit {
 
     pub(crate) fn block_mut(&mut self, block: BlockId) -> &mut EditBlock {
         &mut self.blocks[block]
+    }
+
+    /// The operation at `site`, an `invoke`'s operation taking the index past the block's
+    /// operations.
+    pub(crate) fn operation_mut(&mut self, site: OperationSite) -> &mut Operation {
+        let block = self.block_mut(site.block);
+        let index = site.index.as_index();
+        if index < block.operations.len() {
+            return &mut block.operations[index];
+        }
+        assert_eq!(
+            index,
+            block.operations.len(),
+            "an operation site names an operation or the invoke terminator"
+        );
+        match &mut block.terminator.kind {
+            TerminatorKind::Invoke { operation, .. } => operation,
+            _ => unreachable!("an operation site past the operations is the invoked one"),
+        }
     }
 
     /// Appends an empty block, terminated by `terminator`.

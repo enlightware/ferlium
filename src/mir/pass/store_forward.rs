@@ -49,7 +49,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{
     local_cells::{self, Access, LocalCells, Transfer},
     site::{OperationIndex, OperationSite},
-    value_cells::{Definition, EvidenceClosure, ValueCell, ValueCells, operation_at},
+    value_cells::{Definition, EvidenceClosure, ValueCell, ValueCells},
 };
 use crate::{
     hir::function::ArgConvention,
@@ -148,7 +148,7 @@ pub(crate) fn forward_stored_values(func: &Function, env: ModuleEnv<'_>) -> Opti
             *forwarded_reads.entry(cell).or_default() += 1;
             match (cell_use.access, target) {
                 (Access::Read(local_cells::Read::Load), Target::Value(_) | Target::Constant(_)) => {
-                    if let Some(result) = operation_at(func, at).result_id() {
+                    if let Some(result) = func.operation(at).result_id() {
                         let stored = match target {
                             Target::Value(value) => value.clone(),
                             Target::Constant(id) => mir::Value::Constant(*id),

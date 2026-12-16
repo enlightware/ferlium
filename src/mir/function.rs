@@ -12,6 +12,7 @@ use crate::{
     mir::{
         self, DebugLocation, Operation, ParameterId, ResultTransport, ValueId, operation,
         role::ValueRoles,
+        site::OperationSite,
         terminator::{Terminator, TerminatorKind},
         value::{Constant, ConstantId},
     },
@@ -234,6 +235,25 @@ impl Function {
 
     pub fn block(&self, block: BlockId) -> &BasicBlock {
         &self.blocks[block]
+    }
+
+    /// The operation at `site`, an `invoke`'s operation taking the index past the block's
+    /// operations.
+    pub(crate) fn operation(&self, site: OperationSite) -> &Operation {
+        let block = self.block(site.block);
+        let index = site.index.as_index();
+        if let Some(operation) = block.operations().get(index) {
+            return operation;
+        }
+        assert_eq!(
+            index,
+            block.operations().len(),
+            "an operation site names an operation or the invoke terminator"
+        );
+        match &block.terminator().kind {
+            TerminatorKind::Invoke { operation, .. } => operation,
+            _ => unreachable!("an operation site past the operations is the invoked one"),
+        }
     }
 
     /// Renders this function and records the spans of each non-synthesized operation and

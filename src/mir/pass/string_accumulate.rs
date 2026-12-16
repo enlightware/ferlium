@@ -230,8 +230,7 @@ pub(crate) fn fuse_static_string_appends(
     let mut replacements = FxHashMap::default();
     let mut removals: FxHashMap<BlockId, FxHashSet<OperationIndex>> = FxHashMap::default();
     for fusion in fusions {
-        let mut push =
-            func.block(fusion.push.block).operations()[fusion.push.index.as_index()].clone();
+        let mut push = func.operation(fusion.push).clone();
         push.operands[0] = mir::Value::Function(functions.push_static);
         push.operands[2] = mir::Value::Register(fusion.text);
         let OperationKind::Call { ty, metadata, .. } = &mut push.kind else {
@@ -267,8 +266,7 @@ fn plan_static_append(
     functions: StringFunctions,
     materialization: OperationSite,
 ) -> Option<StaticAppend> {
-    let operation =
-        &func.block(materialization.block).operations()[materialization.index.as_index()];
+    let operation = func.operation(materialization);
     let [
         mir::Value::Function(_),
         mir::Value::Register(text),
@@ -294,7 +292,7 @@ fn plan_static_append(
         let UseSite::Operation { site, operand } = *use_site else {
             return None;
         };
-        let candidate = &func.block(site.block).operations()[site.index.as_index()];
+        let candidate = func.operation(site);
         if operand == 2
             && is_direct_call(candidate, functions.push)
             && candidate.operands.get(2) == Some(&mir::Value::Register(*rendered))
@@ -365,8 +363,7 @@ pub(crate) fn fuse_static_string_equalities(
     let mut replacements = FxHashMap::default();
     let mut removals: FxHashMap<BlockId, FxHashSet<OperationIndex>> = FxHashMap::default();
     for fusion in fusions {
-        let call =
-            &func.block(fusion.comparison.block).operations()[fusion.comparison.index.as_index()];
+        let call = func.operation(fusion.comparison);
         let mut comparison = Operation::compare_eq(
             call.span,
             fusion.scrutinee,
@@ -824,7 +821,7 @@ fn static_initialization(
     {
         return None;
     }
-    let operation = &func.block(store.block).operations()[store.index.as_index()];
+    let operation = func.operation(*store);
     let [mir::Value::Constant(id), mir::Value::Register(destination)] = operation.operands.as_ref()
     else {
         return None;

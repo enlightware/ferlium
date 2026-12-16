@@ -460,7 +460,7 @@ pub(crate) fn forward_variant_branches(func: &Function) -> Option<Function> {
         let Some(states) = tags.get(storage) else {
             continue;
         };
-        if let ExitTag::Known(tag) = states[block.as_index()] {
+        if let ExitTag::Known(tag) = states[block] {
             let target = cases
                 .iter()
                 .find_map(|(case, target)| (*case == tag).then_some(*target))
@@ -497,7 +497,7 @@ struct VariantFacts<'a> {
     uses: &'a FxHashMap<ValueId, VariantUses>,
     extract_uses: &'a FxHashMap<ValueId, usize>,
     tag_loads: &'a FxHashMap<ValueId, (ValueId, OperationSite)>,
-    tags: &'a FxHashMap<ValueId, Vec<ExitTag>>,
+    tags: &'a FxHashMap<ValueId, IdVec<BlockId, ExitTag>>,
 }
 
 fn plan_variant_join(func: &Function, join: BlockId, facts: &VariantFacts<'_>) -> Option<Forward> {
@@ -612,7 +612,7 @@ fn plan_variant_join(func: &Function, join: BlockId, facts: &VariantFacts<'_>) -
     // redirected rather than the storing blocks. A path that does not agree on one tag is crossed
     // only through edge cleanup, as the store trees of nested constructors require.
     let tags = &tags[storage];
-    let reaching = reaching_sources(func, join, incoming, |block| match tags[block.as_index()] {
+    let reaching = reaching_sources(func, join, incoming, |block| match tags[block] {
         ExitTag::Known(tag) => Step::Source(tag),
         ExitTag::Unknown => Step::Cross,
         ExitTag::Unreached => Step::Refuse,
@@ -797,8 +797,7 @@ pub(crate) fn shadow_variant_tag_tests(func: &Function, env: ModuleEnv<'_>) -> O
     }
 
     // Insertions after each site, and a flag per tested (storage, case).
-    let span_at =
-        |site: OperationSite| func.block(site.block).operations()[site.index.as_index()].span;
+    let span_at = |site: OperationSite| func.operation(site).span;
     let mut edit = FunctionEdit::new(func.clone());
     let mut flags: FxHashMap<(ValueId, Ustr), ValueId> = FxHashMap::default();
     let mut inserted: FxHashMap<OperationSite, Vec<Operation>> = FxHashMap::default();
@@ -1194,9 +1193,9 @@ fn exit_tags(
     storage: ValueId,
     stores: &[Stored<Option<Ustr>>],
     incoming: &IdVec<BlockId, Vec<BlockId>>,
-) -> Vec<ExitTag> {
+) -> IdVec<BlockId, ExitTag> {
     // Stores are listed in operation order, so the last one in a block is the one it leaves.
-    let mut stored = vec![None; incoming.len()];
+    let mut stored = IdVec::<BlockId, _>::from_elem(None, incoming.len());
     // Re-entering an allocation starts a fresh lifetime, even on a loop backedge.
     for block in func.blocks() {
         if func
@@ -1205,29 +1204,29 @@ fn exit_tags(
             .iter()
             .any(|op| op.result_id() == Some(storage))
         {
-            stored[block.as_index()] = Some(None);
+            stored[block] = Some(None);
         }
     }
     for store in stores {
-        stored[store.block.as_index()] = Some(store.value);
+        stored[store.block] = Some(store.value);
     }
-    let mut tags = vec![ExitTag::Unreached; incoming.len()];
+    let mut tags = IdVec::<BlockId, _>::from_elem(ExitTag::Unreached, incoming.len());
     let mut changed = true;
     while changed {
         changed = false;
         for block in func.blocks() {
-            let tag = match stored[block.as_index()] {
+            let tag = match stored[block] {
                 Some(Some(tag)) => ExitTag::Known(tag),
                 Some(None) => ExitTag::Unknown,
                 None if block == func.entry() => ExitTag::Unknown,
                 None => incoming[block]
                     .iter()
                     .fold(ExitTag::Unreached, |tag, predecessor| {
-                        tag.meet(tags[predecessor.as_index()])
+                        tag.meet(tags[*predecessor])
                     }),
             };
-            if tag != tags[block.as_index()] {
-                tags[block.as_index()] = tag;
+            if tag != tags[block] {
+                tags[block] = tag;
                 changed = true;
             }
         }

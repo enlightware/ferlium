@@ -9,7 +9,7 @@ use crate::compiler::error::{
     AttributeTarget, CompilationErrorImpl, InvalidAttributeKind, InvalidRecursiveTypeKind,
     UnsafeFeature,
 };
-use crate::module::{TypeItem, WrittenType};
+use crate::module::{TypeItem, WrittenType, id::Id};
 use crate::std::{array::array_type_def, value::NO_DERIVE_VALUE_ATTRIBUTE};
 use crate::types::never::reject_reserved_name;
 use crate::types::r#type::{
@@ -2296,9 +2296,10 @@ fn local_function_sccs(fn_dep_graph: &[DepGraphNode], sccs: Vec<Vec<usize>>) -> 
                     .first()
                     .is_some_and(|index| fn_dep_graph[*index].0.contains(index));
             ast::FunctionScc {
+                // The graph's nodes are the impl's functions, in order.
                 functions: functions
                     .into_iter()
-                    .map(ast::FunctionAstIndex::new)
+                    .map(ast::FunctionAstIndex::from_index)
                     .collect(),
                 recursive,
             }

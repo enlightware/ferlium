@@ -45,7 +45,7 @@ use super::{
     provenance::{AddressorSummary, PlaceOrigins},
     site::{OperationIndex, OperationSite},
     stack_region,
-    value_cells::{self, Definition, ValueCells},
+    value_cells::{Definition, ValueCells},
 };
 use crate::{
     hir::function::ArgConvention,
@@ -121,7 +121,7 @@ impl LoopStorage {
         let insertion_limit = restores.iter().try_fold(
             func.block(natural.preheader).operations().len(),
             |latest, site| {
-                let operation = &func.block(site.block).operations()[site.index.as_index()];
+                let operation = func.operation(*site);
                 let mir::Value::Register(marker) = operation.operands[0] else {
                     return None;
                 };
@@ -345,43 +345,42 @@ fn hoist_invariant_loads(
     let dominance = &analysis.dominance;
     let loops = &analysis.loops;
     let (definitions, allocas) = definitions(func);
-    let mut candidates: Vec<_> = func
-        .blocks()
-        .flat_map(|block| {
-            func.block(block)
-                .operations()
-                .iter()
-                .enumerate()
-                .filter_map(move |(index, operation)| {
-                    matches!(operation.kind, OperationKind::Load | OperationKind::Memcpy).then_some(
-                        OperationSite {
-                            block,
-                            index: OperationIndex::from_index(index),
-                        },
-                    )
-                })
-        })
-        .filter(|site| {
-            let source = &func.block(site.block).operations()[site.index.as_index()].operands[0];
-            loops.iter().any(|natural| {
-                natural.blocks.contains(&site.block)
-                    && invariant_place(
-                        source,
-                        func,
-                        &definitions,
-                        dominance,
-                        natural,
-                        &mut Vec::new(),
-                    )
+    let mut candidates: Vec<_> =
+        func.blocks()
+            .flat_map(|block| {
+                func.block(block)
+                    .operations()
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, operation)| {
+                        matches!(operation.kind, OperationKind::Load | OperationKind::Memcpy)
+                            .then_some(OperationSite {
+                                block,
+                                index: OperationIndex::from_index(index),
+                            })
+                    })
             })
-        })
-        .collect();
+            .filter(|site| {
+                let source = &func.operation(*site).operands[0];
+                loops.iter().any(|natural| {
+                    natural.blocks.contains(&site.block)
+                        && invariant_place(
+                            source,
+                            func,
+                            &definitions,
+                            dominance,
+                            natural,
+                            &mut Vec::new(),
+                        )
+                })
+            })
+            .collect();
     if candidates.is_empty() {
         return None;
     }
     let roles = ValueRoles::derive(func);
     candidates.retain(|site| {
-        let operation = &func.block(site.block).operations()[site.index.as_index()];
+        let operation = func.operation(*site);
         let ty = match operation.kind {
             OperationKind::Memcpy => match roles
                 .get(&operation.operands[1], func.constants())
@@ -412,7 +411,7 @@ fn hoist_invariant_loads(
     let tracked: FxHashSet<_> = candidates
         .iter()
         .flat_map(|site| {
-            let operation = &func.block(site.block).operations()[site.index.as_index()];
+            let operation = func.operation(*site);
             operation
                 .operands
                 .iter()
@@ -474,7 +473,7 @@ fn hoist_invariant_loads(
     let mut moved: FxHashMap<OperationSite, BlockId> = FxHashMap::default();
     let mut ordered = Vec::new();
     for site in candidates {
-        let operation = &func.block(site.block).operations()[site.index.as_index()];
+        let operation = func.operation(site);
         let source = &operation.operands[0];
         let Some(origin) = origins.origin_of(source) else {
             continue;
@@ -583,9 +582,9 @@ fn hoist_invariant_loads(
             }
             let insertion =
                 if storage.is_some() {
-                    let base = projections.first().map_or(source, |site| {
-                        &func.block(site.block).operations()[site.index.as_index()].operands[0]
-                    });
+                    let base = projections
+                        .first()
+                        .map_or(source, |site| &func.operation(*site).operands[0]);
                     inputs.push(base);
                     let roots = roots.get_or_init(|| PlaceRoots::of(func));
                     let preheader_writes = preheader_writes
@@ -622,9 +621,9 @@ fn hoist_invariant_loads(
                     // A read without storage defines only a value. Place it as early as its source
                     // allows, ahead of any marker the loop restores, where a call hoisted after it can
                     // take it.
-                    let base = projections.first().map_or(source, |site| {
-                        &func.block(site.block).operations()[site.index.as_index()].operands[0]
-                    });
+                    let base = projections
+                        .first()
+                        .map_or(source, |site| &func.operation(*site).operands[0]);
                     inputs.push(base);
                     let roots = roots.get_or_init(|| PlaceRoots::of(func));
                     let preheader_writes = preheader_writes
@@ -670,7 +669,7 @@ fn hoist_invariant_loads(
                 index: insertion,
             })
             .or_default()
-            .push(func.block(site.block).operations()[site.index.as_index()].clone());
+            .push(func.operation(site).clone());
     }
     let mut edit = FunctionEdit::new(func.clone());
     for block in func.blocks() {
@@ -728,7 +727,7 @@ fn invariant_place(
     {
         return false;
     }
-    let operation = &func.block(site.block).operations()[site.index.as_index()];
+    let operation = func.operation(site);
     if matches!(operation.kind, OperationKind::Alloca { .. }) {
         // These are the same source-root restrictions checked by the full proof below. Reject
         // them before deriving roles, provenance and accesses for a body with no other candidate.
@@ -1005,9 +1004,7 @@ fn invariant_cell<'f>(
     }
     match cell.definition {
         Definition::Constant(_) | Definition::Function(_) => {}
-        Definition::Value(_) => {
-            inputs.push(&value_cells::operation_at(func, cell.site).operands[0])
-        }
+        Definition::Value(_) => inputs.push(&func.operation(cell.site).operands[0]),
         // A closure's evidence is released by its drop, which stays in the loop.
         Definition::Copy(_) | Definition::Closure { .. } => return false,
     }
@@ -1299,7 +1296,7 @@ fn apply_hoist(func: &Function, hoist: Hoist) -> Function {
     let operations: Vec<_> = hoist
         .operations
         .iter()
-        .map(|site| func.block(site.block).operations()[site.index.as_index()].clone())
+        .map(|site| func.operation(*site).clone())
         .collect();
     // Every moved operation is in the loop, so removals leave the preheader's indices intact.
     let mut removed = hoist.operations;

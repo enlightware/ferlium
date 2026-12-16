@@ -419,7 +419,7 @@ pub(super) fn emit_auto_value_impls(
     output: &mut Module,
     solver_arena: &mut NodeArena,
     others: &Modules,
-    explicit_impls: &[ast::DTraitImpl],
+    explicit_impls: &IdVec<ast::ImplAstIndex, ast::DTraitImpl>,
 ) -> Result<(), InternalCompilationError> {
     let value_trait_id = ModuleEnv::new(output, others).expect_std_trait_id(VALUE_TRAIT_NAME);
     let type_defs = output.type_def_ids().collect::<Vec<_>>();

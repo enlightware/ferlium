@@ -436,7 +436,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn operation(&self, site: OperationSite) -> &Operation {
-        &self.func.block(site.block).operations()[site.index.as_index()]
+        self.func.operation(site)
     }
 }
 

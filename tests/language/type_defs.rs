@@ -859,7 +859,7 @@ fn parse_generic_types_in_function_signatures() {
         }
     "# });
 
-    let function = &module.functions[0];
+    let function = &module.functions[ast::FunctionAstIndex::new(0)];
     let (_, arg_ty, _) = function.args[0].ty.as_ref().unwrap();
     assert_applied_path_is!(arg_ty, ["Option"], [["string"]]);
 
@@ -902,7 +902,7 @@ fn parse_generic_trait_impl_headers() {
         }
     "# });
 
-    let inferred_header = &module.impls[0];
+    let inferred_header = &module.impls[ast::ImplAstIndex::new(0)];
     assert_eq!(
         inferred_header
             .generic_params
@@ -922,7 +922,7 @@ fn parse_generic_trait_impl_headers() {
         [["I"], ["T"], ["O"]]
     );
 
-    let explicit_header = &module.impls[1];
+    let explicit_header = &module.impls[ast::ImplAstIndex::new(1)];
     assert_eq!(
         explicit_header
             .generic_params
@@ -947,7 +947,7 @@ fn parse_generic_trait_impl_headers() {
     assert_eq!(explicit_for_trait.output_types[0].name.0, ustr("Item"));
     assert_path_is!(&explicit_for_trait.output_types[0].ty.0, ["O"]);
 
-    let specified_multi_input = &module.impls[2];
+    let specified_multi_input = &module.impls[ast::ImplAstIndex::new(2)];
     assert!(specified_multi_input.generic_params.is_empty());
     let specified_for_trait = specified_multi_input.for_trait.as_ref().unwrap();
     assert_eq!(specified_for_trait.input_types.len(), 2);
@@ -981,7 +981,7 @@ fn parse_trait_impl_where_clauses() {
         }
     "# });
 
-    let imp = &module.impls[0];
+    let imp = &module.impls[ast::ImplAstIndex::new(0)];
     assert_eq!(
         imp.generic_params
             .type_params()

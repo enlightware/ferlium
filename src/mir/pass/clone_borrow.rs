@@ -137,7 +137,7 @@ fn borrow_once(
     let origins = PlaceOrigins::of(func, summary_of);
     let mut tracked = FxHashSet::default();
     candidates.retain(|(site, destination)| {
-        let operation = &func.block(site.block).operations()[site.index.as_index()];
+        let operation = func.operation(*site);
         let Some(source) = origins
             .origin_of(&operation.operands[0])
             .map(|origin| origin.root)
@@ -235,7 +235,7 @@ fn borrow_once(
     let mut cleanups = Vec::new();
     let mut preserving_restores = FxHashMap::default();
     for (site, holders) in candidates {
-        let operation = &func.block(site.block).operations()[site.index.as_index()];
+        let operation = func.operation(site);
         let source = origins
             .origin_of(&operation.operands[0])
             .map(|origin| origin.root)
@@ -543,9 +543,7 @@ fn lifetime(
     }
     // State 0 is absent; state `h + 1` means `holders[h]` holds the copy.
     let mut visited = func.block_table(vec![false; holders.ids.len() + 1]);
-    let OperationKind::Clone { ty: cloned } =
-        func.block(clone.block).operations()[clone.index.as_index()].kind
-    else {
+    let OperationKind::Clone { ty: cloned } = func.operation(clone).kind else {
         unreachable!("candidate is a clone")
     };
     // Every holder is initialized only by this lifetime, so it is absent whenever it does not hold

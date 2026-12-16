@@ -126,13 +126,14 @@ impl ImplSchedule {
             }
         }
 
-        let mut candidates = impl_requires
-            .into_iter()
-            .enumerate()
-            .map(|(position, requires)| CandidateInfo {
-                candidate: Candidate::Impl(ImplAstIndex::from_index(position)),
+        let mut candidates = source
+            .impls
+            .iter_enumerated()
+            .zip(impl_requires)
+            .map(|((index, imp), requires)| CandidateInfo {
+                candidate: Candidate::Impl(index),
                 requires,
-                span: source.impls[position].span,
+                span: imp.span,
             })
             .chain(
                 helpers
@@ -301,7 +302,7 @@ impl ImplSchedule {
                     info.span,
                     blockers
                         .iter()
-                        .map(|index| emission.source.impls[index.as_index()].span)
+                        .map(|index| emission.source.impls[*index].span)
                         .collect(),
                 ))
             })
@@ -504,7 +505,7 @@ fn scc_span(source: &ast::DModule, scc: &ast::ModuleImplementationScc) -> Locati
         .map(|implementation| match *implementation {
             ModuleImplementationAstIndex::Function(index) => function_span(source, index),
             ModuleImplementationAstIndex::SubscriptMember { subscript, .. } => {
-                source.subscripts[subscript.as_index()].span
+                source.subscripts[subscript].span
             }
         })
         .min_by_key(Location::start)
@@ -512,5 +513,5 @@ fn scc_span(source: &ast::DModule, scc: &ast::ModuleImplementationScc) -> Locati
 }
 
 fn function_span(source: &ast::DModule, index: FunctionAstIndex) -> Location {
-    source.functions[index.as_index()].span
+    source.functions[index].span
 }

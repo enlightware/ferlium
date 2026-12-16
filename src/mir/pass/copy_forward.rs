@@ -320,7 +320,7 @@ pub(crate) fn forward_redundant_storage(
             continue;
         }
         let first = &forwarded_initializations[start];
-        let producer = operation_at(func, first.producer_site);
+        let producer = func.operation(first.producer_site);
         let mut current = start;
         let mut last_safe = None;
         let mut chain = Vec::new();
@@ -566,10 +566,6 @@ fn initialization_destination_index(operation: &Operation) -> Option<usize> {
         OperationKind::Call { .. } => operation.operands.len().checked_sub(1),
         _ => None,
     }
-}
-
-fn operation_at(func: &Function, site: OperationSite) -> &Operation {
-    &func.block(site.block).operations()[site.index.as_index()]
 }
 
 #[allow(clippy::too_many_arguments)]

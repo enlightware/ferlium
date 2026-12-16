@@ -20,7 +20,7 @@ use crate::{
         FormatWith, write_identifier, write_identifier_list, write_with_separator_and_format_fn,
     },
     hir::value::LiteralValue,
-    module::{ModuleEnv, Visibility},
+    module::{ModuleEnv, Visibility, id::IdVec},
     types::{effects::EffType, mutability::FormatInFnArg, r#type::Type},
 };
 
@@ -313,15 +313,11 @@ pub type PTraitImplFor = TraitImplFor<Parsed>;
 /// An AST trait implementation header after desugaring
 pub type DTraitImplFor = TraitImplFor<Desugared>;
 
-/// Index of a function in an AST-local function list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, new)]
-pub struct FunctionAstIndex(usize);
-
-impl FunctionAstIndex {
-    pub fn as_index(self) -> usize {
-        self.0
-    }
-}
+define_id_type!(
+    /// Index of a function in an AST-local function list.
+    #[derive(PartialOrd, Ord)]
+    FunctionAstIndex
+);
 
 define_id_type!(
     /// Index of an impl in an AST-local impl list.
@@ -329,25 +325,17 @@ define_id_type!(
     ImplAstIndex
 );
 
-/// Index of a subscript in an AST-local subscript list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, new)]
-pub struct SubscriptAstIndex(usize);
+define_id_type!(
+    /// Index of a subscript in an AST-local subscript list.
+    #[derive(PartialOrd, Ord)]
+    SubscriptAstIndex
+);
 
-impl SubscriptAstIndex {
-    pub fn as_index(self) -> usize {
-        self.0
-    }
-}
-
-/// Index of a member in an AST-local subscript member list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, new)]
-pub struct SubscriptMemberAstIndex(usize);
-
-impl SubscriptMemberAstIndex {
-    pub fn as_index(self) -> usize {
-        self.0
-    }
-}
+define_id_type!(
+    /// Index of a member in an AST-local subscript member list.
+    #[derive(PartialOrd, Ord)]
+    SubscriptMemberAstIndex
+);
 
 /// Index of a module implementation body participating in module-level SCCs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -423,9 +411,9 @@ pub type DTraitImpl = TraitImpl<Desugared>;
 #[derive(Debug, Clone)]
 pub struct Module<P: Phase> {
     pub traits: Vec<P::TraitInModule>,
-    pub functions: Vec<ModuleFunction<P>>,
-    pub subscripts: Vec<SubscriptDefinition<P>>,
-    pub impls: Vec<TraitImpl<P>>,
+    pub functions: IdVec<FunctionAstIndex, ModuleFunction<P>>,
+    pub subscripts: IdVec<SubscriptAstIndex, SubscriptDefinition<P>>,
+    pub impls: IdVec<ImplAstIndex, TraitImpl<P>>,
     pub type_aliases: Vec<P::TypeAliasInModule>,
     pub type_defs: Vec<P::TypeDefInModule>,
     pub uses: Vec<UseTree>,
@@ -439,19 +427,19 @@ impl<P: Phase> Module<P> {
     }
     pub fn single_function(function: ModuleFunction<P>) -> Self {
         Self {
-            functions: vec![function],
+            functions: IdVec::from([function]),
             ..Self::default()
         }
     }
     pub fn single_subscript(subscript: SubscriptDefinition<P>) -> Self {
         Self {
-            subscripts: vec![subscript],
+            subscripts: IdVec::from([subscript]),
             ..Self::default()
         }
     }
     pub fn single_impl(imp: TraitImpl<P>) -> Self {
         Self {
-            impls: vec![imp],
+            impls: IdVec::from([imp]),
             ..Self::default()
         }
     }
@@ -526,9 +514,9 @@ impl<P: Phase> Default for Module<P> {
     fn default() -> Self {
         Self {
             traits: Vec::new(),
-            functions: Vec::new(),
-            subscripts: Vec::new(),
-            impls: Vec::new(),
+            functions: IdVec::new(),
+            subscripts: IdVec::new(),
+            impls: IdVec::new(),
             type_aliases: Vec::new(),
             type_defs: Vec::new(),
             uses: Vec::new(),

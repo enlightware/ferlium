@@ -147,7 +147,7 @@ fn function_attributes_are_parsed() {
         fn with_attributes() {}
     "# });
 
-    let attributes = &module.functions[0].attributes;
+    let attributes = &module.functions[ast::FunctionAstIndex::new(0)].attributes;
     assert_eq!(attributes.len(), 2);
     assert_eq!(attributes[0].path.0, ustr("flag"));
     assert_eq!(attributes[1].path.0, ustr("path"));

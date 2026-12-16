@@ -440,7 +440,7 @@ fn expand_drops(
     let definitions = definitions(func);
     let mut expansions = Vec::with_capacity(drops.len());
     for &site in drops {
-        let operation = &func.block(site.block).operations()[site.index.as_index()];
+        let operation = func.operation(site);
         let OperationKind::Drop { ty } = operation.kind else {
             unreachable!("only drops are expanded")
         };
@@ -707,11 +707,7 @@ fn split(
     // their speculative drops are the only expansions left in the worklist.
     let mut roots_to_expand = Vec::new();
     expanded.retain(|site| {
-        binding(
-            &func.block(site.block).operations()[site.index.as_index()].operands[0],
-            &bindings,
-        )
-        .is_some_and(|place| {
+        binding(&func.operation(*site).operands[0], &bindings).is_some_and(|place| {
             if candidates.contains_key(&place.root) {
                 roots_to_expand.push(place.root);
                 true
