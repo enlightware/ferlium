@@ -1299,6 +1299,76 @@ mod tests {
     }
 
     #[test]
+    fn missing_statement_separator_highlights_the_closing_brace() {
+        let mut compiler = Compiler::new();
+        for (prefix, suffix) in [
+            ("use std::{Option}", " 1"),
+            ("for é in 0..3 { () }", " // }\n42"),
+            ("fn f() { for i in 0..3 { () }", " /* } */ let a = 2; a }"),
+            ("loop { break }", " true"),
+            ("if true { () }", " 42"),
+            (
+                "if false { () } else if true { () } else { () }",
+                " let x = 1; x",
+            ),
+            ("match true { true => (), false => () }", " 42"),
+            ("{ () }", " 42"),
+            ("let r = { a: 1 }", " /* } */ r.a"),
+            ("struct S { a: int } let r = S { a: 1 }", " r.a"),
+            ("for i in 0..3 { if true { () } }", "\nfor j in 0..2 { () }"),
+        ] {
+            let source = format!("{prefix}{suffix}");
+            let report = compiler.compile_report(&source);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{source}: {:?}", report.diagnostics)
+            };
+            assert_eq!(error.severity, DiagnosticSeverity::Error);
+            assert_eq!(
+                error.text, "Insert `;` after this closing brace",
+                "{source}"
+            );
+            let end = prefix.chars().count() as u32;
+            assert_eq!((error.from, error.to), (end - 1, end));
+            let repaired = compiler.compile_report(&format!("{prefix};{suffix}"));
+            assert!(
+                repaired.succeeded && repaired.diagnostics.is_empty(),
+                "{source}: {:?}",
+                repaired.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn missing_statement_separator_reports_one_repair_at_a_time() {
+        let mut compiler = Compiler::new();
+        for (prefix, suffix) in [
+            ("for i in 0..3 { () }", " for j in 0..2 { () } 42"),
+            ("for i in 0..3 { () }; for j in 0..2 { () }", " 42"),
+            ("for i in 0..3 { () }", " 42 +"),
+            (
+                "fn f() { for i in 0..3 { () }",
+                " 1 } fn g() { let a = 1 a }",
+            ),
+        ] {
+            let source = format!("{prefix}{suffix}");
+            let report = compiler.compile_report(&source);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{source}: {:?}", report.diagnostics)
+            };
+            assert_eq!(
+                error.text, "Insert `;` after this closing brace",
+                "{source}"
+            );
+            assert_eq!(error.to as usize, prefix.len());
+        }
+        assert!(
+            compiler
+                .compile_report("for i in 0..3 { () }; for j in 0..2 { () }; 42")
+                .succeeded
+        );
+    }
+
+    #[test]
     fn scalar_indexing_highlights_the_full_access() {
         let mut compiler = Compiler::new();
         let unknown = "Cannot determine the type of this element";

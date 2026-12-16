@@ -1174,7 +1174,7 @@ impl CompilerSession {
             .add_source(name.to_string(), src.to_string());
         let ty = DEFINED_TYPE_PARSER
             .parse(source_id, &mut errors, &mut arena, src)
-            .map_err(|e| describe_parse_error(e, source_id))?;
+            .map_err(|e| describe_parse_error(e, source_id, src))?;
         Ok((ty, source_id))
     }
 
@@ -1208,7 +1208,7 @@ impl CompilerSession {
             .add_source(name.to_string(), src.to_string());
         let ty = HOLED_TYPE_PARSER
             .parse(source_id, &mut errors, &mut arena, src)
-            .map_err(|e| describe_parse_error(e, source_id))?;
+            .map_err(|e| describe_parse_error(e, source_id, src))?;
         Ok((ty, source_id))
     }
 

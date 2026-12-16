@@ -93,6 +93,7 @@ fn pretty_print_parse_errors(errors: &[LocatedError], source_table: &SourceTable
     for (text, span) in errors {
         let span = Span(*span);
         Report::build(ReportKind::Error, span)
+            .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
             .with_message(format!("Parse error: {text}.",))
             .with_label(Label::new(span).with_color(Color::Blue))
             .finish()

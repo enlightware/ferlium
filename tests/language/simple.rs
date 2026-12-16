@@ -399,6 +399,74 @@ fn let_destructuring() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn invalid_token_span_covers_a_whole_unicode_character() {
+    let mut session = TestSession::new();
+    let source = "let é = 1; 💀";
+    let CompilationErrorImpl::ParsingFailed(errors) = session.fail_compilation(source).into_inner()
+    else {
+        panic!("expected a parse error")
+    };
+    assert_eq!(&source[errors[0].1.as_range()], "💀");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn missing_statement_separator() {
+    let mut session = TestSession::new();
+    session.allow_unsafe();
+    for source in [
+        "let mut s = 0; for i in 0..3 { s += i }\ns",
+        "loop { break } 3",
+        "if true { () } 3",
+        "if true { () } else { () } 3",
+        "match true { true => (), false => () } 3",
+        "{ () } 3",
+        "effects_unsafe { () } 3",
+        "{ a: 1 } 3",
+        "let r = { a: 3 } r.a",
+        "struct S { a: int } S { a: 1 } 3",
+        "struct S { a: int } let r = S { a: 3 } r.a",
+        "let f = || { 3 } f()",
+    ] {
+        let CompilationErrorImpl::ParsingFailed(errors) =
+            session.fail_compilation(source).into_inner()
+        else {
+            panic!("expected a parse error for {source}")
+        };
+        let [(message, span)] = errors.as_slice() else {
+            panic!("{errors:?}")
+        };
+        assert_eq!(message, "Insert `;` after this closing brace", "{source}");
+        assert_eq!(&source[span.as_range()], "}");
+        let mut repaired = source.to_owned();
+        repaired.insert(span.end_usize(), ';');
+        assert_val_eq!(session.run(&repaired), int(3));
+    }
+
+    for source in [
+        "1 // }\n42",
+        r#""}" 42"#,
+        "fn f() { 1 } else { 2 }",
+        "let x = 1 x",
+        "for i in 0..3 { () } else { () }",
+        "for i in 0..3 { () }; let a = 1 a",
+    ] {
+        let CompilationErrorImpl::ParsingFailed(errors) =
+            session.fail_compilation(source).into_inner()
+        else {
+            panic!("expected a parse error")
+        };
+        assert!(
+            errors
+                .iter()
+                .all(|(message, _)| !message.contains("after this closing brace")),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn for_loop_destructuring() {
     let mut session = TestSession::new();
     assert_val_eq!(

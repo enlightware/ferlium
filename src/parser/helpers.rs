@@ -822,12 +822,13 @@ fn resolve_token_names(names: Vec<String>) -> Vec<String> {
 pub(crate) fn describe_parse_error(
     error: ParseError<usize, Token<'_>, LocatedError>,
     source_id: SourceId,
+    source: &str,
 ) -> LocatedError {
     use ParseError::*;
     match error {
         InvalidToken { location } => (
             "invalid token".to_string(),
-            span(location, location + 1, source_id),
+            span(location, source.ceil_char_boundary(location + 1), source_id),
         ),
         UnrecognizedEof { location, expected } => (
             if expected.len() > 1 {

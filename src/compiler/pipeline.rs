@@ -3,7 +3,8 @@
 
 use std::{mem, rc::Rc, sync::LazyLock};
 
-use lalrpop_util::ErrorRecovery;
+use lalrpop_util::{ErrorRecovery, ParseError};
+use regex::Regex;
 
 use crate::{
     Location, SourceId, SourceTable,
@@ -556,14 +557,9 @@ fn parse_module(
     source_id: SourceId,
     accept_unstable: bool,
 ) -> Result<(ast::PModule, ast::PExprArena), Vec<LocatedError>> {
-    let mut errors = Vec::new();
-    let mut arena = new_ast_arena_sized_from_source(src);
-    let module = MODULE_PARSER
-        .parse(source_id, &mut errors, &mut arena, src)
-        .map_err(|error| vec![describe_parse_error(error, source_id)])?;
-    describe_recovered_errors(errors, source_id)?;
-    // TODO: change the last line to an unwrap once the grammar is fully error-tolerant.
-    check_expr_nesting(&arena)?;
+    let (module, arena) = parse_source(src, source_id, |input, errors, arena| {
+        MODULE_PARSER.parse(source_id, errors, arena, input)
+    })?;
     if !accept_unstable {
         validate_no_unstable(&module, [].iter(), &arena)?;
     }
@@ -576,14 +572,9 @@ pub fn parse_module_and_expr(
     source_id: SourceId,
     accept_unstable: bool,
 ) -> Result<(ast::PModule, Option<ast::PExprId>, ast::PExprArena), Vec<LocatedError>> {
-    let mut errors = Vec::new();
-    let mut arena = new_ast_arena_sized_from_source(src);
-    let module_and_expr = MODULE_AND_BLOCK_CONTENT_PARSER
-        .parse(source_id, &mut errors, &mut arena, src)
-        .map_err(|error| vec![describe_parse_error(error, source_id)])?;
-    describe_recovered_errors(errors, source_id)?;
-    // TODO: revisit once the grammar is fully error-tolerant.
-    check_expr_nesting(&arena)?;
+    let (module_and_expr, arena) = parse_source(src, source_id, |input, errors, arena| {
+        MODULE_AND_BLOCK_CONTENT_PARSER.parse(source_id, errors, arena, input)
+    })?;
     if !accept_unstable {
         validate_no_unstable(&module_and_expr.0, module_and_expr.1.iter(), &arena)?;
     }
@@ -658,20 +649,72 @@ pub(crate) fn new_ast_arena_sized_from_source(src: &str) -> PExprArena {
     ast::ExprArena::with_capacity(estimated_node_count)
 }
 
-/// Transform parse error into LocatedError.
-fn describe_recovered_errors(
-    errors: Vec<ErrorRecovery<usize, Token<'_>, LocatedError>>,
+type SyntaxError<'a> = ParseError<usize, Token<'a>, LocatedError>;
+type Recovery<'a> = ErrorRecovery<usize, Token<'a>, LocatedError>;
+
+fn parse_source<T>(
+    src: &str,
     source_id: SourceId,
-) -> Result<(), Vec<LocatedError>> {
-    if !errors.is_empty() {
-        let errors = errors
+    parse: impl for<'a> Fn(
+        &'a str,
+        &mut Vec<Recovery<'a>>,
+        &mut PExprArena,
+    ) -> Result<T, SyntaxError<'a>>,
+) -> Result<(T, PExprArena), Vec<LocatedError>> {
+    let mut errors = Vec::new();
+    let mut arena = new_ast_arena_sized_from_source(src);
+    let result = parse(src, &mut errors, &mut arena);
+    let first = errors
+        .first()
+        .map(|e| &e.error)
+        .or_else(|| result.as_ref().err());
+    // Try one repair at the first error. If it gets us past the unexpected
+    // token, show just this hint and let the next edit reveal later errors.
+    if let Some(ParseError::UnrecognizedToken { token, expected }) = first
+        && expected.iter().any(|name| name == r#"";""#)
+        && let Some(end) = preceding_brace_end(&src[..token.0])
+    {
+        let mut repaired = src.to_owned();
+        repaired.insert(end, ';');
+        let mut probe = new_ast_arena_sized_from_source(&repaired);
+        let mut recovered = Vec::new();
+        let trial = parse(&repaired, &mut recovered, &mut probe);
+        let next_error = recovered
             .into_iter()
-            .map(|error| describe_parse_error(error.error, source_id))
-            .collect();
-        Err(errors)
-    } else {
-        Ok(())
+            .next()
+            .map(|e| e.error)
+            .or_else(|| trial.err());
+        // The insertion shifts the original token's exclusive end by one byte.
+        let advanced = next_error.is_none_or(|error| {
+            let (_, span) = describe_parse_error(error, source_id, &repaired);
+            span.start_usize() > token.2
+        });
+        if advanced {
+            let brace = Location::new_usize(end - 1, end, source_id);
+            return Err(vec![(
+                "Insert `;` after this closing brace".to_owned(),
+                brace,
+            )]);
+        }
     }
+    let parsed = result.map_err(|error| vec![describe_parse_error(error, source_id, src)])?;
+    if !errors.is_empty() {
+        return Err(errors
+            .into_iter()
+            .map(|e| describe_parse_error(e.error, source_id, src))
+            .collect());
+    }
+    check_expr_nesting(&arena)?;
+    Ok((parsed, arena))
+}
+
+/// Find a candidate insertion point before trailing whitespace and comments.
+/// A trial parse checks whether the separator advances past the unexpected token.
+fn preceding_brace_end(prefix: &str) -> Option<usize> {
+    static BRACE_AND_TRIVIA: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\}(?:\s|//[^\n\r]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*\z").unwrap()
+    });
+    BRACE_AND_TRIVIA.find(prefix).map(|m| m.start() + 1)
 }
 
 /// Validate that a module and some expressions do not use unstable features.
