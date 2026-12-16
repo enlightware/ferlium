@@ -1394,7 +1394,6 @@ impl CompilerSession {
                 output.module_id,
                 source_version,
                 revision,
-                source_id,
                 &error,
                 &self.source_table,
             ));

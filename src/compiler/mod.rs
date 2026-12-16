@@ -24,7 +24,7 @@ pub use artifacts::MirOptimization;
 #[cfg(test)]
 pub(crate) use artifacts::ensure_mir_artifacts;
 pub(crate) use artifacts::{MirArtifacts, ModuleArtifacts, Specialization};
-pub use diagnostics::{DiagnosticSeverity, ModuleDiagnostic};
+pub use diagnostics::{Diagnostic, DiagnosticLabel, DiagnosticSeverity, ModuleDiagnostic};
 pub use error::*;
 pub use lints::{LintLevel, LintLevels};
 pub use pipeline::parse_module_and_expr;

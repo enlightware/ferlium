@@ -88,7 +88,9 @@ Physical preparation lowers each module's optimized MIR to backend-ready physica
 the module dependency closure. The checked physical interpreter validates execution over ABI-layout
 storage before the same physical MIR is consumed by machine-code backends.
 
-Every compilation attempt stores diagnostics with their severity in `ModuleInfo::diagnostics`.
+The compiler session keeps structured diagnostics from each module's latest compilation attempt.
+The CLI and IDE share these diagnostics, which group all source locations related to an issue
+even when they span multiple files.
 Hosts can allow, warn on or deny individual lints through `CompilerSession::set_lint_levels`.
 Denied lints are errors and remain visible alongside other compilation errors.
 The IDE keeps execution enabled when only warnings are present.

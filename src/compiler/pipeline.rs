@@ -151,7 +151,6 @@ pub(crate) fn compile_with_source_id(
                 module_id,
                 src_info.source_version,
                 compilation_revision,
-                src_info.source_id,
                 lint_levels,
                 warnings,
             );
@@ -159,7 +158,6 @@ pub(crate) fn compile_with_source_id(
                 module_id,
                 src_info.source_version,
                 compilation_revision,
-                src_info.source_id,
                 &error,
                 source_table,
             ));
@@ -247,7 +245,6 @@ pub(crate) fn compile_with_source_id(
             module_id,
             source_version,
             compilation_revision,
-            source_id,
             lint_levels,
             &warnings,
         );
@@ -404,7 +401,6 @@ pub(crate) fn compile_with_source_id(
         module_id,
         source_version,
         compilation_revision,
-        source_id,
         lint_levels,
         &warnings,
     );

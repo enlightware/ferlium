@@ -3931,8 +3931,13 @@ fn zero_sized_result_compiler_limits_report_source_diagnostics() {
         let module = modules.id_by_path(&path).unwrap();
         let diagnostics = modules.info(module).unwrap().diagnostics();
         assert_eq!(diagnostics.len(), 1);
-        assert!(diagnostics[0].message.contains("Compiler limit exceeded"));
-        assert_eq!(diagnostics[0].location, error.span);
+        assert!(
+            diagnostics[0]
+                .report
+                .message
+                .contains("Compiler limit exceeded")
+        );
+        assert_eq!(diagnostics[0].report.primary().location, error.span);
     }
 }
 
@@ -3979,7 +3984,7 @@ fn zero_sized_result_limits_reached_during_substitution_are_compilation_errors()
     assert!(
         info.diagnostics()
             .iter()
-            .any(|diagnostic| diagnostic.location == error.span)
+            .any(|diagnostic| diagnostic.report.primary().location == error.span)
     );
 }
 

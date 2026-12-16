@@ -32,7 +32,7 @@ use wasm_bindgen::prelude::*;
 
 use super::{
     annotations::{AnnotationData, display_annotations},
-    diagnostics::{CompilationReport, ErrorData, compilation_error_to_data},
+    diagnostics::{CompilationReport, ErrorData},
     execution::{ExecutionErrorData, ExecutionResult, IrText, TextSourceMapEntry},
     position_index_lookup::{PositionEncoding, PositionIndexLookup},
     signatures::{FunctionSignature, remove_effects},
@@ -134,39 +134,27 @@ impl Compiler {
     ) -> CompilationReport {
         let result = self.session.compile_to(src, name, path.clone(), uses);
         let succeeded = result.is_ok();
-        let supplemental_diagnostics = self
-            .session
-            .modules()
-            .id_by_path(&path)
-            .and_then(|module_id| self.session.modules().info(module_id))
-            .map(|info| {
-                info.diagnostics()
-                    .iter()
-                    .filter(|diagnostic| diagnostic.supplemental)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut diagnostics = supplemental_diagnostics
-            .into_iter()
-            .map(|diagnostic| {
-                ErrorData::from_location_with_severity(
-                    diagnostic.location,
+        if let Ok(output) = result {
+            self.user_module = output;
+            self.source_name = name.to_string();
+        }
+        let mut diagnostics = Vec::new();
+        let modules = self.session.modules();
+        let id = modules.id_by_path(&path).expect("compiled module");
+        for entry in modules.info(id).unwrap().diagnostics() {
+            let report = &entry.report;
+            for label in report.labels().iter().filter(|label| label.primary) {
+                let mut text = report.text();
+                if let Some(message) = &label.message {
+                    text.push_str(&format!("\n{message}"));
+                }
+                diagnostics.push(ErrorData::from_location_with_severity(
+                    label.location,
                     self.session.source_table(),
-                    diagnostic.message,
-                    diagnostic.severity,
-                )
-            })
-            .collect::<Vec<_>>();
-        match result {
-            Ok(output) => {
-                self.user_module = output;
-                self.source_name = name.to_string();
+                    text,
+                    report.severity,
+                ));
             }
-            Err(error) => diagnostics.extend(compilation_error_to_data(
-                &error,
-                &self.session.source_table,
-            )),
         }
         let diagnostics = diagnostics
             .into_iter()
@@ -1224,6 +1212,63 @@ mod tests {
         let mir = compiler.mir_text(false).unwrap();
         assert!(mir.text.is_empty());
         assert!(mir.source_map.is_empty());
+    }
+
+    #[test]
+    fn type_mismatch_keeps_context_without_an_extra_editor_error() {
+        let mut compiler = Compiler::new();
+        let source = r#"let é: bool = "abc"; é"#;
+        let report = compiler.compile_report(source);
+        let [error] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!((error.from, error.to), (14, 19));
+        let modules = compiler.session.modules();
+        let id = modules.id_by_path(&Path::single_str(MODULE_NAME)).unwrap();
+        let diagnostics = modules.info(id).unwrap().diagnostics();
+        let [entry] = diagnostics else {
+            panic!("{diagnostics:?}")
+        };
+        let [value, annotation] = entry.report.labels() else {
+            panic!("{entry:?}")
+        };
+        assert_eq!(&source[value.location.as_range()], r#""abc""#);
+        assert_eq!(&source[annotation.location.as_range()], "bool");
+        assert!(value.primary);
+        assert!(!annotation.primary);
+        assert!(error.text.starts_with(&entry.report.message));
+        assert!(error.text.contains(value.message.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn argument_count_errors_only_highlight_the_use() {
+        let mut compiler = Compiler::new();
+        for (source, highlighted) in [
+            ("fn f(a: int) { a } f(1, 2)", "1, 2"),
+            (
+                "enum A<! E> { End, R(() -> int ! E) } fn f(x: A) -> int { 1 }",
+                "A",
+            ),
+        ] {
+            let report = compiler.compile_report(source);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{:?}", report.diagnostics);
+            };
+            assert_eq!(error.from as usize, source.rfind(highlighted).unwrap());
+            assert_eq!(&source[error.from as usize..error.to as usize], highlighted);
+        }
+    }
+
+    #[test]
+    fn duplicate_definitions_identify_both_sites_in_the_editor() {
+        let mut compiler = Compiler::new();
+        let report = compiler.compile_report("fn f() { () } fn f() { 2 }");
+        let [first, second] = report.diagnostics.as_slice() else {
+            panic!("{:?}", report.diagnostics);
+        };
+        assert_eq!((first.from, first.to), (3, 4));
+        assert_eq!((second.from, second.to), (17, 18));
+        assert_eq!(first.text, second.text);
     }
 
     #[test]

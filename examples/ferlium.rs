@@ -4,23 +4,17 @@
 use ferlium::repl;
 use ferlium::{FxHashMap, FxHashSet};
 use std::io::{self, IsTerminal, Read};
-use std::ops::Deref;
 use std::{env, fs};
 
 use ariadne::{Label, Source};
-use ferlium::compiler::error::{
-    CALLABLE_ARGUMENT_HINT, CompilationError, CompilationErrorImpl, LocatedError,
-    MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat, UNBOUND_INDEX_ELEMENT, invalid_index_message,
-    undeclared_assignment_message,
-};
 use ferlium::format::FormatWith;
 use ferlium::ide::{AnnotationData, Compiler as IdeCompiler};
 use ferlium::module::id::Id;
 use ferlium::module::{LocalFunctionId, ModuleId, Path, ShowModuleWithOptions, UseData, Uses};
 use ferlium::std::string::String as FerliumString;
 use ferlium::{
-    CompilationOutput, CompilerSession, DiagnosticSeverity, ExecutionTarget, Location,
-    MirOptimization, SourceId, SourceTable, SubOrSameType, parse_module_and_expr,
+    CompilationOutput, CompilerSession, Diagnostic, DiagnosticSeverity, ExecutionTarget, Location,
+    MirOptimization, SourceId, SourceTable, parse_module_and_expr,
 };
 use rustyline::DefaultEditor;
 use rustyline::{config::Configurer, error::ReadlineError};
@@ -78,411 +72,52 @@ impl<'src> ariadne::Cache<SourceId> for Cache<'src> {
     }
 }
 
-fn span_union_range(span1: Location, span2: Location) -> Span {
-    assert_eq!(span1.source_id(), span2.source_id());
-    Span(Location::new(
-        span1.start().min(span2.start()),
-        span1.end().max(span2.end()),
-        span1.source_id(),
-    ))
-}
-
-fn pretty_print_parse_errors(errors: &[LocatedError], source_table: &SourceTable) {
-    use ariadne::{Color, Report, ReportKind};
-    let mut cache = Cache::new(source_table);
-    for (text, span) in errors {
-        let span = Span(*span);
-        Report::build(ReportKind::Error, span)
-            .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
-            .with_message(format!("Parse error: {text}.",))
-            .with_label(Label::new(span).with_color(Color::Blue))
-            .finish()
-            .eprint(&mut cache)
-            .unwrap();
-    }
-}
-
-fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table: &SourceTable) {
-    use CompilationErrorImpl::*;
-    use ariadne::{Color, Fmt, Report, ReportKind};
-    let mut cache = Cache::new(source_table);
-    let mut report_at = |location: Location, message: String| {
-        let span = Span(location);
-        Report::build(ReportKind::Error, span)
-            .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
-            .with_message(message)
-            .with_label(Label::new(span).with_color(Color::Blue))
-            .finish()
-            .eprint(&mut cache)
-            .unwrap();
+fn print_diagnostic(diagnostic: &Diagnostic, cache: &mut Cache<'_>) {
+    use ariadne::{Color, Config, IndexType, Report, ReportKind};
+    let (kind, color) = match diagnostic.severity {
+        DiagnosticSeverity::Warning => (ReportKind::Warning, Color::Yellow),
+        DiagnosticSeverity::Error => (ReportKind::Error, Color::Red),
     };
-    match error.deref() {
-        ParsingFailed(errors) => {
-            pretty_print_parse_errors(errors, source_table);
+    let mut labels = diagnostic
+        .labels()
+        .iter()
+        .filter(|label| {
+            !label.location.is_synthesized()
+                && cache
+                    .source_table
+                    .get_source_text(label.location.source_id())
+                    .is_some()
+        })
+        .peekable();
+    let Some(first) = labels.peek() else {
+        eprintln!("{kind}: {}", diagnostic.text());
+        return;
+    };
+    let color_enabled =
+        io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let mut report = Report::build(kind, Span(first.location))
+        .with_config(
+            Config::default()
+                .with_index_type(IndexType::Byte)
+                .with_color(color_enabled),
+        )
+        .with_message(&diagnostic.message);
+    for (index, label) in labels.enumerate() {
+        let mut rendered = Label::new(Span(label.location))
+            .with_color(if label.primary { color } else { Color::Blue })
+            .with_order(index as i32);
+        if let Some(message) = &label.message {
+            rendered = rendered.with_message(message);
+        } else if !color_enabled {
+            // Ariadne only underlines spans with a message.
+            rendered = rendered.with_message("here");
         }
-        TypeNotFound(span) => {
-            let name = &src[span.as_range()];
-            let span = Span(*span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Cannot find type `{}` in this scope.",
-                    name.fg(Color::Blue)
-                ))
-                .with_label(Label::new(span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        WrongNumberOfArguments {
-            expected,
-            expected_span,
-            got,
-            got_span,
-        } => {
-            let expected_span = Span(*expected_span);
-            let got_span = Span(*got_span);
-            Report::build(ReportKind::Error, expected_span)
-                .with_message(format!(
-                    "Wrong number of arguments: expected {} but found {}.",
-                    expected.fg(Color::Blue),
-                    got.fg(Color::Magenta)
-                ))
-                .with_label(Label::new(expected_span).with_color(Color::Blue))
-                .with_label(Label::new(got_span).with_color(Color::Magenta))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        UnboundIndexElement { span } => report_at(*span, UNBOUND_INDEX_ELEMENT.to_owned()),
-        InvalidIndexReceiver { ty, span } => report_at(*span, invalid_index_message(ty)),
-        InvalidFieldCall { field, span, kind } => report_at(*span, kind.message(*field)),
-        UndeclaredAssignment {
-            name,
-            span,
-            needs_mut,
-        } => report_at(*span, undeclared_assignment_message(*name, *needs_mut)),
-        MutabilityMustBe {
-            source_span,
-            reason_span,
-            what,
-            ctx,
-            by_default,
-        } => {
-            let source = &src[source_span.as_range()];
-            let reason = &src[reason_span.as_range()];
-            let subject = ctx.subject(&source.fg(Color::Blue).to_string());
-            let span = span_union_range(*source_span, *reason_span);
-            let source_span = Span(*source_span);
-            let reason_span = Span(*reason_span);
-            use MutabilityMustBeWhat::*;
-            let callable_mismatch = ctx.callable_mismatch(
-                &source.fg(Color::Blue).to_string(),
-                &reason.fg(Color::Green).to_string(),
-                *by_default,
-            );
-            match what {
-                Mutable if callable_mismatch.is_some() => Report::build(ReportKind::Error, span)
-                    .with_message(format!("{}.", callable_mismatch.unwrap()))
-                    .with_label(
-                        Label::new(source_span)
-                            .with_message(
-                                "A callable that takes this argument by value is expected here.",
-                            )
-                            .with_color(Color::Blue),
-                    )
-                    .with_label(
-                        Label::new(reason_span)
-                            .with_message("This one takes it as mutable.")
-                            .with_color(Color::Green)
-                            .with_order(1),
-                    )
-                    .with_help(if *by_default {
-                        MUTABILITY_BY_DEFAULT_HINT
-                    } else {
-                        CALLABLE_ARGUMENT_HINT
-                    })
-                    .finish()
-                    .eprint(&mut cache)
-                    .unwrap(),
-                Mutable => {
-                    let mut report = Report::build(ReportKind::Error, span)
-                        .with_message(format!("{subject} must be mutable."))
-                        .with_label(
-                            Label::new(source_span)
-                                .with_message("This expression is just a value.")
-                                .with_color(Color::Blue),
-                        )
-                        .with_label(
-                            Label::new(reason_span)
-                                .with_message("But it must be mutable due to this.")
-                                .with_color(Color::Green)
-                                .with_order(1),
-                        );
-                    if *by_default {
-                        report = report.with_help(MUTABILITY_BY_DEFAULT_HINT);
-                    }
-                    report.finish().eprint(&mut cache).unwrap()
-                }
-                Constant => Report::build(ReportKind::Error, span)
-                    .with_message(format!("{subject} must be constant."))
-                    .with_label(
-                        Label::new(source_span)
-                            .with_message("This expression is mutable.")
-                            .with_color(Color::Blue),
-                    )
-                    .with_label(
-                        Label::new(reason_span)
-                            .with_message("But it must be constant due to this.")
-                            .with_color(Color::Green)
-                            .with_order(1),
-                    )
-                    .finish()
-                    .eprint(&mut cache)
-                    .unwrap(),
-                Equal => Report::build(ReportKind::Error, span)
-                    .with_message(format!(
-                        "{subject} must have the same mutability as {}.",
-                        reason.fg(Color::Green),
-                    ))
-                    .with_label(
-                        Label::new(source_span)
-                            .with_message("There.")
-                            .with_color(Color::Blue),
-                    )
-                    .with_label(
-                        Label::new(reason_span)
-                            .with_message("And here.")
-                            .with_color(Color::Green)
-                            .with_order(1),
-                    )
-                    .finish()
-                    .eprint(&mut cache)
-                    .unwrap(),
-            }
-        }
-        TypeMismatch {
-            current_ty,
-            current_span,
-            expected_ty,
-            expected_span,
-            sub_or_same,
-        } => {
-            let span = span_union_range(*current_span, *expected_span);
-            let current_span = Span(*current_span);
-            let expected_span = Span(*expected_span);
-            use SubOrSameType::*;
-            let extra_reason = match sub_or_same {
-                SubType => "not a subtype",
-                SameTypeWithSubEffects | SameShape | SameType => "not the same type",
-            };
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Type {} is incompatible with type {} (i.e. {}).",
-                    current_ty.fg(Color::Magenta),
-                    expected_ty.fg(Color::Blue),
-                    extra_reason
-                ))
-                .with_label(Label::new(current_span).with_color(Color::Magenta))
-                .with_label(Label::new(expected_span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        UnboundTypeVar { ty_var, ty, span } => {
-            let span = Span(*span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Unbound type variable {} in type {}.",
-                    ty_var.fg(Color::Blue),
-                    ty.fg(Color::Blue)
-                ))
-                .with_label(Label::new(span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        InvalidTupleIndex {
-            index,
-            index_span,
-            tuple_length,
-            tuple_span,
-        } => {
-            let span = span_union_range(*index_span, *tuple_span);
-            let index_span = Span(*index_span);
-            let tuple_span = Span(*tuple_span);
-            let colored_index = (*index).fg(Color::Blue);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!("Tuple index {colored_index} is out of bounds."))
-                .with_label(
-                    Label::new(index_span)
-                        .with_message(format!("Index is {colored_index}."))
-                        .with_color(Color::Blue),
-                )
-                .with_label(
-                    Label::new(tuple_span)
-                        .with_message(format!(
-                            "But tuple has only {} elements.",
-                            (*tuple_length).fg(Color::Blue)
-                        ))
-                        .with_color(Color::Green)
-                        .with_order(1),
-                )
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        InvalidTupleProjection {
-            expr_ty,
-            expr_span,
-            index_span,
-        } => {
-            let span = span_union_range(*expr_span, *index_span);
-            let expr_span = Span(*expr_span);
-            let index_span = Span(*index_span);
-            let colored_ty = expr_ty.fg(Color::Blue);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!("Type {colored_ty} cannot be projected as a tuple."))
-                .with_label(
-                    Label::new(expr_span)
-                        .with_message(format!("This expression has type {colored_ty}."))
-                        .with_color(Color::Blue),
-                )
-                .with_label(
-                    Label::new(index_span)
-                        .with_message(format!(
-                            "But a tuple is needed due to projection {}.",
-                            "here".fg(Color::Green)
-                        ))
-                        .with_color(Color::Green)
-                        .with_order(1),
-                )
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        DuplicatedField {
-            first_occurrence,
-            second_occurrence,
-            ctx,
-            ..
-        } => {
-            let name = &src[first_occurrence.as_range()];
-            let span = span_union_range(*first_occurrence, *second_occurrence);
-            let first_occurrence = Span(*first_occurrence);
-            let second_occurrence = Span(*second_occurrence);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Duplicated field \"{}\" in {}.",
-                    name.fg(Color::Blue),
-                    ctx.as_str(),
-                ))
-                .with_label(Label::new(first_occurrence).with_color(Color::Blue))
-                .with_label(Label::new(second_occurrence).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        InvalidVariantConstructor { span } => {
-            let name = &src[span.as_range()];
-            let span = Span(*span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Invalid variant constructor path {}.",
-                    name.fg(Color::Blue)
-                ))
-                .with_label(Label::new(span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        InconsistentADT {
-            a_type,
-            a_span,
-            b_type,
-            b_span,
-        } => {
-            let span = span_union_range(*a_span, *b_span);
-            let a_span = Span(*a_span);
-            let b_span = Span(*b_span);
-            let a_ty = a_type.adt_kind().fg(Color::Blue);
-            let b_ty = b_type.adt_kind().fg(Color::Magenta);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Data type {a_ty} is different than data type {b_ty}."
-                ))
-                .with_label(
-                    Label::new(a_span)
-                        .with_message(format!("type is {a_ty} here"))
-                        .with_color(Color::Blue),
-                )
-                .with_label(
-                    Label::new(b_span)
-                        .with_message(format!("but type is {b_ty} here"))
-                        .with_color(Color::Magenta),
-                )
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        MutablePathsOverlap {
-            a_span,
-            b_span,
-            fn_span,
-        } => {
-            let a_name = &src[a_span.as_range()];
-            let b_name = &src[b_span.as_range()];
-            let fn_name = &src[fn_span.as_range()];
-            let span = span_union_range(*a_span, *b_span);
-            let a_span = Span(*a_span);
-            let b_span = Span(*b_span);
-            let fn_span = Span(*fn_span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Mutable paths {} and {} overlap when calling {}.",
-                    a_name.fg(Color::Blue),
-                    b_name.fg(Color::Blue),
-                    fn_name.fg(Color::Green)
-                ))
-                .with_label(Label::new(a_span).with_color(Color::Blue))
-                .with_label(Label::new(b_span).with_color(Color::Blue))
-                .with_label(Label::new(fn_span).with_color(Color::Green))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        UndefinedVarInStringFormatting {
-            var_span,
-            string_span,
-        } => {
-            let var_name = &src[var_span.as_range()];
-            let string = &src[string_span.as_range()];
-            let span = span_union_range(*var_span, *string_span);
-            let var_span = Span(*var_span);
-            let string_span = Span(*string_span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!(
-                    "Undefined variable {} used in string formatting {}.",
-                    var_name.fg(Color::Blue),
-                    string.fg(Color::Blue)
-                ))
-                .with_label(Label::new(var_span).with_color(Color::Blue))
-                .with_label(Label::new(string_span))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        Unsupported { span, reason } => {
-            let span = Span(*span);
-            Report::build(ReportKind::Error, span)
-                .with_message(format!("Unsupported feature: {reason}."))
-                .with_label(Label::new(span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
-        // `process_input` already printed that compilation failed.
-        _ => eprintln!("{}", error.format_with(source_table)),
+        report = report.with_label(rendered);
     }
+    if let Some(help) = &diagnostic.help {
+        report = report.with_help(help);
+    }
+    report.finish().eprint(cache).unwrap();
 }
 
 fn print_help() {
@@ -560,31 +195,20 @@ fn process_input(
     // Compile the input to a module and an expression (if any)
     let path = Path::single_str(name);
     let result = session.compile_to_for(target, input, name, path.clone(), uses);
-    if let Some(id) = session.modules().id_by_path(&path)
-        && let Some(info) = session.modules().info(id)
-    {
-        use ariadne::{Color, Config, IndexType, Report, ReportKind};
-        let mut cache = Cache::new(session.source_table());
-        for diagnostic in info.diagnostics().iter().filter(|d| d.supplemental) {
-            let (kind, color) = match diagnostic.severity {
-                DiagnosticSeverity::Warning => (ReportKind::Warning, Color::Yellow),
-                DiagnosticSeverity::Error => (ReportKind::Error, Color::Red),
-            };
-            let span = Span(diagnostic.location);
-            Report::build(kind, span)
-                .with_config(Config::default().with_index_type(IndexType::Byte))
-                .with_message(&diagnostic.message)
-                .with_label(Label::new(span).with_color(color))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
+    if let Err(error) = &result {
+        if error.is_parse_error() {
+            eprintln!("Parse error:");
+        } else {
+            eprintln!("Compilation error:");
         }
     }
-    let CompilationOutput { module_id, expr } = result.map_err(|e| {
-        eprintln!("Compilation error:");
-        pretty_print_checking_error(&e, input, session.source_table());
-        1
-    })?;
+    let mut cache = Cache::new(session.source_table());
+    let modules = session.modules();
+    let id = modules.id_by_path(&path).expect("compiled module");
+    for entry in modules.info(id).unwrap().diagnostics() {
+        print_diagnostic(&entry.report, &mut cache);
+    }
+    let CompilationOutput { module_id, expr } = result.map_err(|_| 1)?;
 
     // Inspection remains available after a runtime error, as in the Wasm frontend.
     let execution = if let Some(expr) = expr {

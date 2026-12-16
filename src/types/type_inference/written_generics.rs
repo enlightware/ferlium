@@ -8,7 +8,7 @@ use ustr::Ustr;
 
 use crate::{
     compiler::{
-        diagnostics::error_locations,
+        diagnostics::error_origin,
         error::{InternalCompilationError, WrittenNames},
     },
     parser::location::Location,
@@ -57,7 +57,7 @@ impl WrittenGenerics {
         at: Option<Location>,
         inference: &mut impl WrittenVariables,
     ) -> InternalCompilationError {
-        let at = at.or_else(|| error_locations(&error).first().copied());
+        let at = at.or_else(|| error_origin(&error));
         error.with_written_names(|| self.names_at(at, inference))
     }
 

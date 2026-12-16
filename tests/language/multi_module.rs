@@ -1426,8 +1426,8 @@ fn capitalization_warns_at_the_written_name() {
     let spans = diagnostics
         .iter()
         .map(|d| {
-            assert_eq!(d.severity, DiagnosticSeverity::Warning);
-            &source[d.location.as_range()]
+            assert_eq!(d.report.severity, DiagnosticSeverity::Warning);
+            &source[d.report.primary().location.as_range()]
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -1437,7 +1437,12 @@ fn capitalization_warns_at_the_written_name() {
             "É", "missing", "point", "X"
         ]
     );
-    assert!(diagnostics[12].message.contains("variant constructor"));
+    assert!(
+        diagnostics[12]
+            .report
+            .message
+            .contains("variant constructor")
+    );
 }
 
 #[test]
@@ -1464,7 +1469,7 @@ fn capitalization_covers_declarations_and_keeps_type_names_independent() {
         .unwrap()
         .diagnostics()
         .iter()
-        .map(|d| &source[d.location.as_range()])
+        .map(|d| &source[d.report.primary().location.as_range()])
         .collect::<Vec<_>>();
     assert_eq!(spans, ["Field", "active", "ReadIt", "Value", "Payload"]);
 }
@@ -1505,6 +1510,50 @@ fn capitalization_respects_names_owned_by_another_module() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn overlapping_impls_keep_both_sources_in_one_report() {
+    let mut session = CompilerSession::new();
+    let base = "pub trait Get<Self> {} impl<T> Get for T {}";
+    session
+        .compile(base, "base", Path::single_str("base"))
+        .unwrap();
+    let client = "use base::*; struct S {} impl Get for S {}";
+    let path = Path::single_str("client");
+    let error = session.compile(client, "client", path.clone()).unwrap_err();
+    assert!(matches!(
+        &*error,
+        CompilationErrorImpl::OverlappingTraitImpls { .. }
+    ));
+    let modules = session.modules();
+    let id = modules.id_by_path(&path).unwrap();
+    let [entry] = modules.info(id).unwrap().diagnostics() else {
+        panic!()
+    };
+    let [new, existing] = entry.report.labels() else {
+        panic!()
+    };
+    assert!(new.primary);
+    assert!(!existing.primary);
+    assert_ne!(new.location.source_id(), existing.location.source_id());
+    for (label, source, snippet) in [
+        (new, client, "impl Get for S {}"),
+        (existing, base, "impl<T> Get for T {}"),
+    ] {
+        let location = label.location;
+        let text = session
+            .source_table()
+            .get_source_text(location.source_id())
+            .unwrap();
+        assert_eq!(text, source);
+        assert_eq!(&text[location.as_range()], snippet);
+    }
+    session
+        .compile("use base::*; struct S {}", "client", path)
+        .unwrap();
+    assert!(session.modules().info(id).unwrap().diagnostics().is_empty());
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn denied_lints_accompany_the_original_type_error() {
     let source = "let é = 3; dubble(é) + 1";
     for level in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {
@@ -1518,22 +1567,19 @@ fn denied_lints_accompany_the_original_type_error() {
         assert!(!matches!(&*error, CompilationErrorImpl::DeniedLints(_)));
         let id = session.modules().id_by_path(&path).unwrap();
         let diagnostics = session.modules().info(id).unwrap().diagnostics();
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| !d.supplemental && d.severity == DiagnosticSeverity::Error)
+        let (failure, lints) = diagnostics.split_last().unwrap();
+        assert_eq!(failure.report.severity, DiagnosticSeverity::Error);
+        assert_eq!(
+            failure.report.message,
+            error.diagnostics(session.source_table())[0].message
         );
-        let lints = diagnostics
-            .iter()
-            .filter(|d| d.supplemental)
-            .collect::<Vec<_>>();
         if level == LintLevel::Allow {
             assert!(lints.is_empty());
         } else {
-            let [lint] = lints.as_slice() else { panic!() };
-            assert_eq!(&source[lint.location.as_range()], "dubble");
+            let [lint] = lints else { panic!() };
+            assert_eq!(&source[lint.report.primary().location.as_range()], "dubble");
             assert_eq!(
-                lint.severity,
+                lint.report.severity,
                 if level == LintLevel::Deny {
                     DiagnosticSeverity::Error
                 } else {
@@ -1565,11 +1611,14 @@ fn lint_levels_control_recompilation_and_preserve_other_diagnostics() {
     let info = session.modules().info(id).unwrap();
     assert!(!info.has_compiled_module());
     assert_eq!(info.diagnostics().len(), 3);
-    assert_eq!(info.diagnostics()[0].severity, DiagnosticSeverity::Warning);
+    assert_eq!(
+        info.diagnostics()[0].report.severity,
+        DiagnosticSeverity::Warning
+    );
     assert!(
         info.diagnostics()[1..]
             .iter()
-            .all(|d| d.severity == DiagnosticSeverity::Error)
+            .all(|d| d.report.severity == DiagnosticSeverity::Error)
     );
 
     session.set_lint_levels(LintLevels {
@@ -1591,8 +1640,11 @@ fn lint_levels_control_recompilation_and_preserve_other_diagnostics() {
     let [diagnostic] = info.diagnostics() else {
         panic!()
     };
-    assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
-    assert_eq!(&source[diagnostic.location.as_range()], "id(1)");
+    assert_eq!(diagnostic.report.severity, DiagnosticSeverity::Error);
+    assert_eq!(
+        &source[diagnostic.report.primary().location.as_range()],
+        "id(1)"
+    );
 }
 
 #[test]
@@ -1611,8 +1663,8 @@ fn capitalization_is_checked_when_an_import_disappears() {
     let [error] = info.diagnostics() else {
         panic!()
     };
-    assert_eq!(error.severity, DiagnosticSeverity::Error);
-    assert!(error.message.contains("`value`"));
+    assert_eq!(error.report.severity, DiagnosticSeverity::Error);
+    assert!(error.report.message.contains("`value`"));
     compile_module(&mut session, "base", "pub fn value() { 2 }");
     assert_fresh(&session, user, "restored import");
     assert_val_eq!(session.run("user::read()"), int(2));
@@ -1633,14 +1685,14 @@ fn successful_compilation_records_and_clears_warnings() {
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+            .all(|diagnostic| diagnostic.report.severity == DiagnosticSeverity::Warning)
     );
     let messages_and_spans = diagnostics
         .iter()
         .map(|diagnostic| {
             (
-                diagnostic.message.as_str(),
-                source[diagnostic.location.as_range()].trim(),
+                diagnostic.report.message.as_str(),
+                source[diagnostic.report.primary().location.as_range()].trim(),
             )
         })
         .collect::<Vec<_>>();
@@ -1714,9 +1766,9 @@ fn discarded_pure_calls_warn_only_for_unused_results() {
     let calls = diagnostics
         .iter()
         .map(|diagnostic| {
-            assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
-            assert_eq!(diagnostic.message, "discarded result of a pure call");
-            &source[diagnostic.location.as_range()]
+            assert_eq!(diagnostic.report.severity, DiagnosticSeverity::Warning);
+            assert_eq!(diagnostic.report.message, "discarded result of a pure call");
+            &source[diagnostic.report.primary().location.as_range()]
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -1758,9 +1810,12 @@ fn discarded_calls_respect_control_flow_during_evaluation() {
         .module_id;
     let diagnostics = session.modules().info(module_id).unwrap().diagnostics();
     assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].message, "discarded result of a pure call");
     assert_eq!(
-        &source[diagnostics[0].location.as_range()],
+        diagnostics[0].report.message,
+        "discarded result of a pure call"
+    );
+    assert_eq!(
+        &source[diagnostics[0].report.primary().location.as_range()],
         "identity(if c { 0 } else { i })"
     );
 }
@@ -1786,9 +1841,12 @@ fn final_return_reports_needless_return_instead_of_the_closing_brace() {
     let diagnostics = session.modules().info(module_id).unwrap().diagnostics();
     assert_eq!(diagnostics.len(), 1);
     let warning = &diagnostics[0];
-    assert_eq!(warning.severity, DiagnosticSeverity::Warning);
-    assert_eq!(warning.message, "needless return");
-    assert_eq!(&source[warning.location.as_range()], "return 1");
+    assert_eq!(warning.report.severity, DiagnosticSeverity::Warning);
+    assert_eq!(warning.report.message, "needless return");
+    assert_eq!(
+        &source[warning.report.primary().location.as_range()],
+        "return 1"
+    );
 }
 
 #[test]
@@ -1819,8 +1877,8 @@ fn final_return_before_unreachable_code_is_still_needless() {
         .iter()
         .map(|diagnostic| {
             (
-                diagnostic.message.as_str(),
-                source[diagnostic.location.as_range()].trim(),
+                diagnostic.report.message.as_str(),
+                source[diagnostic.report.primary().location.as_range()].trim(),
             )
         })
         .collect::<Vec<_>>();
@@ -1862,11 +1920,11 @@ fn separate_unreachable_regions_in_one_function_are_all_reported() {
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| diagnostic.message == "unreachable code")
+            .all(|diagnostic| diagnostic.report.message == "unreachable code")
     );
     let warned = diagnostics
         .iter()
-        .map(|diagnostic| source[diagnostic.location.as_range()].trim())
+        .map(|diagnostic| source[diagnostic.report.primary().location.as_range()].trim())
         .collect::<Vec<_>>();
     assert_eq!(warned, ["let a = 4;", "let b = 5;"]);
 }
@@ -1895,8 +1953,8 @@ fn unreachable_warning_covers_the_entire_dead_suffix() {
     let diagnostics = session.modules().info(module_id).unwrap().diagnostics();
     assert_eq!(diagnostics.len(), 1);
     let warning = &diagnostics[0];
-    assert_eq!(warning.message, "unreachable code");
-    let warned = source[warning.location.as_range()].trim();
+    assert_eq!(warning.report.message, "unreachable code");
+    let warned = source[warning.report.primary().location.as_range()].trim();
     assert_eq!(
         warned.lines().map(str::trim).collect::<Vec<_>>(),
         ["let a = 4;", "return 1;", "let b = 3;"]
@@ -1954,11 +2012,11 @@ fn tail_returns_in_branches_and_lambdas_are_reported_as_needless() {
     assert!(
         diagnostics
             .iter()
-            .all(|warning| warning.message == "needless return")
+            .all(|warning| warning.report.message == "needless return")
     );
     let warned = diagnostics
         .iter()
-        .map(|warning| source[warning.location.as_range()].trim())
+        .map(|warning| source[warning.report.primary().location.as_range()].trim())
         .collect::<Vec<_>>();
     assert_eq!(warned, ["return 1", "return 3"]);
 }
@@ -1978,11 +2036,11 @@ fn unreachable_aggregate_suffix_reports_its_full_extent() {
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+            .all(|diagnostic| diagnostic.report.severity == DiagnosticSeverity::Warning)
     );
     let warned = diagnostics
         .iter()
-        .map(|diagnostic| source[diagnostic.location.as_range()].trim())
+        .map(|diagnostic| source[diagnostic.report.primary().location.as_range()].trim())
         .collect::<Vec<_>>();
     assert_eq!(warned, ["999, 1000", "x"]);
     let rendered = session
@@ -2016,12 +2074,12 @@ fn failed_compilation_reports_warnings_beside_errors() {
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+            .any(|diagnostic| diagnostic.report.severity == DiagnosticSeverity::Warning)
     );
     assert!(
         diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .any(|diagnostic| diagnostic.report.severity == DiagnosticSeverity::Error)
     );
 }
 

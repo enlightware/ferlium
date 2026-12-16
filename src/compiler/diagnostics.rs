@@ -1,19 +1,20 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ops::Deref;
+mod report;
+pub use report::{Diagnostic, DiagnosticLabel};
+
 use ustr::Ustr;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::{
-    Location, SourceId, SourceTable,
+    Location, SourceTable,
     compiler::{
         LintLevel, LintLevels,
-        error::{CompilationError, CompilationErrorImpl, FieldAccessSite, Scope},
+        error::{CompilationError, CompilationErrorImpl, InternalCompilationError},
         session::{CompilationRevision, SourceVersion},
     },
-    format::FormatWith,
     module::ModuleId,
 };
 
@@ -108,23 +109,10 @@ pub struct ModuleDiagnostic {
     pub module_id: ModuleId,
     /// Source version that was compiled when this diagnostic was produced.
     pub source_version: SourceVersion,
-    /// Source table entry containing the text referenced by [`location`](Self::location).
-    pub source_id: SourceId,
-    /// Primary source span for the diagnostic.
-    ///
-    /// Some compiler errors have multiple relevant spans. In that case they are
-    /// represented as multiple diagnostics with the same message and different
-    /// primary locations.
-    pub location: Location,
     /// Compilation attempt that produced this diagnostic.
     pub compilation_revision: CompilationRevision,
-    /// Whether this diagnostic blocks successful compilation.
-    pub severity: DiagnosticSeverity,
-    /// True for diagnostics in addition to the structured error returned by compilation.
-    /// Clients rendering that error separately should also display these diagnostics.
-    pub supplemental: bool,
-    /// Human-readable diagnostic message.
-    pub message: String,
+    /// One complete report. Each label identifies its own source, possibly in another module.
+    pub report: Diagnostic,
 }
 
 /// Decorate compiler warnings with the source-version and compilation-attempt metadata used by
@@ -134,7 +122,6 @@ pub(crate) fn diagnostics_from_warnings(
     module_id: ModuleId,
     source_version: SourceVersion,
     compilation_revision: CompilationRevision,
-    source_id: SourceId,
     levels: LintLevels,
     warnings: &[CompilationWarning],
 ) -> Vec<ModuleDiagnostic> {
@@ -149,93 +136,56 @@ pub(crate) fn diagnostics_from_warnings(
             Some(ModuleDiagnostic {
                 module_id,
                 source_version,
-                source_id,
-                location: warning.location(),
                 compilation_revision,
-                severity,
-                supplemental: true,
-                message: warning.message(),
+                report: Diagnostic::new(severity, warning.location(), warning.message()),
             })
         })
         .collect();
     diagnostics.sort_by(|a, b| {
-        (a.location.start(), a.location.end(), &a.message).cmp(&(
-            b.location.start(),
-            b.location.end(),
-            &b.message,
-        ))
+        let a = &a.report;
+        let b = &b.report;
+        let x = a.primary().location;
+        let y = b.primary().location;
+        (x.start(), x.end(), &a.message).cmp(&(y.start(), y.end(), &b.message))
     });
-    diagnostics.dedup_by(|a, b| a.location == b.location && a.message == b.message);
+    diagnostics.dedup_by(|a, b| {
+        a.report.primary().location == b.report.primary().location
+            && a.report.message == b.report.message
+    });
     diagnostics
 }
 
-/// Convert a structured compiler error into module diagnostics.
-///
-/// This keeps the source locations from the error instead of only formatting it
-/// as one string. Errors with multiple important spans become multiple
-/// diagnostics that share the same message.
 pub(crate) fn diagnostics_from_error(
     module_id: ModuleId,
     source_version: SourceVersion,
     compilation_revision: CompilationRevision,
-    source_id: SourceId,
     error: &CompilationError,
     source_table: &SourceTable,
 ) -> Vec<ModuleDiagnostic> {
-    let message = format!("{}", error.format_with(source_table));
-    let diagnostic = |location: Location| ModuleDiagnostic {
-        module_id,
-        source_version,
-        compilation_revision,
-        source_id,
-        location,
-        message: message.clone(),
-        severity: DiagnosticSeverity::Error,
-        supplemental: false,
-    };
-
-    if let CompilationErrorImpl::ParsingFailed(errors) | CompilationErrorImpl::DeniedLints(errors) =
-        error.deref()
-    {
-        return errors
-            .iter()
-            .map(|(message, location)| ModuleDiagnostic {
-                module_id,
-                source_version,
-                compilation_revision,
-                source_id,
-                location: *location,
-                message: message.clone(),
-                severity: DiagnosticSeverity::Error,
-                supplemental: false,
-            })
-            .collect();
-    }
-    error_locations(error).into_iter().map(diagnostic).collect()
+    error
+        .diagnostics(source_table)
+        .into_iter()
+        .map(|report| ModuleDiagnostic {
+            module_id,
+            source_version,
+            compilation_revision,
+            report,
+        })
+        .collect()
 }
 
-/// The places in the source that `error` is about, the first being where it is found.
-pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<Location> {
+/// Where to look up written generic names before the internal error's types are resolved.
+/// This must be available before we can build the user-facing diagnostic.
+pub(crate) fn error_origin(error: &InternalCompilationError) -> Option<Location> {
     use CompilationErrorImpl::*;
-    match error {
-        CompilerLimitExceeded(error) => vec![error.span],
-        ParsingFailed(errors) | DeniedLints(errors) => {
-            errors.iter().map(|(_, location)| *location).collect()
-        }
-        NameDefinedMultipleTimes {
-            first_occurrence,
-            second_occurrence,
-            ..
-        } => vec![*first_occurrence, *second_occurrence],
-        NameImportedMultipleTimes { occurrences, .. } => {
-            occurrences.iter().map(|site| site.span).collect()
-        }
+    Some(match &**error {
+        CompilerLimitExceeded(error) => error.span,
+        ParsingFailed(errors) | DeniedLints(errors) => errors.first()?.1,
+        NameImportedMultipleTimes { occurrences, .. } => occurrences.first()?.span,
         ImportConflictsWithLocalDefinition {
-            definition_span,
-            import_site,
-            ..
-        } => vec![*definition_span, import_site.span],
-        ImportNotFound(site) => vec![site.span],
+            definition_span, ..
+        } => *definition_span,
+        ImportNotFound(site) => site.span,
         TypeNotFound(span)
         | TraitNotFound(span)
         | AmbiguousTraitMethod { span, .. }
@@ -293,131 +243,38 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | EffectVariablesCombined { span, .. }
         | AmbiguousEffectGeneric { span, .. }
         | RecursiveGroupBodyDoesNotFit { span, .. }
-        | RecursiveGroupDoesNotSettle { span, .. }
-        | InvalidRecordField {
-            site: FieldAccessSite::RequiredBy(span),
-            ..
-        }
-        | InvalidRecordFieldAccess {
-            site: FieldAccessSite::RequiredBy(span),
-            ..
-        } => vec![*span],
-        WrongNumberOfEffectArguments {
-            expected_span,
-            got_span,
-            ..
-        }
-        | WrongNumberOfArguments {
-            expected_span,
-            got_span,
-            ..
-        }
-        | TypeMismatch {
-            current_span: expected_span,
-            expected_span: got_span,
-            ..
-        }
-        | NamedTypeMismatch {
-            current_span: expected_span,
-            expected_span: got_span,
-            ..
-        }
-        | MutabilityMustBe {
-            source_span: expected_span,
-            reason_span: got_span,
-            ..
-        }
-        | InvalidTupleIndex {
-            index_span: expected_span,
-            tuple_span: got_span,
-            ..
-        }
-        | InvalidTupleProjection {
-            expr_span: expected_span,
-            index_span: got_span,
-            ..
-        }
-        | InvalidRecordField {
-            site:
-                FieldAccessSite::Access {
-                    field_span: expected_span,
-                    record_span: got_span,
-                },
-            ..
-        }
-        | InvalidRecordFieldAccess {
-            site:
-                FieldAccessSite::Access {
-                    field_span: expected_span,
-                    record_span: got_span,
-                },
-            ..
-        }
-        | InconsistentADT {
-            a_span: expected_span,
-            b_span: got_span,
-            ..
-        }
-        | InconsistentPattern {
-            a_span: expected_span,
-            b_span: got_span,
-            ..
+        | RecursiveGroupDoesNotSettle { span, .. } => *span,
+        InvalidRecordField { site, .. } | InvalidRecordFieldAccess { site, .. } => site.span(),
+        WrongNumberOfEffectArguments { expected_span, .. }
+        | WrongNumberOfArguments { expected_span, .. } => *expected_span,
+        TypeMismatch { current_span, .. } | NamedTypeMismatch { current_span, .. } => *current_span,
+        MutabilityMustBe { source_span, .. }
+        | InvalidEffectInclusion { source_span, .. }
+        | TraitOutputEffectMismatch { source_span, .. } => *source_span,
+        InvalidTupleIndex { index_span, .. } => *index_span,
+        InvalidTupleProjection { expr_span, .. } => *expr_span,
+        InconsistentADT { a_span, .. }
+        | InconsistentPattern { a_span, .. }
+        | MutablePathsOverlap { a_span, .. } => *a_span,
+        NameDefinedMultipleTimes {
+            first_occurrence, ..
         }
         | IdentifierBoundMoreThanOnceInAPattern {
-            first_occurrence: expected_span,
-            second_occurrence: got_span,
-            ..
+            first_occurrence, ..
         }
         | DuplicatedLiteralPattern {
-            first_occurrence: expected_span,
-            second_occurrence: got_span,
-            ..
+            first_occurrence, ..
         }
-        | MutablePathsOverlap {
-            a_span: expected_span,
-            b_span: got_span,
-            ..
+        | DuplicatedField {
+            first_occurrence, ..
         }
-        | ExclusiveAccessOverlap {
-            target_span: expected_span,
-            access_span: got_span,
-            ..
-        }
-        | UndefinedVarInStringFormatting {
-            var_span: expected_span,
-            string_span: got_span,
-        }
-        | InvalidEffectInclusion {
-            source_span: expected_span,
-            target_span: got_span,
-            ..
-        } => vec![*expected_span, *got_span],
-        TraitOutputEffectMismatch {
-            source_span, span, ..
-        } => {
-            if source_span == span {
-                vec![*span]
-            } else {
-                vec![*source_span, *span]
-            }
-        }
-        DuplicatedField {
-            first_occurrence,
-            second_occurrence,
-            constructor_span,
-            ..
-        } => vec![*first_occurrence, *second_occurrence, *constructor_span],
-        DuplicatedVariant {
-            first_occurrence,
-            second_occurrence,
-            ctx_span,
-            ..
-        } => vec![*first_occurrence, *second_occurrence, *ctx_span],
-        RecordWildcardPatternNotAtEnd {
-            pattern_span,
-            wildcard_span,
-        } => vec![*pattern_span, *wildcard_span],
-        InvalidVariantName { name, .. } | InvalidVariantType { name, .. } => vec![*name],
+        | DuplicatedVariant {
+            first_occurrence, ..
+        } => *first_occurrence,
+        ExclusiveAccessOverlap { target_span, .. } => *target_span,
+        UndefinedVarInStringFormatting { var_span, .. } => *var_span,
+        RecordWildcardPatternNotAtEnd { pattern_span, .. } => *pattern_span,
+        InvalidVariantName { name, .. } | InvalidVariantType { name, .. } => *name,
         IsNotCorrectProductType {
             instantiation_span, ..
         }
@@ -482,16 +339,11 @@ pub(crate) fn error_locations<S: Scope>(error: &CompilationErrorImpl<S>) -> Vec<
         | UnknownProperty {
             span: instantiation_span,
             ..
-        } => vec![*instantiation_span],
-        MethodsNotPartOfTrait { spans, .. } => spans.clone(),
-        InferenceBlockedByPendingImpls { blocked } => {
-            blocked.iter().map(|(span, _)| *span).collect()
+        } => *instantiation_span,
+        MethodsNotPartOfTrait { spans, .. } => *spans.first()?,
+        InferenceBlockedByPendingImpls { blocked } => blocked.first()?.0,
+        TraitMethodImplsMissing { impl_span, .. } | OverlappingTraitImpls { impl_span, .. } => {
+            *impl_span
         }
-        TraitMethodImplsMissing { impl_span, .. } => vec![*impl_span],
-        OverlappingTraitImpls {
-            impl_span,
-            existing_span,
-            ..
-        } => existing_span.map_or_else(|| vec![*impl_span], |span| vec![*impl_span, span]),
-    }
+    })
 }
