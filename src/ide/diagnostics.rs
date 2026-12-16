@@ -509,6 +509,14 @@ pub(super) fn compilation_error_to_data(
                 error_data_from_location(second_occurrence, text),
             ]
         }
+        InvalidFieldCall {
+            field,
+            span,
+            kind,
+        } => vec![error_data_from_location(
+            span,
+            kind.message(*field),
+        )],
         InvalidRecordField {
             field,
             record_ty,

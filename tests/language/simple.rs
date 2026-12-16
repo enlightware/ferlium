@@ -549,6 +549,42 @@ fn mutability() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn invalid_field_calls() {
+    let mut session = TestSession::new();
+    for source in [
+        "let x = Some(1); x.unwrap()",
+        "fn f(x: Option<int>) { x.unwrap() }",
+        "let x = { a: 1 }; x.foo()",
+        "let x = 5; x.foo()",
+        "[1].len()",
+        "let x = { foo: true }; x.foo()",
+        "fn f(x: {foo: int}) { x.foo() }",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(error.is_invalid_field_call(), "{source}: {error:?}");
+    }
+    for source in [
+        "let x = Some(1); x.unwrap",
+        "let x = { a: 1 }; x.missing.foo()",
+        "let x = { foo: |v| v }; x.foo([1].len)",
+        "let x = { foo: |a| a }; x.foo()",
+        "let x = { foo: || true }; x.foo()()",
+        "let x = { foo: |f| f(2) }; x.foo(true)",
+        "fn f(x) { x.foo() } f(2)",
+    ] {
+        let error = session.fail_compilation(source);
+        assert!(!error.is_invalid_field_call(), "{source}: {error:?}");
+    }
+    assert_val_eq!(session.run("let x = { foo: || 42 }; x.foo()"), int(42));
+    assert_val_eq!(session.run("len([1])"), int(1));
+    assert_val_eq!(
+        session.run("let x = Some(1); match x { Some(n) => n, None => 0 }"),
+        int(1)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn undeclared_assignment() {
     let mut session = TestSession::new();
     for source in [

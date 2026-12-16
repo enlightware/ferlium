@@ -104,6 +104,16 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
     use CompilationErrorImpl::*;
     use ariadne::{Color, Fmt, Report, ReportKind};
     let mut cache = Cache::new(source_table);
+    let mut report_at = |location: Location, message: String| {
+        let span = Span(location);
+        Report::build(ReportKind::Error, span)
+            .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
+            .with_message(message)
+            .with_label(Label::new(span).with_color(Color::Blue))
+            .finish()
+            .eprint(&mut cache)
+            .unwrap();
+    };
     match error.deref() {
         ParsingFailed(errors) => {
             pretty_print_parse_errors(errors, source_table);
@@ -141,20 +151,12 @@ fn pretty_print_checking_error(error: &CompilationError, src: &str, source_table
                 .eprint(&mut cache)
                 .unwrap();
         }
+        InvalidFieldCall { field, span, kind } => report_at(*span, kind.message(*field)),
         UndeclaredAssignment {
             name,
             span,
             needs_mut,
-        } => {
-            let span = Span(*span);
-            Report::build(ReportKind::Error, span)
-                .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
-                .with_message(undeclared_assignment_message(*name, *needs_mut))
-                .with_label(Label::new(span).with_color(Color::Blue))
-                .finish()
-                .eprint(&mut cache)
-                .unwrap();
-        }
+        } => report_at(*span, undeclared_assignment_message(*name, *needs_mut)),
         MutabilityMustBe {
             source_span,
             reason_span,

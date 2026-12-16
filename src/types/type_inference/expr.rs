@@ -23,7 +23,8 @@ use crate::{
     compiler::{
         diagnostics::{CompilationWarning, NameKind},
         error::{
-            DuplicatedFieldContext, InternalCompilationError, InvalidLoopControlKind,
+            ADTAccessType, CompilationErrorImpl, DuplicatedFieldContext, FieldAccessSite,
+            InternalCompilationError, InvalidFieldCallKind, InvalidLoopControlKind,
             InvalidSubscriptDefinitionKind, InvalidSubscriptUseKind, InvalidYieldKind,
             LoopControlKind, SubscriptDefinitionSubject, UnsafeFeature,
             UnsupportedSubscriptFeatureKind, WhatIsNotAProductType, WhichProductTypeIsNot,
@@ -58,6 +59,7 @@ use crate::{
     },
     parser::location::Location,
     std::{
+        array::array_type_def,
         core_traits_names::{REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
         math::int_type,
         string::{STRING_FROM_STATIC_FUNCTION_NAME, StaticStr, static_str_type, string_type},
@@ -183,11 +185,91 @@ pub(crate) struct GroupReference {
     pub(crate) span: Location,
 }
 
+/// A field used as the callee of a call. Its lookup can fail either while
+/// inferring the access chain or later when solving projection constraints.
+#[derive(Debug, Clone)]
+pub(super) struct FieldCall {
+    name: UstrSpan,
+    callee_span: Location,
+    call_span: Location,
+}
+
+impl FieldCall {
+    pub(super) fn refine(
+        error: &InternalCompilationError,
+        calls: &[Self],
+    ) -> Option<InternalCompilationError> {
+        use ADTAccessType::{RecordAccess, Variant};
+        use CompilationErrorImpl::*;
+        let at = |span: &Location| calls.iter().find(|call| call.name.1 == *span);
+        let (call, kind) = match &**error {
+            InconsistentADT {
+                a_type: RecordAccess,
+                a_span: span,
+                b_type: Variant,
+                ..
+            }
+            | InconsistentADT {
+                b_type: RecordAccess,
+                b_span: span,
+                a_type: Variant,
+                ..
+            } => (at(span)?, InvalidFieldCallKind::Variant(None)),
+            InvalidRecordField {
+                record_ty,
+                site: FieldAccessSite::Access { field_span, .. },
+                ..
+            }
+            | InvalidRecordFieldAccess {
+                record_ty,
+                site: FieldAccessSite::Access { field_span, .. },
+                ..
+            } => {
+                let receiver = if record_ty.data().is_variant() {
+                    InvalidFieldCallKind::Variant(Some(*record_ty))
+                } else {
+                    InvalidFieldCallKind::MissingField(*record_ty)
+                };
+                (at(field_span)?, receiver)
+            }
+            PrivateReprAccess {
+                type_def,
+                access_span,
+            } if *type_def == array_type_def() => (at(access_span)?, InvalidFieldCallKind::Array),
+            // Only a failed relation between the callee and its call diagnoses
+            // the field itself. A function can also have the wrong signature.
+            TypeMismatch {
+                current_ty,
+                current_span,
+                expected_ty,
+                expected_span,
+                ..
+            } if expected_ty.is_function()
+                && !current_ty.is_function()
+                && !current_ty.data().is_variable() =>
+            {
+                let call = calls.iter().find(|call| {
+                    call.callee_span == *current_span && call.call_span == *expected_span
+                })?;
+                (call, InvalidFieldCallKind::NotFunction(*current_ty))
+            }
+            _ => return None,
+        };
+        let (field, span) = call.name;
+        Some(internal_compilation_error!(InvalidFieldCall {
+            field,
+            span,
+            kind
+        }))
+    }
+}
+
 /// The type inference status, containing the unification table and the constraints
 #[derive(Default, Debug)]
 pub struct TypeInference {
     pub(crate) pattern_names: PatternNames,
     pub(crate) variant_matches: Vec<VariantMatch>,
+    pub(super) field_calls: Vec<FieldCall>,
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
     pub(super) given_constraints: Vec<PubTypeConstraint>,
     /// The givens that are the implementation being inferred, given to its methods; or for a
@@ -7342,7 +7424,15 @@ impl TypeInference {
         let func_span = env.ast_arena[func].span;
         let func_node_id = if Self::is_access_chain_expr(&env.ast_arena[func].kind) {
             let plan = self.access_chain_plan_for_expr(env, func);
-            self.infer_access_chain_callee(env, plan.chain, func_span)?
+            if let ExprKind::FieldAccess(data) = &env.ast_arena[func].kind {
+                self.field_calls.push(FieldCall {
+                    name: data.name,
+                    callee_span: func_span,
+                    call_span: expr_span,
+                });
+            }
+            self.infer_access_chain_callee(env, plan.chain, func_span)
+                .map_err(|error| FieldCall::refine(&error, &self.field_calls).unwrap_or(error))?
                 .0
         } else {
             self.infer_expr_drop_mut(env, func)?

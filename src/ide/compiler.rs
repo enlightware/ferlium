@@ -1299,6 +1299,62 @@ mod tests {
     }
 
     #[test]
+    fn invalid_field_calls_highlight_the_callee_field() {
+        let mut compiler = Compiler::new();
+        for (prefix, field, suffix, expected) in [
+            (
+                "let é = Some(1); é.",
+                "unwrap",
+                "()",
+                "This variant has no field `unwrap`. Use `match` to inspect the variant",
+            ),
+            (
+                "fn f(x: Option<int>) { x.",
+                "unwrap",
+                "() }",
+                "Type `Option<int>` has no field `unwrap`. Use `match` to inspect the variant",
+            ),
+            (
+                "let x = 5; x.",
+                "foo",
+                "()",
+                "Type `int` has no field `foo`. To call a function, use `f(x, …)`",
+            ),
+            (
+                "[1].",
+                "len",
+                "()",
+                "Arrays have no public field `len`. To call a function, use `f(x, …)`",
+            ),
+            (
+                "\"abc\".",
+                "len",
+                "()",
+                "Type `string` has no field `len`. To call a function, use `f(x, …)`",
+            ),
+            (
+                "let x = { foo: true }; x.",
+                "foo",
+                "()",
+                "Field `foo` is not a function. Its type is `bool`",
+            ),
+        ] {
+            let source = format!("{prefix}{field}{suffix}");
+            let report = compiler.compile_report(&source);
+            let [error] = report.diagnostics.as_slice() else {
+                panic!("{source}: {:?}", report.diagnostics)
+            };
+            assert_eq!(error.severity, DiagnosticSeverity::Error);
+            assert_eq!(error.text, expected, "{source}");
+            assert_eq!(error.from as usize, prefix.chars().count());
+            assert_eq!(
+                error.to as usize,
+                prefix.chars().count() + field.chars().count()
+            );
+        }
+    }
+
+    #[test]
     fn undeclared_assignment_reports_only_the_target() {
         use crate::{LintLevel, LintLevels};
         for capitalization in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {

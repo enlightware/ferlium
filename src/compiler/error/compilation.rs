@@ -464,6 +464,35 @@ pub enum MissingRequirement {
     Description(String),
 }
 
+#[derive(Debug, Clone)]
+pub enum InvalidFieldCallKind<T> {
+    /// Conflicting variant and field constraints can leave the type unsolved.
+    Variant(Option<T>),
+    Array,
+    MissingField(T),
+    NotFunction(T),
+}
+
+impl InvalidFieldCallKind<String> {
+    pub fn message(&self, field: Ustr) -> String {
+        let field = escape_identifier(&field);
+        let hint = "To call a function, use `f(x, …)`";
+        match self {
+            Self::Variant(ty) => {
+                let subject = ty
+                    .as_ref()
+                    .map_or_else(|| "This variant".to_string(), |ty| format!("Type `{ty}`"));
+                format!("{subject} has no field `{field}`. Use `match` to inspect the variant")
+            }
+            Self::Array => format!("Arrays have no public field `{field}`. {hint}"),
+            Self::MissingField(ty) => format!("Type `{ty}` has no field `{field}`. {hint}"),
+            Self::NotFunction(ty) => {
+                format!("Field `{field}` is not a function. Its type is `{ty}`")
+            }
+        }
+    }
+}
+
 pub fn undeclared_assignment_message(name: Ustr, needs_mut: bool) -> String {
     let name = escape_identifier(&name);
     let binding = if needs_mut { "let mut" } else { "let" };
@@ -1470,6 +1499,11 @@ pub enum CompilationErrorImpl<S: Scope> {
         constructor_span: Location,
         ctx: DuplicatedFieldContext,
     },
+    InvalidFieldCall {
+        field: Ustr,
+        span: Location,
+        kind: InvalidFieldCallKind<S::Type>,
+    },
     InvalidRecordField {
         field: Ustr,
         record_ty: S::Type,
@@ -2406,6 +2440,9 @@ impl FormatWith<SourceTable> for CompilationError {
                     ctx.as_str(),
                     fmt_span(constructor_span)
                 )
+            }
+            InvalidFieldCall { field, span, kind } => {
+                write!(f, "{} in {}", kind.message(*field), fmt_span(span))
             }
             InvalidRecordField {
                 field,
@@ -3501,6 +3538,22 @@ impl CompilationError {
                 constructor_span,
                 ctx,
             }),
+            InvalidFieldCall { field, span, kind } => {
+                let show = |ty: Type| ty.format_with(&display).to_string();
+                let kind = match kind {
+                    InvalidFieldCallKind::Variant(ty) => {
+                        InvalidFieldCallKind::Variant(ty.map(show))
+                    }
+                    InvalidFieldCallKind::Array => InvalidFieldCallKind::Array,
+                    InvalidFieldCallKind::MissingField(ty) => {
+                        InvalidFieldCallKind::MissingField(show(ty))
+                    }
+                    InvalidFieldCallKind::NotFunction(ty) => {
+                        InvalidFieldCallKind::NotFunction(show(ty))
+                    }
+                };
+                compilation_error!(InvalidFieldCall { field, span, kind })
+            }
             InvalidRecordField {
                 field,
                 record_ty,

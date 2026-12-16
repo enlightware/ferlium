@@ -18,7 +18,7 @@ use super::{
     constraints::{EffectConstraint, MutConstraint, TypeConstraint},
     effect_solver::{EffectConstraintOrigin, EffectRelating, EffectSolver, EffectSolverSnapshot},
     evidence_uses::{EvidenceUses, GivenId},
-    expr::{GroupReference, TypeInference},
+    expr::{FieldCall, GroupReference, TypeInference},
     ground_bounds::{Required, is_maximal},
     selection::SelectionStats,
     speculation::{Snapshotting, Speculation},
@@ -265,6 +265,8 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
 /// Equality state, retained bounds and public obligations during inference.
 #[derive(Default, Debug, Clone)]
 pub struct UnifiedTypeInference {
+    // Projection lookup can still fail after numeric defaulting.
+    field_calls: Vec<FieldCall>,
     /// The pairs of members of recursive types that a trial made the same, see
     /// [`Self::relate_trial_partners`], and the two recursive types being made the same, by
     /// their worlds, with where their pairs start.
@@ -1596,6 +1598,7 @@ impl UnifiedTypeInference {
             mut_constraints,
             ty_coverage_constraints,
             variant_matches,
+            field_calls,
             mut effects,
             applications_per_function,
             group_subscripts,
@@ -1604,6 +1607,7 @@ impl UnifiedTypeInference {
         } = ty_inf;
         let effect_constraints = effects.drain_constraints();
         let mut unified_ty_inf = UnifiedTypeInference {
+            field_calls,
             trial_partners: Vec::new(),
             trial_instance: None,
             selection_stats: SelectionStats::default(),
@@ -1830,6 +1834,7 @@ impl UnifiedTypeInference {
             (Err(error), _) | (Ok(_), Some(error)) => {
                 let error = unified_ty_inf
                     .missing_match_variants(&error, &variant_matches, trait_solver)
+                    .or_else(|| FieldCall::refine(&error, &unified_ty_inf.field_calls))
                     .unwrap_or(error);
                 return Err(unified_ty_inf.name_error(error));
             }
@@ -5247,7 +5252,8 @@ impl UnifiedTypeInference {
                     site,
                     ctx,
                     trait_solver,
-                )?
+                )
+                .map_err(|error| FieldCall::refine(&error, &self.field_calls).unwrap_or(error))?
             };
             let actual_subscript_ty =
                 actual_subscript_ty.expect("resolved projection receiver should produce evidence");
