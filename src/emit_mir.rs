@@ -921,13 +921,6 @@ impl<'a> Emitter<'a> {
     /// resolution, so its drop is recovered from the impl the clone came from.
     fn value_drop_sibling_of_clone(&self, clone: FunctionId) -> FunctionId {
         let value_trait_id = self.env.expect_std_trait_id(VALUE_TRAIT_NAME);
-        let trait_def = self.env.trait_def(value_trait_id);
-        let clone_index = trait_def
-            .dictionary_method_index(VALUE_CLONE_METHOD_INDEX)
-            .as_index();
-        let drop_index = trait_def
-            .dictionary_method_index(VALUE_DROP_METHOD_INDEX)
-            .as_index();
         let module = self.env.module_by_id(clone.module).unwrap_or_else(|| {
             panic!("module {} is unavailable during MIR lowering", clone.module)
         });
@@ -954,8 +947,8 @@ impl<'a> Emitter<'a> {
                 }
             })
             .find_map(|(_, imp)| {
-                (imp.methods.get(clone_index) == Some(&clone.function))
-                    .then(|| imp.methods.get(drop_index).copied())
+                (imp.methods.get(VALUE_CLONE_METHOD_INDEX) == Some(&clone.function))
+                    .then(|| imp.methods.get(VALUE_DROP_METHOD_INDEX).copied())
                     .flatten()
             })
             .unwrap_or_else(|| panic!("no Value impl provides the clone method {clone:?}"));

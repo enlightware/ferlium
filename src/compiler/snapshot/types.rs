@@ -8,8 +8,10 @@ use super::{
 };
 use crate::{
     Location,
-    module::id::Id,
+    module::id::{Id, IdVec},
     types::{
+        r#trait::TraitAssociatedConstIndex,
+        r#trait::TraitMethodIndex,
         r#trait::{Trait, TraitAssociatedConst, TraitDefaultMethod, TraitImplPolicy, TraitSpans},
         r#type::{
             RepresentationSummary, Type, TypeAliasEntry, TypeDef, TypeDefProductDocs,
@@ -92,9 +94,9 @@ pub(crate) struct SnapshotTrait {
     parent_constraints: Vec<SnapshotConstraint>,
     constraints: Vec<SnapshotConstraint>,
     parent_slots: Vec<SnapshotConstraint>,
-    methods: Vec<(String, SnapshotCallableDefinition)>,
-    default_methods: Vec<Option<TraitDefaultMethod>>,
-    associated_consts: Vec<SnapshotTraitAssociatedConst>,
+    methods: IdVec<TraitMethodIndex, (String, SnapshotCallableDefinition)>,
+    default_methods: IdVec<TraitMethodIndex, Option<TraitDefaultMethod>>,
+    associated_consts: IdVec<TraitAssociatedConstIndex, SnapshotTraitAssociatedConst>,
     impl_policy: TraitImplPolicy,
     spans: Option<TraitSpans>,
 }
@@ -415,7 +417,9 @@ impl SnapshotTrait {
 mod tests {
     use super::*;
     use crate::{
-        CompilerSession, compiler::snapshot::NativeTypeCatalog, types::r#type::BareNativeTypeB,
+        CompilerSession,
+        compiler::snapshot::NativeTypeCatalog,
+        types::{r#trait::TraitMethodIndex, r#type::BareNativeTypeB},
     };
 
     #[test]
@@ -438,8 +442,8 @@ mod tests {
             .unwrap();
         let restored = snapshot.materialize(&types).unwrap();
         assert_eq!(restored.default_methods, expected.default_methods);
-        assert!(restored.default_methods[0].is_none());
-        assert!(restored.default_methods[1].is_some());
+        assert!(restored.default_methods[TraitMethodIndex::new(0)].is_none());
+        assert!(restored.default_methods[TraitMethodIndex::new(1)].is_some());
     }
 
     #[test]

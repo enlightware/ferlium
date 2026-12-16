@@ -161,16 +161,13 @@ impl StringFunctions {
             push_static: named(STRING_PUSH_STATIC_STR_FUNCTION_NAME),
             to_string: FunctionId::new(
                 STD_MODULE_ID,
-                implementation.methods[usize::from(VALUE_TO_STRING_METHOD_INDEX)],
+                implementation.methods[VALUE_TO_STRING_METHOD_INDEX],
             ),
             drop: FunctionId::new(
                 STD_MODULE_ID,
-                implementation.methods[usize::from(VALUE_DROP_METHOD_INDEX)],
+                implementation.methods[VALUE_DROP_METHOD_INDEX],
             ),
-            equal: FunctionId::new(
-                STD_MODULE_ID,
-                implementation.methods[usize::from(VALUE_EQ_METHOD_INDEX)],
-            ),
+            equal: FunctionId::new(STD_MODULE_ID, implementation.methods[VALUE_EQ_METHOD_INDEX]),
         }
     }
 

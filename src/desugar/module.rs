@@ -16,7 +16,10 @@ use crate::{
         extend_generic_ty_params,
     },
     hir::function::CallableDefinition,
-    module::{TraitId, Visibility, check_public_declarations, id::Id},
+    module::{
+        TraitId, Visibility, check_public_declarations,
+        id::{Id, IdVec},
+    },
     std::value::{check_representation_metrics, value_layout_formula_for_type},
     types::{
         never::reject_reserved_name,
@@ -1419,7 +1422,7 @@ impl ast::TraitDefinition {
             .map(|function| {
                 function.desugar(env, &generic_ty_params, &generic_eff_params, modules_used)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<IdVec<_, _>, _>>()?;
         let associated_consts = self
             .associated_consts
             .into_iter()
@@ -1437,7 +1440,7 @@ impl ast::TraitDefinition {
                     doc: associated_const.doc,
                 })
             })
-            .collect::<Result<Vec<_>, InternalCompilationError>>()?;
+            .collect::<Result<IdVec<_, _>, InternalCompilationError>>()?;
         let trait_span = self.span;
         Trait::from_trait_data(Trait {
             name: self.name.0,
@@ -1448,7 +1451,7 @@ impl ast::TraitDefinition {
             parent_constraints,
             parent_slots: Vec::new(),
             constraints,
-            default_methods: vec![None; methods.len()],
+            default_methods: IdVec::from(vec![None; methods.len()]),
             methods,
             associated_consts,
             derivers: vec![],

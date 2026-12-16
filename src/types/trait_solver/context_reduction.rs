@@ -42,7 +42,9 @@ use crate::{
     },
     types::{
         effects::{EffType, EffectVar},
+        r#trait::TraitAssociatedConstIndex,
         r#trait::TraitDictionaryEntryIndex,
+        r#trait::TraitMethodIndex,
         r#type::{FnType, SubscriptType, Type, TypeKind, TypeVar},
         type_inference::{substitution::InstSubst, unify::UnifiedTypeInference},
         type_like::{TypeLike, instantiate_types},
@@ -698,7 +700,10 @@ impl TraitSolver<'_> {
             entries.push(id);
             mappings.push(mapping);
         }
-        let mut getters = entries.split_off(source.methods.len());
+        // A dictionary holds the methods first, then the associated const getters.
+        let mut getters: IdVec<TraitAssociatedConstIndex, _> =
+            entries.split_off(source.methods.len()).into();
+        let methods: IdVec<TraitMethodIndex, _> = entries.into();
         let mut associated_const_values = source.associated_const_values;
         if getters.is_empty() && self.trait_def(*trait_id).associated_const_count() != 0 {
             // Compiler-provided blankets may leave fixed layout constants to materialization.
@@ -725,7 +730,7 @@ impl TraitSolver<'_> {
 
         // The captures are the source's, in its order, so its parent accessors fit them.
         let parents = source.dictionary_value.take_parents();
-        let dictionary = build_capturing_dictionary_value(&entries, &getters, captures, mappings)
+        let dictionary = build_capturing_dictionary_value(&methods, &getters, captures, mappings)
             .with_parent_accessors(parents);
         let ty = self.trait_def(*trait_id).get_dictionary_type_for_tys(
             input_tys,
@@ -737,7 +742,7 @@ impl TraitSolver<'_> {
             input_tys.to_vec(),
             output_tys.clone(),
             output_effs.clone(),
-            entries,
+            methods,
             dictionary,
             ty,
             false,
@@ -909,8 +914,11 @@ impl TraitSolver<'_> {
         let entry_requirements = vec![entry; entries.len()];
         let (captures, mappings) =
             dictionary_capture_plan(*trait_id, input_tys, &entry_requirements);
-        let getters = entries.split_off(source.methods.len());
-        let dictionary = build_capturing_dictionary_value(&entries, &getters, captures, mappings);
+        // A dictionary holds the methods first, then the associated const getters.
+        let getters: IdVec<TraitAssociatedConstIndex, _> =
+            entries.split_off(source.methods.len()).into();
+        let methods: IdVec<TraitMethodIndex, _> = entries.into();
+        let dictionary = build_capturing_dictionary_value(&methods, &getters, captures, mappings);
         let ty = self
             .trait_def(*trait_id)
             .get_dictionary_type_for_tys(input_tys, &[], &[]);
@@ -919,7 +927,7 @@ impl TraitSolver<'_> {
             input_tys.to_vec(),
             vec![],
             vec![],
-            entries,
+            methods,
             dictionary,
             ty,
             false,

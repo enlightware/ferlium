@@ -13,7 +13,9 @@ use crate::{
     module::{
         BlanketTraitImplSubKey, CandidateSearch, ConcreteTraitImplKey, FunctionId,
         GeneratedImplSource, GenericNames, LocalImplId, Module, ModuleEnv, ModuleId,
-        TraitDictionary, TraitId, TraitImpl, TraitImplId, id::Id, named_modules_in_environment,
+        TraitDictionary, TraitId, TraitImpl, TraitImplId,
+        id::{Id, IdVec},
+        named_modules_in_environment,
     },
     std::core_traits_names::{REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
     types::{
@@ -1177,10 +1179,10 @@ impl<'a> TraitSolver<'a> {
                         input_tys: input_tys.to_vec(),
                         output_tys: selection.output_tys.clone(),
                         output_effs: vec![],
-                        methods: vec![],
-                        associated_const_values: vec![],
-                        associated_const_getters: vec![],
-                        dictionary_value: TraitDictionary::new(&[], &[]),
+                        methods: IdVec::new(),
+                        associated_const_values: IdVec::new(),
+                        associated_const_getters: IdVec::new(),
+                        dictionary_value: TraitDictionary::new(&IdVec::new(), &IdVec::new()),
                         dictionary_ty: Type::tuple([]),
                         public: false,
                         source_span: None,
@@ -1231,7 +1233,7 @@ impl<'a> TraitSolver<'a> {
         arena: &mut NodeArena,
     ) -> Result<FunctionId, InternalCompilationError> {
         let impl_id = self.solve_impl(trait_id, input_tys, fn_span, arena)?;
-        let method_id = self.get_impl_data_by_id(impl_id).methods[index.as_index()];
+        let method_id = self.get_impl_data_by_id(impl_id).methods[index];
         Ok(self.function_id(impl_id.module, method_id))
     }
 

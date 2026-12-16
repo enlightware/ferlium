@@ -14,7 +14,7 @@ use crate::{
         NativeResult, NativeSignature,
     },
     mir::{Function, OperationKind, terminator::TerminatorKind},
-    module::{ConcreteTraitImplKey, FunctionId, ModuleEnv, id::Id},
+    module::{ConcreteTraitImplKey, FunctionId, ModuleEnv},
     std::{
         buffer::buffer_element_type,
         core_traits_names::VALUE_TRAIT_NAME,
@@ -24,6 +24,7 @@ use crate::{
         },
     },
     types::{
+        r#trait::TraitMethodIndex,
         r#type::{Type, TypeKind},
         type_properties::concrete_type_is_trivial_copy,
     },
@@ -322,7 +323,7 @@ fn lifecycle(
         {
             return Err(invalid);
         }
-        let method = |index: usize| {
+        let method = |index: TraitMethodIndex| {
             implementation
                 .methods
                 .get(index)
@@ -330,8 +331,8 @@ fn lifecycle(
                 .map(|id| FunctionId::new(module.module_id(), id))
                 .ok_or(invalid)
         };
-        let clone = method(VALUE_CLONE_METHOD_INDEX.as_index())?;
-        let drop = method(VALUE_DROP_METHOD_INDEX.as_index())?;
+        let clone = method(VALUE_CLONE_METHOD_INDEX)?;
+        let drop = method(VALUE_DROP_METHOD_INDEX)?;
         let clone_entry = checked_entry(clone, env)?;
         let drop_entry = checked_entry(drop, env)?;
         let clone_signature = clone_entry.signature();

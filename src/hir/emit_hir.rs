@@ -9,7 +9,8 @@ use crate::{
     hir::emit_associated_consts::{
         SourceAssociatedConstImpl, associated_const_getter, associated_const_values_for_source_impl,
     },
-    module::{TraitId, Uses},
+    module::{TraitId, Uses, id::IdVec},
+    types::r#trait::TraitAssociatedConstIndex,
     types::r#trait::TraitMethodIndex,
 };
 
@@ -20,7 +21,7 @@ pub(super) fn add_source_associated_const_getters(
     tys: &[Type],
     names: &[Ustr],
     span: Location,
-) -> Result<Vec<LocalFunctionId>, InternalCompilationError> {
+) -> Result<IdVec<TraitAssociatedConstIndex, LocalFunctionId>, InternalCompilationError> {
     assert_eq!(values.len(), names.len());
     assert!(values.len() <= tys.len());
     let getters = {
@@ -35,7 +36,7 @@ pub(super) fn add_source_associated_const_getters(
     let ids = getters
         .into_iter()
         .map(|getter| add_pending_function_anonymous(output, &mut pending, getter))
-        .collect::<Vec<_>>();
+        .collect::<IdVec<_, _>>();
     elaborate_generated_functions(output, others, &mut pending, ids.iter().copied())?;
     for (name, id) in names.iter().copied().zip(ids.iter().copied()) {
         output.name_function_with_visibility(id, name, Visibility::Module);
@@ -186,7 +187,7 @@ pub(super) fn set_pending_function(
 pub(super) struct ImplStubData {
     pub(super) id: LocalImplId,
     pub(super) input_tys: Vec<Type>,
-    pub(super) method_ids: Vec<LocalFunctionId>,
+    pub(super) method_ids: IdVec<TraitMethodIndex, LocalFunctionId>,
 }
 
 pub(crate) fn instantiate_function_descr_in_place<M: TypeMapper>(
@@ -1092,7 +1093,7 @@ fn emit_module_contents(
             )?;
             // Pre-allocate placeholder functions for each trait method.
             let method_defs = trait_def.instantiate_for_tys(&input_tys, &output_tys, &output_effs);
-            let mut method_ids = Vec::with_capacity(method_defs.len());
+            let mut method_ids = IdVec::new();
             for def in method_defs {
                 // Placeholder ModuleFunction that will be replaced later.
                 let module_fn = ModuleFunction::placeholder(def, None);
@@ -1145,8 +1146,10 @@ fn emit_module_contents(
                 .parent_slots(&input_tys, &output_tys, &output_effs);
             let dictionary_value = build_dictionary_value(&method_ids, &associated_const_getters)
                 .with_parents(parents);
-            let dictionary_ty =
-                output.computer_dictionary_ty(&method_ids, associated_const_tys.iter().copied());
+            let dictionary_ty = output.computer_dictionary_ty(
+                method_ids.as_slice(),
+                associated_const_tys.iter().copied(),
+            );
             let stub = TraitImpl::new(
                 trait_id,
                 input_tys.clone(),
@@ -1341,7 +1344,7 @@ impl ModuleEmission<'_> {
         let mut missings = vec![];
         let mut functions = Vec::with_capacity(trait_def.methods.len());
         let mut defaults = Vec::with_capacity(trait_def.methods.len());
-        for (index, (name, definition)) in trait_def.methods.iter().enumerate() {
+        for (index, (name, definition)) in trait_def.methods.iter_enumerated() {
             if let Some(function) = imp
                 .functions
                 .iter()
@@ -1458,8 +1461,8 @@ impl ModuleEmission<'_> {
                     &emit_output.output_tys,
                     &emit_output.output_effs,
                 );
-            let new_dictionary_ty =
-                output.computer_dictionary_ty(&emit_output.functions, associated_const_tys);
+            let new_dictionary_ty = output
+                .computer_dictionary_ty(emit_output.functions.as_slice(), associated_const_tys);
             let parents = ModuleEnv::new(output, others)
                 .trait_def(trait_id)
                 .parent_slots(

@@ -15,10 +15,13 @@ use crate::{
     module::{
         BlanketTraitImplSubKey, ConcreteTraitImplKey, DictionaryCaptureIndex,
         DictionaryEntryEvidence, GenericNames, ImplHeaderSpans, LocalFunctionId, LocalImplId,
-        ModuleId, ParentAccessor, TraitId, TraitImpl, TraitImpls, build_dictionary_value, id::Id,
+        ModuleId, ParentAccessor, TraitId, TraitImpl, TraitImpls, build_dictionary_value,
+        id::{Id, IdVec},
     },
     types::{
         effects::{EffType, Effect, EffectVar},
+        r#trait::TraitAssociatedConstIndex,
+        r#trait::TraitMethodIndex,
         r#type::{Type, TypeVar},
     },
 };
@@ -54,9 +57,9 @@ struct SnapshotTraitImpl {
     input_tys: Vec<SnapshotTypeId>,
     output_tys: Vec<SnapshotTypeId>,
     output_effs: Vec<Vec<Effect>>,
-    methods: Vec<LocalFunctionId>,
-    associated_const_values: Vec<SnapshotLiteral>,
-    associated_const_getters: Vec<LocalFunctionId>,
+    methods: IdVec<TraitMethodIndex, LocalFunctionId>,
+    associated_const_values: IdVec<TraitAssociatedConstIndex, SnapshotLiteral>,
+    associated_const_getters: IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
     capture_schema: Vec<SnapshotDictionaryReq>,
     entry_capture_mappings: Vec<Vec<DictionaryEntryEvidence>>,
     parents: Vec<SnapshotParentAccessor>,
@@ -248,7 +251,7 @@ impl SnapshotTraitImpl {
             .associated_const_values
             .iter()
             .map(SnapshotLiteral::materialize)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<IdVec<_, _>, _>>()?;
         let dictionary_value =
             build_dictionary_value(&self.methods, &self.associated_const_getters)
                 .with_captures(

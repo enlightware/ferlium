@@ -356,7 +356,11 @@ pub enum TraitDictionaryEntry {
 }
 
 impl TraitDictionary {
-    pub fn new(methods: &[LocalFunctionId], associated_const_getters: &[LocalFunctionId]) -> Self {
+    /// A dictionary holds the methods, then the associated const getters, in their orders.
+    pub fn new(
+        methods: &IdVec<TraitMethodIndex, LocalFunctionId>,
+        associated_const_getters: &IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
+    ) -> Self {
         let entry_count = methods.len() + associated_const_getters.len();
         Self {
             functions: methods
@@ -507,15 +511,15 @@ impl TraitDictionary {
 }
 
 pub fn build_dictionary_value(
-    methods: &[LocalFunctionId],
-    associated_const_getters: &[LocalFunctionId],
+    methods: &IdVec<TraitMethodIndex, LocalFunctionId>,
+    associated_const_getters: &IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
 ) -> TraitDictionary {
     TraitDictionary::new(methods, associated_const_getters)
 }
 
 pub fn build_capturing_dictionary_value(
-    methods: &[LocalFunctionId],
-    associated_const_getters: &[LocalFunctionId],
+    methods: &IdVec<TraitMethodIndex, LocalFunctionId>,
+    associated_const_getters: &IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
     capture_schema: Vec<DictionaryReq>,
     entry_capture_mappings: Vec<Vec<DictionaryEntryEvidence>>,
 ) -> TraitDictionary {
@@ -551,13 +555,13 @@ pub struct TraitImpl {
     /// The output effects of the trait.
     pub output_effs: Vec<EffType>,
     /// The implemented methods in the module.
-    pub methods: Vec<LocalFunctionId>,
+    pub methods: IdVec<TraitMethodIndex, LocalFunctionId>,
     /// Values for associated consts, in trait declaration order.
     #[new(default)]
-    pub associated_const_values: Vec<LiteralValue>,
+    pub associated_const_values: IdVec<TraitAssociatedConstIndex, LiteralValue>,
     /// Runtime getter functions for associated consts, in declaration order.
     #[new(default)]
-    pub associated_const_getters: Vec<LocalFunctionId>,
+    pub associated_const_getters: IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
     /// The runtime dictionary, with methods first and associated const getters after them.
     pub dictionary_value: TraitDictionary,
     /// The type of the runtime dictionary.
@@ -673,21 +677,19 @@ impl TraitImpl {
 
     pub fn with_associated_const_values(
         mut self,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
     ) -> Self {
         self.associated_const_values = associated_const_values.into();
         self
     }
 
     pub fn associated_const_value(&self, index: TraitAssociatedConstIndex) -> Option<LiteralValue> {
-        self.associated_const_values
-            .get(usize::from(index))
-            .cloned()
+        self.associated_const_values.get(index).cloned()
     }
 
     pub fn with_associated_const_getters(
         mut self,
-        associated_const_getters: impl Into<Vec<LocalFunctionId>>,
+        associated_const_getters: impl Into<IdVec<TraitAssociatedConstIndex, LocalFunctionId>>,
     ) -> Self {
         self.associated_const_getters = associated_const_getters.into();
         self
@@ -697,9 +699,7 @@ impl TraitImpl {
         &self,
         index: TraitAssociatedConstIndex,
     ) -> Option<LocalFunctionId> {
-        self.associated_const_getters
-            .get(usize::from(index))
-            .copied()
+        self.associated_const_getters.get(index).copied()
     }
 }
 
@@ -908,7 +908,7 @@ impl TraitImpls {
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<(Function, LocalDecls)>>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
@@ -972,7 +972,7 @@ impl TraitImpls {
         input_tys: Vec<Type>,
         output_tys: Vec<Type>,
         output_effs: Vec<EffType>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: Vec<ModuleFunction>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
@@ -1070,7 +1070,7 @@ impl TraitImpls {
         input_tys: Vec<Type>,
         output_tys: Vec<Type>,
         output_effs: Vec<EffType>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: Vec<PendingModuleFunction>,
         fn_collector: &mut PendingFunctionCollector,
         qualified_name_env: &QualifiedNameEnv<'_>,
@@ -1175,7 +1175,7 @@ impl TraitImpls {
         default_prerequisites: &[DictionaryReq],
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<(Function, LocalDecls)>>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
@@ -1225,7 +1225,7 @@ impl TraitImpls {
         sub_key: BlanketTraitImplSubKey,
         output_tys: Vec<Type>,
         output_effs: Vec<EffType>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         mut functions: Vec<ModuleFunction>,
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
@@ -1345,8 +1345,8 @@ impl TraitImpls {
         functions: Vec<ModuleFunction>,
         fn_collector: &mut FunctionCollector,
         namer: impl Fn(usize) -> Ustr,
-    ) -> (Vec<LocalFunctionId>, Vec<Type>) {
-        let (methods, tys): (Vec<_>, Vec<_>) = functions
+    ) -> (IdVec<TraitMethodIndex, LocalFunctionId>, Vec<Type>) {
+        let (methods, tys): (IdVec<_, _>, Vec<_>) = functions
             .into_iter()
             .enumerate()
             .map(|(index, function)| {
@@ -1364,8 +1364,8 @@ impl TraitImpls {
         functions: Vec<PendingModuleFunction>,
         fn_collector: &mut PendingFunctionCollector,
         namer: impl Fn(usize) -> Ustr,
-    ) -> (Vec<LocalFunctionId>, Vec<Type>) {
-        let (methods, tys): (Vec<_>, Vec<_>) = functions
+    ) -> (IdVec<TraitMethodIndex, LocalFunctionId>, Vec<Type>) {
+        let (methods, tys): (IdVec<_, _>, Vec<_>) = functions
             .into_iter()
             .enumerate()
             .map(|(index, function)| {
@@ -1379,12 +1379,12 @@ impl TraitImpls {
     }
 
     pub(crate) fn bundle_trivial_associated_const_getters(
-        values: &[LiteralValue],
+        values: &IdVec<TraitAssociatedConstIndex, LiteralValue>,
         tys: &[Type],
         hir_arena: &mut ENodeArena,
         fn_collector: &mut FunctionCollector,
         namer: impl Fn(usize) -> Ustr,
-    ) -> Vec<LocalFunctionId> {
+    ) -> IdVec<TraitAssociatedConstIndex, LocalFunctionId> {
         values
             .iter()
             .cloned()
@@ -1402,11 +1402,11 @@ impl TraitImpls {
     }
 
     pub(crate) fn bundle_pending_trivial_associated_const_getters(
-        values: &[LiteralValue],
+        values: &IdVec<TraitAssociatedConstIndex, LiteralValue>,
         tys: &[Type],
         fn_collector: &mut PendingFunctionCollector,
         namer: impl Fn(usize) -> Ustr,
-    ) -> Vec<LocalFunctionId> {
+    ) -> IdVec<TraitAssociatedConstIndex, LocalFunctionId> {
         values
             .iter()
             .cloned()
@@ -1771,9 +1771,11 @@ fn complete_native_methods(
         "too many native impl methods"
     );
     let mut supplied = functions.into_iter();
-    definitions
-        .into_iter()
-        .enumerate()
+    // The definitions are the trait's methods, in order.
+    trait_def
+        .methods
+        .ids()
+        .zip(definitions)
         .map(|(index, mut definition)| {
             if let Some((function, locals)) = supplied.next() {
                 return ModuleFunction::new_without_debug_info(definition, function, None, locals);
@@ -1803,8 +1805,8 @@ fn complete_native_methods(
 }
 
 pub(crate) fn dictionary_with_default_entries(
-    methods: &[LocalFunctionId],
-    getters: &[LocalFunctionId],
+    methods: &IdVec<TraitMethodIndex, LocalFunctionId>,
+    getters: &IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
     self_entries: &[bool],
 ) -> TraitDictionary {
     let mappings = self_entries

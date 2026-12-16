@@ -24,7 +24,7 @@ use crate::{
 /// Boxed interpreter representation, re-exported for existing embedders.
 pub use crate::eval::buffer::Buffer;
 #[cfg(test)]
-use crate::module::{LocalFunctionId, id::Id};
+use crate::module::LocalFunctionId;
 
 use super::{STD_MODULE_ID, value::native_layout_associated_consts};
 
@@ -217,7 +217,7 @@ fn set_impl_origins(to: &mut Module, trait_id: TraitId, primitives: &[BufferPrim
     let methods = to.get_impl_data(impl_id).unwrap().methods.clone();
     assert!(methods.len() >= primitives.len());
     assert!(
-        to.trait_def(trait_id).default_methods[primitives.len()..]
+        to.trait_def(trait_id).default_methods.as_slice()[primitives.len()..]
             .iter()
             .all(Option::is_some)
     );
@@ -329,7 +329,7 @@ pub(crate) fn expected_primitives(to: &Module) -> Vec<(LocalFunctionId, BufferPr
             .find(|(key, _)| key.input_tys == [buffer_type(Type::variable_id(0))])
             .unwrap();
         expected.push((
-            to.get_impl_data(impl_id).unwrap().methods[method.as_index()],
+            to.get_impl_data(impl_id).unwrap().methods[method],
             primitive,
         ));
     }

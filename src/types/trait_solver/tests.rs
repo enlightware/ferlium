@@ -15,7 +15,7 @@ use crate::{
         self, BlanketTraitImplSubKey, ConcreteTraitImplKey, CurrentTypeItems, LocalDecls,
         LocalFunctionId, LocalImplId, LocalTraitId, Module, ModuleId, Path,
         PendingFunctionCollector, TraitDictionary, TraitId, TraitImpl, TypeDefId, Visibility,
-        id::Id,
+        id::{Id, IdVec},
     },
     std::{
         STD_MODULE_ID, core_traits_names::VALUE_TRAIT_NAME, math::int_type, new_module_using_std,
@@ -103,8 +103,8 @@ fn impl_storage_fixture() -> (Module, ConcreteTraitImplKey) {
         vec![Type::unit()],
         vec![Type::unit()],
         vec![],
-        vec![],
-        TraitDictionary::new(&[], &[]),
+        IdVec::new(),
+        TraitDictionary::new(&IdVec::new(), &IdVec::new()),
         Type::unit(),
         true,
         None,
@@ -496,7 +496,7 @@ fn open_generated_value_dictionaries_ignore_caller_local_variable_numbers() {
         .len();
     let methods = (0..method_count)
         .map(LocalFunctionId::from_index)
-        .collect::<Vec<_>>();
+        .collect::<IdVec<_, _>>();
     let mut deps = FxHashSet::default();
     let mut solver = TraitSolver::new(
         current_type_items,

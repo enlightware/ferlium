@@ -26,7 +26,8 @@ use crate::{
         LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, ModuleId, PendingFunctionBody,
         PendingModuleFunction, QualifiedNameEnv, TraitDictionary, TraitId, TraitImpl, TraitImplId,
         TraitImpls, Visibility, build_capturing_dictionary_value, build_dictionary_value,
-        dictionary_capture_plan, id::Id,
+        dictionary_capture_plan,
+        id::{Id, IdVec},
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -129,8 +130,8 @@ fn blanket_dictionary(
     trait_id: TraitId,
     input_tys: &[Type],
     parents: Vec<DictionaryReq>,
-    methods: &[LocalFunctionId],
-    associated_const_getters: &[LocalFunctionId],
+    methods: &IdVec<TraitMethodIndex, LocalFunctionId>,
+    associated_const_getters: &IdVec<TraitAssociatedConstIndex, LocalFunctionId>,
     requirements: &[BlanketMethodRequirements],
 ) -> TraitDictionary {
     let (capture_schema, mut entry_capture_mappings) = dictionary_capture_plan(
@@ -152,15 +153,15 @@ pub(super) fn materialized_associated_const_values(
     trait_id: TraitId,
     trait_def: &Trait,
     input_tys: &[Type],
-    template_values: &[LiteralValue],
+    template_values: &IdVec<TraitAssociatedConstIndex, LiteralValue>,
     span: Location,
     solver: &TraitSolver<'_>,
-) -> Result<Vec<LiteralValue>, InternalCompilationError> {
+) -> Result<IdVec<TraitAssociatedConstIndex, LiteralValue>, InternalCompilationError> {
     if trait_def.associated_const_count() == 0 {
-        return Ok(Vec::new());
+        return Ok(IdVec::new());
     }
     if template_values.len() == trait_def.associated_const_count() {
-        return Ok(template_values.to_vec());
+        return Ok(template_values.clone());
     }
     // Temporary special case: blanket impls cannot yet store associated const
     // formulas, so materialized Value dictionaries synthesize layout metadata.
@@ -251,7 +252,7 @@ impl<'a> TraitSolver<'a> {
         input_types: &[Type],
         output_types: &[Type],
         output_effs: &[EffType],
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
     ) -> LocalImplId {
         let imp = self.reserved_impl_from_code_entries(
             trait_id,
@@ -272,7 +273,7 @@ impl<'a> TraitSolver<'a> {
         input_types: &[Type],
         output_types: &[Type],
         output_effs: &[EffType],
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
     ) -> TraitImpl {
         let associated_const_values = associated_const_values.into();
         let trait_def = trait_def_from_parts(self.current_type_items, self.others, trait_id);
@@ -284,7 +285,7 @@ impl<'a> TraitSolver<'a> {
             trait_def.methods.len(),
         );
         let definitions = trait_def.instantiate_for_tys(input_types, output_types, output_effs);
-        let mut methods = Vec::with_capacity(definitions.len());
+        let mut methods = IdVec::new();
         let mut tys = Vec::with_capacity(definitions.len());
 
         for (method_index, definition) in definitions.into_iter().enumerate() {
@@ -690,7 +691,7 @@ impl<'a> TraitSolver<'a> {
         trait_id: TraitId,
         input_tys: &[Type],
         span: Location,
-        methods: Vec<LocalFunctionId>,
+        methods: IdVec<TraitMethodIndex, LocalFunctionId>,
     ) -> Result<(TraitImplId, Type), InternalCompilationError> {
         let canonical_input_tys = alpha_canonicalize_types(input_tys);
         let (method_tys, associated_const_tys, dictionary_ty_for_use) = {
@@ -747,7 +748,7 @@ impl<'a> TraitSolver<'a> {
                 let values = values
                     .into_iter()
                     .map(LiteralValue::new_native)
-                    .collect::<Vec<_>>();
+                    .collect::<IdVec<_, _>>();
                 let getters = TraitImpls::bundle_pending_trivial_associated_const_getters(
                     &values,
                     &associated_const_tys,
@@ -757,7 +758,7 @@ impl<'a> TraitSolver<'a> {
                 let getter_requirements = vec![Vec::new(); getters.len()];
                 (values, getters, getter_requirements)
             } else {
-                let mut getters = Vec::with_capacity(associated_const_tys.len());
+                let mut getters = IdVec::new();
                 let mut getter_requirements = Vec::with_capacity(associated_const_tys.len());
                 for index in
                     (0..associated_const_tys.len()).map(TraitAssociatedConstIndex::from_index)
@@ -779,14 +780,15 @@ impl<'a> TraitSolver<'a> {
                     );
                     getters.push(id);
                 }
-                (Vec::new(), getters, getter_requirements)
+                (IdVec::new(), getters, getter_requirements)
             };
         let dictionary_ty = TraitImpls::dictionary_ty(method_tys, associated_const_tys);
         let entry_requirements = (0..methods.len())
             .map(|index| {
                 let mut entry = requirements.clone();
                 // Function-value methods supply their own ne body and need no self evidence.
-                if self.trait_def(trait_id).default_methods[index].is_some()
+                if self.trait_def(trait_id).default_methods[TraitMethodIndex::from_index(index)]
+                    .is_some()
                     && !canonical_input_tys[0].is_function()
                 {
                     entry.push(DictionaryReq::new_trait_impl(
@@ -876,7 +878,7 @@ impl<'a> TraitSolver<'a> {
             (0..method_count)
                 .map(TraitMethodIndex::from_index)
                 .map(|method_index| function_value_method(self, method_index, span))
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<IdVec<_, _>, _>>()?
         } else {
             generic_value_methods_for_type(self, trait_id, input_tys, span, arena)?
         };
@@ -984,7 +986,7 @@ impl<'a> TraitSolver<'a> {
             let trait_def = trait_def_from_parts(self.current_type_items, self.others, trait_id);
             let definitions = trait_def.instantiate_for_tys(input_tys, &output_tys, &output_effs);
             let gen_functions = imp.methods.clone(); // clone to avoid borrowing issues
-            let mut methods = Vec::with_capacity(gen_functions.len());
+            let mut methods = IdVec::new();
             let mut tys = Vec::with_capacity(gen_functions.len());
             for (method_index, (fn_id, def)) in gen_functions.iter().zip(definitions).enumerate() {
                 let requirements = &method_requirements[method_index];

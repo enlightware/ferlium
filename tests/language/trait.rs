@@ -572,7 +572,11 @@ fn user_defined_traits_store_outputs_constraints_and_effects() {
     assert_eq!(project_trait.output_type_names, vec![ustr("Output")]);
     assert_eq!(project_trait.constraints.len(), 1);
     assert_eq!(
-        project_trait.methods[0].1.ty_scheme.ty.effects,
+        project_trait.methods[TraitMethodIndex::new(0)]
+            .1
+            .ty_scheme
+            .ty
+            .effects,
         effect(PrimitiveEffect::Fallible)
     );
     let spans = project_trait
@@ -2026,7 +2030,7 @@ fn trait_default_leaf_methods_keep_their_dictionary_abi() {
                 .entry_uses_self_dictionary(doubled)
         );
         let leaf_function = module
-            .get_function_by_id(implementation.methods[0])
+            .get_function_by_id(implementation.methods[TraitMethodIndex::new(0)])
             .unwrap();
         assert!(!leaf_function.definition.ty_scheme.constraints.iter().any(|constraint| {
             matches!(constraint, PubTypeConstraint::HaveTrait { trait_id: id, .. } if *id == trait_id)
@@ -2132,7 +2136,7 @@ fn trait_default_diamond_shares_ancestor_evidence() {
     let output = session.compile(source);
     let module = session.session().expect_fresh_module(output.module_id);
     let ancestor = module.get_trait_id_str("D").unwrap();
-    let default = module.get_trait_str("A").unwrap().default_methods[0]
+    let default = module.get_trait_str("A").unwrap().default_methods[TraitMethodIndex::new(0)]
         .as_ref()
         .unwrap();
     let function = module

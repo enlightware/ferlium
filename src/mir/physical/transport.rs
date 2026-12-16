@@ -36,9 +36,10 @@ use crate::{
         results::definition_result_transport,
         terminator::{Terminator, TerminatorKind},
     },
-    module::{CallableOrigin, FunctionId, ModuleEnv, TraitId, id::Id},
+    module::{CallableOrigin, FunctionId, ModuleEnv, TraitId},
     types::{
         r#trait::TraitDictionaryEntryIndex,
+        r#trait::TraitDictionaryMember,
         r#type::{CallResultConvention, Type},
     },
     ustr,
@@ -159,19 +160,20 @@ impl<'a> Transports<'a> {
                 self.function_takes_value(*callee, call.call_captures(), offset)
             }
             Value::Register(id) => self.entries().get(id).is_some_and(|&(trait_id, entry)| {
-                self.env
-                    .trait_def(trait_id)
-                    .methods
-                    .get(entry.as_index())
-                    .is_some_and(|(_, method)| {
-                        offset < method.ty_scheme.ty.args.len()
-                            && operation::is_value_argument(
-                                &method.ty_scheme.ty.args,
-                                offset,
-                                method.result_convention,
-                                &self.env,
-                            )
-                    })
+                let trait_def = self.env.trait_def(trait_id);
+                let Some(TraitDictionaryMember::Method(method)) =
+                    trait_def.dictionary_entry_member(entry)
+                else {
+                    return false;
+                };
+                let (_, method) = &trait_def.methods[method];
+                offset < method.ty_scheme.ty.args.len()
+                    && operation::is_value_argument(
+                        &method.ty_scheme.ty.args,
+                        offset,
+                        method.result_convention,
+                        &self.env,
+                    )
             }),
             _ => false,
         }

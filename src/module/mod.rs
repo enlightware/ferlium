@@ -65,6 +65,8 @@ use crate::{
     types::{
         effects::EffType,
         mutability::MutType,
+        r#trait::TraitAssociatedConstIndex,
+        r#trait::TraitMethodIndex,
         r#trait::{Trait, TraitDefaultMethod},
         trait_solver::application_key,
         r#type::{
@@ -692,7 +694,7 @@ pub(crate) struct ModuleCheckpoint {
     subscripts: IdVec<LocalSubscriptId, SubscriptDefinition>,
     projection_subscripts: FxHashMap<ProjectionKey, ProjectionEntry>,
     type_defs: TypeDefSlots,
-    trait_default_methods: Vec<Vec<Option<TraitDefaultMethod>>>,
+    trait_default_methods: Vec<IdVec<TraitMethodIndex, Option<TraitDefaultMethod>>>,
     impls: TraitImpls,
     hir_node_count: usize,
 }
@@ -1821,7 +1823,7 @@ impl Module {
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<Function>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
@@ -1862,7 +1864,7 @@ impl Module {
         sub_key: BlanketTraitImplSubKey,
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<Function>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
@@ -1908,7 +1910,7 @@ impl Module {
         trait_id: TraitId,
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<Function>>,
     ) {
         let functions: Vec<_> = functions
@@ -1932,7 +1934,7 @@ impl Module {
         trait_def: &Trait,
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<Function>>,
     ) -> LocalImplId {
         let functions: Vec<_> = functions
@@ -1959,7 +1961,7 @@ impl Module {
         trait_id: TraitId,
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
@@ -2000,7 +2002,7 @@ impl Module {
         trait_def: &Trait,
         input_tys: impl Into<Vec<Type>>,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) -> LocalImplId {
         let input_tys = input_tys.into();
@@ -2038,7 +2040,7 @@ impl Module {
         trait_id: TraitId,
         sub_key: BlanketTraitImplSubKey,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<Function>>,
     ) {
         let functions: Vec<_> = functions
@@ -2064,7 +2066,7 @@ impl Module {
         trait_id: TraitId,
         sub_key: BlanketTraitImplSubKey,
         output_tys: impl Into<Vec<Type>>,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
         functions: impl Into<Vec<(Function, LocalDecls)>>,
     ) {
         assert_eq!(trait_id.module, self.module_id());
@@ -2103,8 +2105,8 @@ impl Module {
         &mut self,
         trait_id: TraitId,
         emit_output: EmitTraitOutput,
-        associated_const_values: impl Into<Vec<LiteralValue>>,
-        associated_const_getters: impl Into<Vec<LocalFunctionId>>,
+        associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
+        associated_const_getters: impl Into<IdVec<TraitAssociatedConstIndex, LocalFunctionId>>,
         associated_const_tys: impl IntoIterator<Item = Type>,
         public: bool,
         source_span: Option<Location>,
@@ -2125,7 +2127,7 @@ impl Module {
             }
         }
         let dictionary_ty =
-            self.computer_dictionary_ty(&emit_output.functions, associated_const_tys);
+            self.computer_dictionary_ty(emit_output.functions.as_slice(), associated_const_tys);
         let mut entry_requirements = emit_output.method_requirements;
         entry_requirements.extend(associated_const_getters.iter().map(|id| {
             DictionaryEntryRequirements::from_callable(

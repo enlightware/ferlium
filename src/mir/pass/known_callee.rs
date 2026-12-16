@@ -887,7 +887,6 @@ impl Resolver<'_> {
             .std_module
             .trait_def(trait_id)
             .methods
-            .iter()
             .position(|(name, _)| name == &ustr(method))
             .unwrap_or_else(|| panic!("trait `{trait_name}` declares no method `{method}`"));
         let key = ConcreteTraitImplKey::new(trait_id, vec![input_ty]);
@@ -910,7 +909,6 @@ impl Resolver<'_> {
             .std_module
             .trait_def(trait_id)
             .methods
-            .iter()
             .position(|(name, _)| name == &ustr(method))
             .unwrap_or_else(|| panic!("trait `{trait_name}` declares no method `{method}`"));
         let implementations = self

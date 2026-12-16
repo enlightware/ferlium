@@ -118,7 +118,7 @@ pub(crate) struct EmitTraitOutput {
     pub(crate) ty_var_count: u32,
     pub(crate) eff_var_count: u32,
     pub(crate) constraints: Vec<PubTypeConstraint>,
-    pub(crate) functions: Vec<LocalFunctionId>,
+    pub(crate) functions: IdVec<TraitMethodIndex, LocalFunctionId>,
     pub(crate) method_requirements: Vec<DictionaryEntryRequirements>,
     pub(crate) generic_names: GenericNames,
     /// The `where` clause that the header writes, if any.
@@ -1108,6 +1108,11 @@ define_id_type!(
 
 /// What each function of a recursive group has.
 type ByMember<T> = IdVec<GroupMemberId, T>;
+
+/// The method that a member of an impl's group defines: the members are the methods, in order.
+fn method_of_member(member: GroupMemberId) -> TraitMethodIndex {
+    TraitMethodIndex::from_index(member.as_index())
+}
 
 define_id_type!(
     /// A reference between two functions of a group, in the order the bodies make them.
@@ -3090,7 +3095,7 @@ fn declare_trait_impl(
         ty_var_count: 0,
         eff_var_count: 0,
         constraints: vec![],
-        functions: vec![],
+        functions: IdVec::new(),
         method_requirements: vec![],
         generic_names: GenericNames::default(),
         written_where,
@@ -3531,7 +3536,7 @@ where
             .and_then(|tc| tc.stub_data.as_ref().map(|tys| &tys.method_ids))
         {
             // Reuse the pre-allocated stub slot so existing StaticApply nodes remain valid.
-            let placeholder_id = placeholder_ids[local_fns.len()];
+            let placeholder_id = placeholder_ids[method_of_member(local_fns.next_id())];
             output.functions[placeholder_id] = descr;
             placeholder_id
         } else if trait_ctx.is_some() || kind.force_anonymous() || input.trait_default.is_some() {
@@ -3540,10 +3545,9 @@ where
             output.add_function_with_visibility(name.0, descr, *visibility)
         };
         if let Some((trait_id, index)) = input.trait_default {
-            output.traits[trait_id.index].default_methods[index.as_index()] =
-                Some(TraitDefaultMethod {
-                    function: FunctionId::new(output.module_id(), id),
-                });
+            output.traits[trait_id.index].default_methods[index] = Some(TraitDefaultMethod {
+                function: FunctionId::new(output.module_id(), id),
+            });
             output.name_function_with_visibility(id, name.0, *visibility);
         }
         local_fns.push(id);
@@ -3937,8 +3941,8 @@ where
         let trait_effect_subst = trait_ctx
             .trait_def
             .effect_param_subst_for_effs(&trait_output.output_effs);
-        for (method_index, id) in local_fns.iter().enumerate() {
-            let method_index = TraitMethodIndex::from_index(method_index);
+        for (member, id) in local_fns.iter_enumerated() {
+            let method_index = method_of_member(member);
             let descr = output.get_function_by_id(*id).unwrap();
             let (method_name, trait_method_def) = trait_ctx.trait_def.method(method_index);
             let trait_effects = trait_method_def
@@ -4351,8 +4355,8 @@ where
     let trait_id = trait_ctx.trait_id;
     let trait_def = &trait_ctx.trait_def;
     let trait_effect_subst = trait_def.effect_param_subst_for_effs(&trait_output.output_effs);
-    for (i, id) in local_fns.iter().enumerate() {
-        let i = TraitMethodIndex::from_index(i);
+    for (member, id) in local_fns.iter_enumerated() {
+        let i = method_of_member(member);
         let descr = &mut output.functions[*id];
         let (_, trait_method_def) = trait_def.method(i);
         let trait_effects = &trait_method_def
@@ -4380,7 +4384,8 @@ where
     }
 
     // Store the functions in the trait output.
-    trait_output.functions = local_fns.as_slice().to_vec();
+    // The members of an impl's group are its methods, in order (see `method_of_member`).
+    trait_output.functions = local_fns.iter().copied().collect();
 
     // Compute quantifiers from input types and constraints.
     let mut head_tys = trait_output.input_tys.clone();
@@ -4484,7 +4489,7 @@ where
     let methods_use_self = local_fns
         .iter()
         .map(|id| ty_inf.given_used_by(*id, self_given.expect("impl self evidence")))
-        .collect::<Vec<_>>();
+        .collect::<ByMember<_>>();
     let method_self_constraint = PubTypeConstraint::new_have_trait(
         trait_id,
         trait_output.input_tys.clone(),
@@ -4537,9 +4542,9 @@ where
     instantiate_types_in_place(&mut trait_output.constraints, &mut mapper);
     instantiate_types_in_place(written_requirements(&mut trait_output), &mut mapper);
     trait_output.evidence_plan.instantiate_in_place(&mut mapper);
-    for (method_index, id) in local_fns.iter().enumerate() {
-        let uses_self = methods_use_self[method_index];
-        let method_index = TraitMethodIndex::from_index(method_index);
+    for (member, id) in local_fns.iter_enumerated() {
+        let uses_self = methods_use_self[member];
+        let method_index = method_of_member(member);
         for function_id in function_and_associated_lambdas(id, &associated_lambdas) {
             let descr = &mut output.functions[function_id];
             descr.definition.ty_scheme.ty = descr.definition.ty_scheme.ty.map(&mut mapper);

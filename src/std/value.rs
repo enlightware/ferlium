@@ -104,7 +104,7 @@ pub(crate) fn is_value_drop_function(function: FunctionId, env: &ModuleEnv<'_>) 
         }
         implementation
             .methods
-            .get(VALUE_DROP_METHOD_INDEX.as_index())
+            .get(VALUE_DROP_METHOD_INDEX)
             .is_some_and(|method| *method == function.function)
             || matches!(
                 implementation.dictionary_value.entry(drop_entry),
@@ -3703,7 +3703,7 @@ fn derive_function_value_impl(
     span: Location,
     solver: &mut TraitSolver<'_>,
 ) -> Result<TraitImplId, InternalCompilationError> {
-    let associated_const_values: Vec<LiteralValue> =
+    let associated_const_values: IdVec<TraitAssociatedConstIndex, LiteralValue> =
         value_layout_associated_const_values(input_types[0], span, solver)?
             .into_iter()
             .map(LiteralValue::new_native)
@@ -3718,7 +3718,7 @@ fn derive_function_value_impl(
     let methods = (0..method_count)
         .map(TraitMethodIndex::from_index)
         .map(|method_index| function_value_method(solver, method_index, span))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<IdVec<_, _>, _>>()?;
     let tys = definitions
         .into_iter()
         .map(|definition| Type::function_type(definition.ty_scheme.ty))
@@ -3808,7 +3808,7 @@ fn derive_structural_value_impl(
         )?));
     }
 
-    let associated_const_values: Vec<LiteralValue> =
+    let associated_const_values: IdVec<TraitAssociatedConstIndex, LiteralValue> =
         value_layout_associated_const_values(input_types[0], span, solver)?
             .into_iter()
             .map(LiteralValue::new_native)

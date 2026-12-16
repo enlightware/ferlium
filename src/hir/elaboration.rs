@@ -34,7 +34,8 @@ use crate::{
         PendingLocalClone, PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode,
         ProjectionIndex, ProjectionKey, ResolvedLocalClone, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TraitDictionaryId, TraitId,
-        TraitImplId, generated_structural_projection_definition, id::Id,
+        TraitImplId, generated_structural_projection_definition,
+        id::{Id, IdVec},
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -126,7 +127,7 @@ fn value_dictionary_node_kind_from_methods(
     trait_id: TraitId,
     input_tys: &[Type],
     span: Location,
-    methods: Vec<LocalFunctionId>,
+    methods: IdVec<TraitMethodIndex, LocalFunctionId>,
     ctx: &mut DictElaborationCtx<'_, '_, '_>,
 ) -> Result<(NodeKind, Type), InternalCompilationError> {
     let (dictionary, ty) = ctx
@@ -150,7 +151,7 @@ fn function_value_dictionary_node_kind(
     let methods = (0..method_count)
         .map(TraitMethodIndex::from_index)
         .map(|method_index| function_value_method(ctx.trait_solver, method_index, span))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<IdVec<_, _>, _>>()?;
     value_dictionary_node_kind_from_methods(trait_id, input_tys, span, methods, ctx)
 }
 

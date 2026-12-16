@@ -25,7 +25,7 @@ use crate::{
             variant_payload_storage_decision,
         },
     },
-    types::{r#trait::TraitDictionaryEntryIndex, r#type::Type},
+    types::{r#trait::TraitDictionaryEntryIndex, r#trait::TraitDictionaryMember, r#type::Type},
     wasm::{
         Imports,
         abi::{
@@ -235,8 +235,13 @@ pub(super) fn selected_adapter(
     for (index, transport) in target.parameters[1..].iter().enumerate() {
         code.instruction(&I::LocalGet(abi.input_local(index + 1).as_u32()));
         if matches!(transport, ParameterTransport::Direct(_)) {
+            let Some(TraitDictionaryMember::Method(method)) =
+                declaration.dictionary_entry_member(entry.1)
+            else {
+                return Err("a direct argument to a dictionary entry that is no method".into());
+            };
             ScalarType::in_env(
-                declaration.methods[entry.1.as_index()].1.ty_scheme.ty.args[index].ty,
+                declaration.methods[method].1.ty_scheme.ty.args[index].ty,
                 &env,
             )?
             .load(&mut code);

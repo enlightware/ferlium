@@ -11,7 +11,7 @@ use ferlium::{
     compiler::error::{CompilationErrorImpl, RuntimeErrorKind, SourceFailureKind, UnsafeFeature},
     module::{LocalImplId, id::Id},
     std::core_traits_names::DESERIALIZE_TRAIT_NAME,
-    types::effects::*,
+    types::{effects::*, r#trait::TraitMethodIndex},
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1161,7 +1161,7 @@ fn trait_impl_effect_must_have_at_least_def_effects() {
             trait_id == deserialize_trait
         })
         .unwrap();
-    let fn_id = module.get_impl_data(deserialize_impl).unwrap().methods[0];
+    let fn_id = module.get_impl_data(deserialize_impl).unwrap().methods[TraitMethodIndex::new(0)];
     let effects = &module
         .get_function_by_id(fn_id)
         .unwrap()

@@ -23,7 +23,8 @@ use crate::{
     module::{
         DictionaryEntryRequirements, GenericNames, LocalFunctionId, Module, ModuleEnv,
         PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction, QualifiedNameEnv,
-        TraitId, TypeDefId, Visibility, id::Id,
+        TraitId, TypeDefId, Visibility,
+        id::{Id, IdVec},
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -81,7 +82,7 @@ pub(crate) fn generic_value_methods_for_type(
     input_tys: &[Type],
     span: Location,
     arena: &mut NodeArena,
-) -> Result<Vec<LocalFunctionId>, InternalCompilationError> {
+) -> Result<IdVec<TraitMethodIndex, LocalFunctionId>, InternalCompilationError> {
     // These methods quantify every unresolved variable, so caller-local variable identities do not
     // distinguish their code or interface. Generate and look them up at one alpha-canonical type;
     // the use-site dictionary retains the caller's actual type.
@@ -156,7 +157,7 @@ pub(crate) fn generic_value_methods_for_type(
         ),
         &mut code_entries,
     );
-    let mut methods = Vec::with_capacity(code_entries.len());
+    let mut methods = IdVec::new();
     for (method_index, (mut definition, (body, locals))) in
         definitions.into_iter().zip(code_entries).enumerate()
     {
@@ -351,7 +352,7 @@ pub(super) fn add_value_layout_getters(
     evidence_plan: &EvidencePlan,
     names: &[Ustr],
     span: Location,
-) -> Result<Vec<LocalFunctionId>, InternalCompilationError> {
+) -> Result<IdVec<TraitAssociatedConstIndex, LocalFunctionId>, InternalCompilationError> {
     let layout_ty = value_layout_type(output, others, input_ty);
     let quantifiers = TypeScheme::list_ty_vars(&input_ty, constraints.iter())
         .into_iter()
@@ -359,7 +360,7 @@ pub(super) fn add_value_layout_getters(
         .collect::<Vec<_>>();
     let effects = TypeScheme::list_eff_vars(&input_ty, constraints.iter());
     let mut pending = PendingModuleFunctions::default();
-    let mut ids = Vec::new();
+    let mut ids = IdVec::new();
     for index in (0..names.len()).map(TraitAssociatedConstIndex::from_index) {
         let mut solver = trait_solver_from_module!(output, others);
         let mut getter = generated_value_layout_getter(layout_ty, index, span, &mut solver)?;
@@ -623,7 +624,7 @@ pub(super) fn emit_auto_value_impls(
             ),
             &mut code_entries,
         );
-        let mut function_ids = Vec::with_capacity(code_entries.len());
+        let mut function_ids = IdVec::new();
 
         for (method_index, (definition, (body, locals))) in
             definitions.into_iter().zip(code_entries).enumerate()

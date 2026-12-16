@@ -65,7 +65,7 @@ impl Deriver for ProductValueDeriver {
         assert!(trait_def.output_type_count() == 0);
         assert!(trait_def.constraints.is_empty());
         assert!(trait_def.methods.len() == 1);
-        let constructor = &trait_def.methods[0].1;
+        let constructor = &trait_def.methods[TraitMethodIndex::new(0)].1;
         assert!(constructor.ty_scheme.constraints.is_empty());
         assert!(constructor.ty_scheme.ty.args.is_empty());
         assert!(constructor.ty_scheme.ty.ret == Type::variable_id(0));

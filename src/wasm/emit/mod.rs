@@ -57,6 +57,7 @@ use crate::{
     types::{
         effects::{EffType, Effect, PrimitiveEffect},
         r#trait::TraitDictionaryEntryIndex,
+        r#trait::TraitDictionaryMember,
         r#type::{CallResultConvention, FnType, Type},
     },
 };
@@ -573,15 +574,19 @@ fn dictionary_abi(
 ) -> Result<CallAbi, String> {
     let definition = env.trait_def(trait_id);
     let getter;
-    let (ty, convention) = if let Some((_, method)) = definition.methods.get(entry.as_index()) {
-        (&method.ty_scheme.ty, method.result_convention)
-    } else {
-        let constant = definition
-            .associated_consts
-            .get(entry.as_index() - definition.methods.len())
-            .ok_or("missing dictionary entry declaration")?;
-        getter = FnType::new_by_val([], constant.ty, EffType::empty());
-        (&getter, CallResultConvention::Value)
+    let (ty, convention) = match definition
+        .dictionary_entry_member(entry)
+        .ok_or("missing dictionary entry declaration")?
+    {
+        TraitDictionaryMember::Method(method) => {
+            let (_, method) = &definition.methods[method];
+            (&method.ty_scheme.ty, method.result_convention)
+        }
+        TraitDictionaryMember::AssociatedConst(constant) => {
+            let constant = &definition.associated_consts[constant];
+            getter = FnType::new_by_val([], constant.ty, EffType::empty());
+            (&getter, CallResultConvention::Value)
+        }
     };
     Ok(CallAbi {
         // The leading pointer borrows the complete dictionary reference, including self evidence.
@@ -1904,19 +1909,14 @@ fn dictionary_entry_name(
     entry: TraitDictionaryEntryIndex,
 ) -> String {
     let definition = env.trait_def(trait_id);
-    let index = entry.as_index();
-    let entry = definition
-        .methods
-        .get(index)
-        .map(|(name, _)| *name)
-        .or_else(|| {
-            definition
-                .associated_consts
-                .get(index - definition.methods.len())
-                .map(|constant| constant.name)
-        })
-        .map_or_else(|| format!("#{index}"), |name| name.to_string());
-    format!("{}::{entry}", definition.name)
+    let name = match definition.dictionary_entry_member(entry) {
+        Some(TraitDictionaryMember::Method(method)) => definition.methods[method].0.to_string(),
+        Some(TraitDictionaryMember::AssociatedConst(constant)) => {
+            definition.associated_consts[constant].name.to_string()
+        }
+        None => format!("#{}", entry.as_index()),
+    };
+    format!("{}::{name}", definition.name)
 }
 
 /// Debug names retained in the custom name section.

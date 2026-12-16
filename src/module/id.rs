@@ -349,9 +349,22 @@ impl<N: Clone + Eq + Hash, I: Id, T> Default for NamedIndexed<N, I, T> {
 }
 
 /// A vector indexed by an id type: what it holds for each id, in the order of the ids.
+/// It serializes as its vector.
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(
+        transparent,
+        bound(
+            serialize = "T: serde::Serialize",
+            deserialize = "T: serde::Deserialize<'de>"
+        )
+    )
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IdVec<I: Id, T> {
     data: Vec<T>,
+    #[cfg_attr(feature = "serde", serde(skip))]
     _id: PhantomData<fn(I) -> I>,
 }
 
@@ -458,6 +471,12 @@ impl<I: Id, T> IdVec<I, T> {
 impl<I: Id, T> Default for IdVec<I, T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<I: Id, T, const N: usize> From<[T; N]> for IdVec<I, T> {
+    fn from(data: [T; N]) -> Self {
+        Self::from(Vec::from(data))
     }
 }
 

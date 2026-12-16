@@ -15,7 +15,10 @@ use crate::{
     define_id_type,
     format::{FormatWith, write_identifier, write_with_separator_and_format_fn},
     hir::{NodeArena, dictionary::DictionaryReq, function::CallableDefinition},
-    module::{FunctionId, GenericNames, GenericScope, ModuleEnv, TraitId, TraitImplId, id::Id},
+    module::{
+        FunctionId, GenericNames, GenericScope, ModuleEnv, TraitId, TraitImplId,
+        id::{Id, IdVec},
+    },
     types::{
         effect_polarity::trait_output_effect_polarities,
         effects::{EffType, EffectVar, EffectsInstSubst},
@@ -116,6 +119,14 @@ define_id_type!(
     TraitDictionaryEntryIndex
 );
 
+/// The member of a trait that an entry of its runtime dictionaries holds: the methods come first,
+/// then the associated consts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitDictionaryMember {
+    Method(TraitMethodIndex),
+    AssociatedConst(TraitAssociatedConstIndex),
+}
+
 define_id_type!(
     /// Index of a parent slot among those of a trait, the same in all its dictionaries.
     TraitParentSlotIndex
@@ -210,11 +221,11 @@ pub struct Trait {
     /// [`Trait::set_parent_slots`].
     pub parent_slots: Vec<PubTypeConstraint>,
     /// The methods provided by the trait.
-    pub methods: Vec<(Ustr, CallableDefinition)>,
+    pub methods: IdVec<TraitMethodIndex, (Ustr, CallableDefinition)>,
     /// Compiled default bodies, in method order. Native traits have no defaults.
-    pub default_methods: Vec<Option<TraitDefaultMethod>>,
+    pub default_methods: IdVec<TraitMethodIndex, Option<TraitDefaultMethod>>,
     /// Compiler-defined associated consts provided by implementations.
-    pub associated_consts: Vec<TraitAssociatedConst>,
+    pub associated_consts: IdVec<TraitAssociatedConstIndex, TraitAssociatedConst>,
     /// The trait derivers
     pub derivers: Vec<Box<dyn Deriver>>,
     /// Whether Ferlium source code is allowed to implement this trait.
@@ -376,7 +387,7 @@ impl Trait {
             .into()
             .into_iter()
             .map(|(name, def)| (ustr(name), def))
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let trait_data = Trait {
             name: ustr(name),
             doc: Some(doc.to_string()),
@@ -386,9 +397,9 @@ impl Trait {
             parent_constraints: Vec::new(),
             constraints: Vec::new(),
             parent_slots: Vec::new(),
-            default_methods: vec![None; methods.len()],
+            default_methods: IdVec::from(vec![None; methods.len()]),
             methods,
-            associated_consts: Vec::new(),
+            associated_consts: IdVec::new(),
             derivers: Vec::new(),
             impl_policy: TraitImplPolicy::UserImplementable,
             spans: None,
@@ -429,7 +440,7 @@ impl Trait {
             .into()
             .into_iter()
             .map(|(name, def)| (ustr(name), def))
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         let trait_data = Trait {
             name: ustr(name),
             doc: Some(doc.to_string()),
@@ -439,9 +450,9 @@ impl Trait {
             parent_constraints: Vec::new(),
             constraints: constraints.into(),
             parent_slots: Vec::new(),
-            default_methods: vec![None; methods.len()],
+            default_methods: IdVec::from(vec![None; methods.len()]),
             methods,
-            associated_consts: Vec::new(),
+            associated_consts: IdVec::new(),
             derivers: Vec::new(),
             impl_policy: TraitImplPolicy::UserImplementable,
             spans: None,
@@ -451,7 +462,7 @@ impl Trait {
 
     pub fn with_associated_consts(
         mut self,
-        associated_consts: impl Into<Vec<TraitAssociatedConst>>,
+        associated_consts: impl Into<IdVec<TraitAssociatedConstIndex, TraitAssociatedConst>>,
     ) -> Self {
         self.associated_consts = associated_consts.into();
         self.validate();
@@ -609,6 +620,26 @@ impl Trait {
         TraitDictionaryEntryIndex::from_index(method_index.as_index())
     }
 
+    /// The member of the trait at a runtime dictionary index, the inverse of
+    /// [`Self::dictionary_method_index`] and [`Self::dictionary_associated_const_index`].
+    pub fn dictionary_entry_member(
+        &self,
+        entry: TraitDictionaryEntryIndex,
+    ) -> Option<TraitDictionaryMember> {
+        let index = entry.as_index();
+        if index < self.method_count() {
+            Some(TraitDictionaryMember::Method(TraitMethodIndex::from_index(
+                index,
+            )))
+        } else if index < self.method_count() + self.associated_const_count() {
+            Some(TraitDictionaryMember::AssociatedConst(
+                TraitAssociatedConstIndex::from_index(index - self.method_count()),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Return the runtime dictionary index for an associated const.
     pub fn dictionary_associated_const_index(
         &self,
@@ -623,27 +654,22 @@ impl Trait {
     /// Return the index of the associated const with the given name, if it exists.
     pub fn associated_const_index(&self, name: Ustr) -> Option<TraitAssociatedConstIndex> {
         self.associated_consts
-            .iter()
             .position(|associated_const| associated_const.name == name)
-            .map(TraitAssociatedConstIndex::from_index)
     }
 
     /// Return the index of the method with the given name, if it exists.
     pub fn method_index(&self, name: Ustr) -> Option<TraitMethodIndex> {
-        self.methods
-            .iter()
-            .position(|(fn_name, _)| *fn_name == name)
-            .map(TraitMethodIndex::from_index)
+        self.methods.position(|(fn_name, _)| *fn_name == name)
     }
 
     /// Return the method at the given trait method index.
     pub fn method(&self, index: TraitMethodIndex) -> &(Ustr, CallableDefinition) {
-        &self.methods[index.as_index()]
+        &self.methods[index]
     }
 
     /// Return the associated const at the given trait associated const index.
     pub fn associated_const(&self, index: TraitAssociatedConstIndex) -> &TraitAssociatedConst {
-        &self.associated_consts[index.as_index()]
+        &self.associated_consts[index]
     }
 
     /// Validate the trait, ensuring that its method signatures adhere to the limitations of the current implementation.
@@ -999,7 +1025,7 @@ impl FormatWith<ModuleEnv<'_>> for Trait {
             writeln!(f, "\n{{")?;
         }
         let mut first = true;
-        for (index, (name, def)) in self.methods.iter().enumerate() {
+        for (index, (name, def)) in self.methods.iter_enumerated() {
             if first {
                 first = false;
             } else {

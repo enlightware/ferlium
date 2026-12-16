@@ -485,7 +485,7 @@ fn defining_impl(module: &Module, id: LocalFunctionId) -> Option<&TraitImpl> {
     let scheme = &module.functions[id].definition.ty_scheme;
     let defines = |selectable: &SelectableImpl<'_>| {
         let (ty_vars, eff_vars) = impl_vars(selectable.blanket);
-        selectable.imp.methods.contains(&id)
+        selectable.imp.methods.as_slice().contains(&id)
             && scheme.ty_quantifiers == ty_vars
             && scheme.eff_quantifiers.len() == eff_vars.len()
     };

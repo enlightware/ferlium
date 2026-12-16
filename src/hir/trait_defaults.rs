@@ -30,9 +30,7 @@ use crate::{
 pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
     let ty = Type::variable_id(0);
     let trait_def = module.trait_def(trait_id);
-    let mut definition = trait_def.methods[VALUE_NE_METHOD_INDEX.as_index()]
-        .1
-        .clone();
+    let mut definition = trait_def.methods[VALUE_NE_METHOD_INDEX].1.clone();
     let requirement = DictionaryReq::new_trait_impl(trait_id, vec![ty], vec![], vec![]);
     definition.ty_scheme = TypeScheme::new_infer_quantifiers_with_constraints(
         definition.ty_scheme.ty.clone(),
@@ -45,7 +43,7 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
         )],
     );
     let dictionary_ty = trait_def.get_dictionary_type_for_tys(&[ty], &[], &[]);
-    let eq_ty = trait_def.methods[VALUE_EQ_METHOD_INDEX.as_index()]
+    let eq_ty = trait_def.methods[VALUE_EQ_METHOD_INDEX]
         .1
         .ty_scheme
         .ty
@@ -107,7 +105,7 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
         function,
         Visibility::Module,
     );
-    module.traits[trait_id.index].default_methods[VALUE_NE_METHOD_INDEX.as_index()] =
+    module.traits[trait_id.index].default_methods[VALUE_NE_METHOD_INDEX] =
         Some(TraitDefaultMethod {
             function: FunctionId::new(module.module_id(), id),
         });
@@ -248,7 +246,8 @@ pub(crate) fn complete_pending_methods(
         "too many generated impl methods"
     );
     let supplied = entries.len();
-    for (index, definition) in definitions.iter().enumerate().skip(supplied) {
+    // The definitions are the trait's methods, in order.
+    for (index, definition) in trait_def.methods.ids().zip(definitions).skip(supplied) {
         let default = trait_def.default_methods[index]
             .as_ref()
             .expect("missing required generated impl method");
