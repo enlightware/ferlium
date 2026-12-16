@@ -75,7 +75,7 @@ impl Probe {
     }
 
     fn forward(&mut self, name: &str, index: WasmFunctionId) {
-        let import = &self.imports.functions()[index.as_index()];
+        let import = &self.imports.functions()[index];
         let mut body = Function::new([]);
         for parameter in 0..import.parameters.len() as u32 {
             body.instruction(&Instruction::LocalGet(parameter));
@@ -352,7 +352,7 @@ fn wasm_linkage_rejects_mismatched_native_import() {
     for name in ["add", "fallible"] {
         let mut probe = Probe::new();
         let index = probe.native(&module, name);
-        let signature = &mut probe.imports.functions[index.as_index()];
+        let signature = &mut probe.imports.functions[index];
         if name == "add" {
             signature.results = vec![ValType::F64];
         } else {

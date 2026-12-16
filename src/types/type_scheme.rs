@@ -19,7 +19,7 @@ use crate::{
         FnInstData, NodeArena,
         dictionary::{DictionaryReq, ExtraParameters, instantiate_dictionary_requirements},
     },
-    module::{GenericNames, ModuleEnv, TraitId},
+    module::{GenericNames, ModuleEnv, TraitId, id::IdVec},
     parser::location::InstantiableLocation,
     std::{
         STD_MODULE_ID,
@@ -1309,7 +1309,7 @@ pub(crate) fn extra_parameters_from_constraints_with<'t>(
 
     // Process other constraints needing runtime evidence. Variant payload layout obligations are
     // case-qualified uses of ordinary `Value<B>` evidence, not additional runtime parameters.
-    let mut requirements = Vec::new();
+    let mut requirements = IdVec::new();
     for constraint in constraints {
         let requirement = match constraint {
             TupleAtIndexIs { .. } | ProjectionSubscriptIs { .. } | VariantPayloadStorage { .. } => {

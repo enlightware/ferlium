@@ -595,7 +595,7 @@ pub struct ModuleFunction {
     /// bodies provide it through `Callable::visible_parameter_passing`.
     pub parameter_passing: Vec<ArgConvention>,
     /// Immutable hidden evidence available throughout this function, in dependency order.
-    pub evidence_bindings: Vec<EvidenceBinding>,
+    pub evidence_bindings: IdVec<EvidenceBindingId, EvidenceBinding>,
     pub spans: Option<ModuleFunctionSpans>,
     /// Local variable declarations for the function body, including arguments and any variables declared within the function.
     pub locals: LocalDecls<Elaborated>,
@@ -829,7 +829,7 @@ impl ModuleFunction {
             code,
             origin: CallableOrigin::Script,
             parameter_passing,
-            evidence_bindings: Vec::new(),
+            evidence_bindings: IdVec::new(),
             spans,
             locals,
             debug_info,
@@ -855,7 +855,7 @@ impl ModuleFunction {
                 canonical_name: None,
             },
             parameter_passing,
-            evidence_bindings: Vec::new(),
+            evidence_bindings: IdVec::new(),
             spans,
             locals,
             debug_info,
@@ -881,7 +881,7 @@ impl ModuleFunction {
                 canonical_name: None,
             },
             parameter_passing,
-            evidence_bindings: Vec::new(),
+            evidence_bindings: IdVec::new(),
             spans,
             locals,
             debug_info: FunctionDebugInfo::default(),
@@ -900,7 +900,7 @@ impl ModuleFunction {
             // Placeholders are transient module slots installed before their
             // pending function body is elaborated and replaced.
             parameter_passing: Vec::new(),
-            evidence_bindings: Vec::new(),
+            evidence_bindings: IdVec::new(),
             spans,
             locals: IdVec::new(),
             debug_info: FunctionDebugInfo::default(),

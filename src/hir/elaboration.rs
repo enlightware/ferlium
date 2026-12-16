@@ -169,7 +169,7 @@ fn trait_dictionary_node_kind(
     // The evidence that the function is given, in a dictionary that it takes or in their parent
     // slots, from which inference answered the application, whether its types are known or not.
     if let Some(binding) = ctx.given_evidence(trait_id, input_tys, output_tys) {
-        let ty = ctx.evidence_bindings[binding.as_index()]
+        let ty = ctx.evidence_bindings[binding]
             .requirement
             .to_dict_type(ctx.trait_solver);
         return Ok((
@@ -229,7 +229,7 @@ fn trait_dictionary_node_kind(
             span,
             ctx,
         )?;
-        let ty = ctx.evidence_bindings[binding.as_index()]
+        let ty = ctx.evidence_bindings[binding]
             .requirement
             .to_dict_type(ctx.trait_solver);
         return Ok((
@@ -1444,7 +1444,7 @@ fn closed_static_evidence(
     ctx: &DictElaborationCtx<'_, '_, '_>,
     binding: EvidenceBindingId,
 ) -> Option<StaticEvidence> {
-    let binding = &ctx.evidence_bindings[binding.as_index()];
+    let binding = &ctx.evidence_bindings[binding];
     match &binding.source {
         EvidenceBindingSource::Static(evidence) => Some(evidence.clone()),
         EvidenceBindingSource::ConstructedDictionary {
@@ -3748,7 +3748,7 @@ mod tests {
         },
     };
 
-    fn extra_parameters(requirements: Vec<DictionaryReq>) -> ExtraParameters {
+    fn extra_parameters(requirements: IdVec<ExtraParameterId, DictionaryReq>) -> ExtraParameters {
         ExtraParameters {
             requirements,
             repr_map: FxHashMap::default(),
@@ -3756,7 +3756,7 @@ mod tests {
     }
 
     fn late_data(
-        requirements: Vec<DictionaryReq>,
+        requirements: IdVec<ExtraParameterId, DictionaryReq>,
         ty_origins: Vec<TypeVar>,
         effect_origins: Vec<EffectVar>,
     ) -> LateFunctionInstData {
@@ -3781,11 +3781,11 @@ mod tests {
             )
         };
         let callee = late_data(
-            vec![requirement(0, 1), requirement(2, 2)],
+            IdVec::from([requirement(0, 1), requirement(2, 2)]),
             vec![second, first, own],
             Vec::new(),
         );
-        let caller = late_data(Vec::new(), vec![first, second], Vec::new());
+        let caller = late_data(IdVec::new(), vec![first, second], Vec::new());
         let span = Location::new_synthesized();
         let inst_data = late_module_call_inst_data(
             &callee,
@@ -3821,14 +3821,14 @@ mod tests {
         // The callee numbers the two effects in the opposite order, and has one of its own.
         let (first, second, own) = (EffectVar::new(40), EffectVar::new(41), EffectVar::new(42));
         let mut callee = late_data(
-            vec![
+            IdVec::from([
                 requirement(variable(0), variable(1)),
                 requirement(variable(2), variable(2)),
-            ],
+            ]),
             Vec::new(),
             vec![second, first, own],
         );
-        let mut caller = late_data(Vec::new(), Vec::new(), vec![first, second]);
+        let mut caller = late_data(IdVec::new(), Vec::new(), vec![first, second]);
         let span = Location::new_synthesized();
         let none = hir::FnInstData::none();
 
@@ -3914,7 +3914,7 @@ mod tests {
             &modules,
         );
         let dicts = ExtraParameters {
-            requirements: vec![],
+            requirements: IdVec::new(),
             repr_map: FxHashMap::default(),
         };
         let generated_projection_subscripts =
@@ -4022,7 +4022,7 @@ mod tests {
             &modules,
         );
         let dicts = ExtraParameters {
-            requirements: vec![],
+            requirements: IdVec::new(),
             repr_map: FxHashMap::default(),
         };
         let generated_projection_subscripts =
@@ -4091,12 +4091,12 @@ mod tests {
             &modules,
         );
         let dicts = ExtraParameters {
-            requirements: vec![DictionaryReq::new_trait_impl(
+            requirements: IdVec::from([DictionaryReq::new_trait_impl(
                 trait_id,
                 vec![input_ty],
                 vec![],
                 vec![],
-            )],
+            )]),
             repr_map: FxHashMap::default(),
         };
         let generated_projection_subscripts =

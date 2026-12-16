@@ -32,7 +32,10 @@ use self::abi::{CallAbi, HostTableSlotId};
 use crate::{
     FxHashMap,
     hir::native_functions::{NativeEntry, NativeFailureState, NativeSignature},
-    module::{FunctionId, id::Id},
+    module::{
+        FunctionId,
+        id::{Id, IdVec},
+    },
 };
 
 pub const IMPORT_MODULE: &str = "ferlium";
@@ -64,7 +67,7 @@ pub struct Imports {
     table: Table,
     namespace: Object,
     object: Object,
-    functions: Vec<FunctionImport>,
+    functions: IdVec<WasmFunctionId, FunctionImport>,
     natives: FxHashMap<FunctionId, WasmFunctionId>,
 }
 
@@ -79,7 +82,7 @@ impl Imports {
             table: wasm_bindgen::function_table().dyn_into()?,
             namespace,
             object,
-            functions: Vec::new(),
+            functions: IdVec::new(),
             natives: FxHashMap::default(),
         };
         for (name, address, parameters, results) in [
@@ -229,19 +232,16 @@ impl Imports {
     /// The Wasm module's shared failure function, the first function it defines. Only a Wasm
     /// module with runtime globals has one, as only such a module has checks that can fail.
     pub(super) fn failure_function(&self) -> WasmFunctionId {
-        WasmFunctionId::from_index(self.functions.len())
+        self.functions.next_id()
     }
 
     pub(super) fn function_index(&self, name: &str) -> WasmFunctionId {
-        WasmFunctionId::from_index(
-            self.functions
-                .iter()
-                .position(|function| function.name == name)
-                .expect("runtime import"),
-        )
+        self.functions
+            .position(|function| function.name == name)
+            .expect("runtime import")
     }
 
-    pub fn functions(&self) -> &[FunctionImport] {
+    pub fn functions(&self) -> &IdVec<WasmFunctionId, FunctionImport> {
         &self.functions
     }
 
@@ -272,9 +272,7 @@ impl Imports {
             )));
         }
         Reflect::set(&self.namespace, &name, &function)?;
-        let index = WasmFunctionId::from_index(self.functions.len());
-        self.functions.push(import);
-        Ok(index)
+        Ok(self.functions.push(import))
     }
 }
 

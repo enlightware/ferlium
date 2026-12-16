@@ -23,9 +23,9 @@ use crate::{
         value::LiteralValue,
     },
     module::{
-        Def, DefKind, DefTable, GenericNames, GenericScope, LocalDecls, LocalFunctionId,
-        LocalTraitId, ModuleEnv, ModuleFunction, ModuleId, PendingImpls, PendingModuleFunction,
-        QualifiedNameEnv, TraitId, Visibility, WrittenWhereClause,
+        Def, DefKind, DefTable, ExtraParameterId, GenericNames, GenericScope, LocalDecls,
+        LocalFunctionId, LocalTraitId, ModuleEnv, ModuleFunction, ModuleId, PendingImpls,
+        PendingModuleFunction, QualifiedNameEnv, TraitId, Visibility, WrittenWhereClause,
         id::{Id, IdVec},
         unique_generated_name,
     },
@@ -262,8 +262,8 @@ pub(crate) struct DictionaryEntryRequirements(Vec<DictionaryReq>);
 
 impl DictionaryEntryRequirements {
     /// Requirements already computed from a callable's extra parameters.
-    pub(crate) fn from_callable(requirements: Vec<DictionaryReq>) -> Self {
-        Self(requirements)
+    pub(crate) fn from_callable(requirements: IdVec<ExtraParameterId, DictionaryReq>) -> Self {
+        Self(requirements.into_iter().collect())
     }
 
     /// Erase compile-time-only evidence and deduplicate while preserving ABI order.
@@ -942,7 +942,7 @@ impl TraitImpls {
             definitions,
             functions.into(),
             &[],
-            &[],
+            &IdVec::new(),
             hir_arena,
         );
 
@@ -1172,7 +1172,7 @@ impl TraitImpls {
         trait_id: TraitId,
         trait_def: &Trait,
         sub_key: BlanketTraitImplSubKey,
-        default_prerequisites: &[DictionaryReq],
+        default_prerequisites: &IdVec<ExtraParameterId, DictionaryReq>,
         output_tys: impl Into<Vec<Type>>,
         output_effs: impl Into<Vec<EffType>>,
         associated_const_values: impl Into<IdVec<TraitAssociatedConstIndex, LiteralValue>>,
@@ -1763,7 +1763,7 @@ fn complete_native_methods(
     definitions: Vec<CallableDefinition>,
     functions: Vec<(Function, LocalDecls)>,
     prerequisites: &[PubTypeConstraint],
-    runtime_prerequisites: &[DictionaryReq],
+    runtime_prerequisites: &IdVec<ExtraParameterId, DictionaryReq>,
     arena: &mut ENodeArena,
 ) -> Vec<ModuleFunction> {
     assert!(
@@ -1796,7 +1796,7 @@ fn complete_native_methods(
                     output_tys.to_vec(),
                     output_effs.to_vec(),
                 ),
-                runtime_prerequisites.to_vec(),
+                runtime_prerequisites.clone(),
                 trait_def.get_dictionary_type_for_tys(input_tys, output_tys, output_effs),
                 arena,
             )

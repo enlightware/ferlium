@@ -1882,7 +1882,7 @@ impl Module {
             extra_parameters_from_constraints(&sub_key.constraints, ModuleEnv::new(self, &modules))
                 .requirements
         } else {
-            Vec::new()
+            IdVec::new()
         };
         let qualified_name_env = qualified_name_env_from_module_fields!(self, &modules);
         self.impls.add_blanket_raw(
@@ -2080,7 +2080,7 @@ impl Module {
             extra_parameters_from_constraints(&sub_key.constraints, ModuleEnv::new(self, &modules))
                 .requirements
         } else {
-            Vec::new()
+            IdVec::new()
         };
         let qualified_name_env = qualified_name_env_from_module_fields!(self, &modules);
         self.impls.add_blanket_raw(

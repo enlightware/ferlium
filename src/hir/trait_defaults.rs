@@ -14,7 +14,8 @@ use crate::{
     },
     module::{
         EvidenceBindingId, ExtraParameterId, FunctionId, LocalDecl, LocalDeclId, LocalDecls,
-        Module, ModuleFunction, PendingFunctionBody, TraitId, Visibility, id::Id,
+        Module, ModuleFunction, PendingFunctionBody, TraitId, Visibility,
+        id::{Id, IdVec},
     },
     std::{
         logic::bool_type,
@@ -96,10 +97,10 @@ pub(crate) fn register_value_ne(module: &mut Module, trait_id: TraitId) {
         None,
         locals.into_iter().map(LocalDecl::into_elaborated).collect(),
     );
-    function.evidence_bindings = vec![EvidenceBinding {
+    function.evidence_bindings = IdVec::from([EvidenceBinding {
         requirement,
         source: EvidenceBindingSource::Parameter(ExtraParameterId::from_index(0)),
-    }];
+    }]);
     let id = module.add_function_with_visibility(
         ustr::ustr("@Value::ne#default"),
         function,
@@ -157,7 +158,7 @@ pub(crate) fn native_default_call(
     function: FunctionId,
     mut definition: CallableDefinition,
     requirement: DictionaryReq,
-    prerequisites: Vec<DictionaryReq>,
+    prerequisites: IdVec<ExtraParameterId, DictionaryReq>,
     dictionary_ty: Type,
     arena: &mut ENodeArena,
 ) -> ModuleFunction {
@@ -171,10 +172,13 @@ pub(crate) fn native_default_call(
         .enumerate()
         .map(|(index, arg)| alloc_synth(arena, load_local(LocalDeclId::from_index(index)), arg.ty))
         .collect();
+    // The parameters are the prerequisites, then the implementation's own dictionary.
+    let mut parameters = prerequisites;
+    let own_dictionary = parameters.push(requirement.clone());
     let dictionary = alloc_synth(
         arena,
         NodeKind::LoadDictionary(hir::LoadDictionary {
-            extra_parameter: EvidenceBindingId::from_index(prerequisites.len()),
+            extra_parameter: EvidenceBindingId::of_parameter(own_dictionary),
         }),
         dictionary_ty,
     );
@@ -221,13 +225,11 @@ pub(crate) fn native_default_call(
         None,
         locals.into_iter().map(LocalDecl::into_elaborated).collect(),
     );
-    result.evidence_bindings = prerequisites
-        .into_iter()
-        .chain([requirement])
-        .enumerate()
-        .map(|(index, requirement)| EvidenceBinding {
+    result.evidence_bindings = parameters
+        .into_iter_enumerated()
+        .map(|(parameter, requirement)| EvidenceBinding {
             requirement,
-            source: EvidenceBindingSource::Parameter(ExtraParameterId::from_index(index)),
+            source: EvidenceBindingSource::Parameter(parameter),
         })
         .collect();
     result

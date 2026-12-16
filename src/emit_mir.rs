@@ -31,7 +31,8 @@ use crate::{
         self, EvidenceBindingId, ExtraParameterId, FunctionId, LocalDeclId, LocalFunctionId,
         Module, ModuleEnv, ModuleId, ParentAccessor, ResolvedLocalClone, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, TraitDictionaryEntry, TraitDictionaryId, TraitId, TraitImpl,
-        TraitImplId, id::Id,
+        TraitImplId,
+        id::{Id, IdVec},
     },
     std::{
         STD_MODULE_ID,
@@ -392,12 +393,12 @@ impl<'a> Emitter<'a> {
         let mut extra_parameters: FxHashMap<ExtraParameterId, mir::Value> = FxHashMap::default();
         let value_trait_id = env.expect_std_trait_id(VALUE_TRAIT_NAME);
         let mut value_witnesses: Vec<(Type, mir::Value)> = vec![];
-        for (j, req) in extra.requirements.iter().enumerate() {
+        for (id, req) in extra.requirements.iter_enumerated() {
             let parameter = mir::Value::Parameter(lowered.add_parameter(
                 req.to_dict_type_in_env(&env),
                 mir::ParameterKind::Dictionary,
             ));
-            extra_parameters.insert(ExtraParameterId::from_index(j), parameter.clone());
+            extra_parameters.insert(id, parameter.clone());
             if let DictionaryReq::TraitImpl {
                 trait_id,
                 input_tys,
@@ -715,9 +716,11 @@ impl<'a> Emitter<'a> {
     }
 
     /// Materialize immutable function evidence once in the entry block.
-    fn lower_function_evidence_bindings(&mut self, bindings: &[EvidenceBinding]) {
-        for (index, binding) in bindings.iter().enumerate() {
-            let id = EvidenceBindingId::from_index(index);
+    fn lower_function_evidence_bindings(
+        &mut self,
+        bindings: &IdVec<EvidenceBindingId, EvidenceBinding>,
+    ) {
+        for (id, binding) in bindings.iter_enumerated() {
             if let DictionaryReq::TraitImpl { trait_id, .. } = binding.requirement {
                 self.context.evidence_traits.insert(id, trait_id);
             }

@@ -5,7 +5,11 @@ use std::fmt::{self, Display};
 
 use derive_new::new;
 
-use crate::{FxHashMap, types::never::Never};
+use crate::{
+    FxHashMap,
+    module::id::{Id, IdVec},
+    types::never::Never,
+};
 
 /// Whether the parser reserves `identifier`, which a source then writes as `r#identifier`.
 pub(crate) fn is_keyword(identifier: &str) -> bool {
@@ -150,6 +154,15 @@ where
 }
 
 impl<T, X> FormatWith<X> for Vec<T>
+where
+    T: FormatWith<X>,
+{
+    fn fmt_with(&self, f: &mut std::fmt::Formatter<'_>, data: &X) -> std::fmt::Result {
+        self.as_slice().fmt_with(f, data)
+    }
+}
+
+impl<I: Id, T, X> FormatWith<X> for IdVec<I, T>
 where
     T: FormatWith<X>,
 {

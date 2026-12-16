@@ -437,7 +437,7 @@ pub struct EvidenceBinding {
 pub struct ExtraParameters {
     /// The dictionary requirements for the function.
     /// This is a list of dictionaries that will be passed as extra parameters to the function.
-    pub requirements: Vec<DictionaryReq>,
+    pub requirements: IdVec<ExtraParameterId, DictionaryReq>,
     /// A map from type variables to other type variables containing their representation type.
     /// This is used to resolve type variables when looking up field dict indices.
     pub repr_map: FxHashMap<TypeVar, TypeVar>,
@@ -455,7 +455,7 @@ impl ExtraParameters {
 impl ExtraParameters {
     /// What the parameter `parameter` gives evidence of.
     pub fn requirement(&self, parameter: ExtraParameterId) -> &DictionaryReq {
-        &self.requirements[parameter.as_index()]
+        &self.requirements[parameter]
     }
 
     /// The first parameter whose requirement `matches` accepts.
@@ -463,10 +463,7 @@ impl ExtraParameters {
         &self,
         matches: impl Fn(&DictionaryReq) -> bool,
     ) -> Option<ExtraParameterId> {
-        self.requirements
-            .iter()
-            .position(matches)
-            .map(ExtraParameterId::from_index)
+        self.requirements.position(matches)
     }
 
     /// The parameter that gives the function the evidence of `requirement`, if it is given
@@ -724,7 +721,7 @@ fn same_types_erasing_effects(left: &[Type], right: &[Type]) -> bool {
 }
 
 pub(crate) fn instantiate_dictionary_requirements<M: TypeMapper>(
-    dicts: &DictionariesReq,
+    dicts: &IdVec<ExtraParameterId, DictionaryReq>,
     mapper: &mut M,
 ) -> DictionariesReq {
     dicts.iter().map(|dict| dict.instantiate(mapper)).collect()
@@ -777,7 +774,7 @@ pub struct DictElaborationCtx<'d, 'sr, 'sm> {
     pub(crate) generated_projection_subscripts:
         Option<PendingGeneratedStructuralProjectionSubscripts>,
     /// Function-scoped hidden evidence, in dependency order.
-    pub evidence_bindings: Vec<EvidenceBinding>,
+    pub evidence_bindings: IdVec<EvidenceBindingId, EvidenceBinding>,
     pub(crate) active_dictionary_constructions: Vec<DictionaryReq>,
     /// Effect variables quantified by the callable currently being elaborated.
     pub(crate) retained_effect_vars: FxHashSet<EffectVar>,
@@ -800,7 +797,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
             module_inst_data,
             trait_solver,
             generated_projection_subscripts: Some(generated_projection_subscripts),
-            evidence_bindings: Vec::new(),
+            evidence_bindings: IdVec::new(),
             active_dictionary_constructions: Vec::new(),
             retained_effect_vars: FxHashSet::default(),
             caller_inst_data: None,
@@ -820,12 +817,10 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
         self.evidence_bindings = self
             .dicts
             .requirements
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(index, requirement)| EvidenceBinding {
-                requirement,
-                source: EvidenceBindingSource::Parameter(ExtraParameterId::from_index(index)),
+            .iter_enumerated()
+            .map(|(parameter, requirement)| EvidenceBinding {
+                requirement: requirement.clone(),
+                source: EvidenceBindingSource::Parameter(parameter),
             })
             .collect();
     }
@@ -835,7 +830,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
     }
 
     pub(crate) fn static_evidence(&self, binding: EvidenceBindingId) -> Option<StaticEvidence> {
-        match &self.evidence_bindings[binding.as_index()].source {
+        match &self.evidence_bindings[binding].source {
             EvidenceBindingSource::Static(evidence) => Some(evidence.clone()),
             EvidenceBindingSource::Parameter(_)
             | EvidenceBindingSource::ConstructedDictionary { .. }
@@ -894,11 +889,7 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
             );
             let actual = captures
                 .iter()
-                .map(|capture| {
-                    self.evidence_bindings[capture.as_index()]
-                        .requirement
-                        .clone()
-                })
+                .map(|capture| self.evidence_bindings[*capture].requirement.clone())
                 .collect::<Vec<_>>();
             let actual = alpha_canonicalize_dictionary_requirements(&actual);
             let expected = alpha_canonicalize_dictionary_requirements(expected);
@@ -921,17 +912,15 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
         requirement: DictionaryReq,
         source: EvidenceBindingSource,
     ) -> EvidenceBindingId {
-        if let Some(index) = self.evidence_bindings.iter().position(|binding| {
+        if let Some(id) = self.evidence_bindings.position(|binding| {
             binding.source == source && binding.requirement.same_capture_schema_entry(&requirement)
         }) {
-            return EvidenceBindingId::from_index(index);
+            return id;
         }
-        let id = EvidenceBindingId::from_index(self.evidence_bindings.len());
         self.evidence_bindings.push(EvidenceBinding {
             requirement,
             source,
-        });
-        id
+        })
     }
 
     /// The evidence of the trait `trait_id` at `input_tys`, whose outputs are `output_tys`, that
@@ -985,12 +974,9 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
         ParentWalk::new(
             self.dicts
                 .requirements
-                .iter()
-                .enumerate()
+                .iter_enumerated()
                 .filter(|(_, requirement)| matches!(requirement, DictionaryReq::TraitImpl { .. }))
-                .map(|(index, requirement)| {
-                    (ExtraParameterId::from_index(index), requirement.clone())
-                }),
+                .map(|(parameter, requirement)| (parameter, requirement.clone())),
             |id| self.trait_solver.trait_def(id),
         )
         .into_all_nodes()

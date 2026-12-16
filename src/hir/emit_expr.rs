@@ -30,9 +30,10 @@ use crate::{
     },
     internal_compilation_error,
     module::{
-        ELocalDecl, GENERATED_LAMBDA_PREFIX, LocalDecl, LocalDecls, LocalFunctionId, Module,
-        ModuleEnv, ModuleFunction, ModuleId, PendingGeneratedStructuralProjectionSubscripts,
-        Visibility, id::Id,
+        ELocalDecl, EvidenceBindingId, GENERATED_LAMBDA_PREFIX, LocalDecl, LocalDecls,
+        LocalFunctionId, Module, ModuleEnv, ModuleFunction, ModuleId,
+        PendingGeneratedStructuralProjectionSubscripts, Visibility,
+        id::{Id, IdVec},
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
@@ -58,7 +59,7 @@ struct PendingExprEntry {
     expr: hir::ENodeId,
     ty: TypeScheme<Type>,
     locals: LocalDecls<Elaborated>,
-    evidence_bindings: Vec<hir::dictionary::EvidenceBinding>,
+    evidence_bindings: IdVec<EvidenceBindingId, hir::dictionary::EvidenceBinding>,
 }
 
 #[derive(Debug, Clone, Copy)]

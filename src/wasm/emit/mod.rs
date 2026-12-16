@@ -42,7 +42,10 @@ use crate::{
         role::MirType,
         terminator::TerminatorKind,
     },
-    module::{FunctionId, ModuleEnv, ModuleId, TraitDictionaryId, TraitId, id::Id},
+    module::{
+        FunctionId, ModuleEnv, ModuleId, TraitDictionaryId, TraitId,
+        id::{Id, IdVec},
+    },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
         logic::bool_type,
@@ -1921,7 +1924,7 @@ fn dictionary_entry_name(
 
 /// Debug names retained in the custom name section.
 struct WasmNames {
-    functions: Vec<String>,
+    functions: IdVec<WasmFunctionId, String>,
 }
 
 impl WasmNames {
@@ -1930,14 +1933,13 @@ impl WasmNames {
             .functions()
             .iter()
             .map(|import| import.name.clone())
-            .collect::<Vec<_>>();
+            .collect::<IdVec<_, _>>();
         for (&id, index) in &imports.natives {
             if let Some(name) = session
                 .expect_fresh_module(id.module)
                 .get_function_name_by_id(id.function)
             {
-                functions[index.as_index()] =
-                    format!("{}::{name}", module_path(session, id.module));
+                functions[*index] = format!("{}::{name}", module_path(session, id.module));
             }
         }
         Self { functions }
@@ -1949,8 +1951,8 @@ impl WasmNames {
 
     fn finish(self, runtime_globals: RuntimeGlobals) -> NameSection {
         let mut functions = NameMap::new();
-        for (index, name) in self.functions.iter().enumerate() {
-            functions.append(index as u32, name);
+        for (index, name) in self.functions.iter_enumerated() {
+            functions.append(index.as_u32(), name);
         }
         let mut section = NameSection::new();
         section.functions(&functions);

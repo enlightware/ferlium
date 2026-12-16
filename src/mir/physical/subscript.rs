@@ -90,7 +90,8 @@ impl PhysicalSubscriptCatalog {
                     .expect("physical lowering requires a resolved subscript signature")
                     .extra_parameters(env)
                     .requirements
-                    .into_boxed_slice();
+                    .into_iter()
+                    .collect::<Box<[_]>>();
                 let environment =
                     EvidenceEnvironmentLayout::new(capture_schema.iter().map(|requirement| {
                         matches!(requirement, DictionaryReq::VariantPayloadIndirection { .. })

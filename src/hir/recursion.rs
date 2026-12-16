@@ -74,7 +74,7 @@ impl Collector<'_> {
     }
 
     fn binding(&self, id: EvidenceBindingId) -> Option<TraitDictionaryId> {
-        match &self.function.evidence_bindings[id.as_index()].source {
+        match &self.function.evidence_bindings[id].source {
             EvidenceBindingSource::Static(StaticEvidence::Dictionary { definition, .. })
             | EvidenceBindingSource::ConstructedDictionary { definition, .. } => Some(*definition),
             _ => None,

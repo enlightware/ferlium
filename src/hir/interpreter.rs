@@ -23,7 +23,7 @@ use crate::{
         EvidenceBindingId, FunctionId, LocalDeclId, LocalDecls, LocalFunctionId, ModuleFunction,
         ModuleId, ParentAccessor, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, ResolvedValueLayout, TraitDictionaryEntry, TraitDictionaryId,
-        id::Id,
+        id::{Id, IdVec},
     },
     place::Place,
     std::{
@@ -40,7 +40,7 @@ use crate::{
 #[derive(Debug)]
 struct HirFrame {
     environment_base: usize,
-    evidence: Vec<HiddenEvidenceArgValue>,
+    evidence: IdVec<EvidenceBindingId, HiddenEvidenceArgValue>,
     returns_place: bool,
 }
 
@@ -220,7 +220,7 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
             runtime,
             HirFrame {
                 environment_base: 0,
-                evidence: Vec::new(),
+                evidence: IdVec::new(),
                 returns_place: false,
             },
         )
@@ -1018,15 +1018,16 @@ fn extra_parameter_value(
     ctx: &HirInterpreter<'_, '_>,
     extra_parameter: EvidenceBindingId,
 ) -> HiddenEvidenceArgValue {
-    ctx.frame.evidence[extra_parameter.as_index()].clone()
+    ctx.frame.evidence[extra_parameter].clone()
 }
 
 fn materialize_evidence_bindings(
-    bindings: &[EvidenceBinding],
+    bindings: &IdVec<EvidenceBindingId, EvidenceBinding>,
     parameters: &[HiddenEvidenceArgValue],
     runtime: &EvalCtx,
-) -> Vec<HiddenEvidenceArgValue> {
-    let mut values: Vec<HiddenEvidenceArgValue> = Vec::with_capacity(bindings.len());
+) -> IdVec<EvidenceBindingId, HiddenEvidenceArgValue> {
+    let mut values: IdVec<EvidenceBindingId, HiddenEvidenceArgValue> =
+        IdVec::with_capacity(bindings.len());
     for binding in bindings {
         let value = match &binding.source {
             EvidenceBindingSource::Parameter(parameter) => parameters[parameter.as_index()].clone(),
@@ -1038,7 +1039,7 @@ fn materialize_evidence_bindings(
                 definition: *definition,
                 captures: captures
                     .iter()
-                    .map(|capture| values[capture.as_index()].clone())
+                    .map(|capture| values[*capture].clone())
                     .collect(),
             }),
             EvidenceBindingSource::ConstructedSubscript {
@@ -1048,24 +1049,22 @@ fn materialize_evidence_bindings(
                 subscript: *definition,
                 hidden_args: captures
                     .iter()
-                    .map(|capture| values[capture.as_index()].clone())
+                    .map(|capture| values[*capture].clone())
                     .collect(),
             })),
-            EvidenceBindingSource::Parent { dictionary, index } => {
-                match &values[dictionary.as_index()] {
-                    HiddenEvidenceArgValue::TraitDictionary(dictionary) => {
-                        match &runtime.dictionary_value(dictionary).parents()[index.as_index()] {
-                            ParentAccessor::Capture(capture) => {
-                                dictionary.captures[capture.as_index()].clone()
-                            }
-                            parent => materialize_static_evidence(
-                                parent.static_evidence().expect("a static parent accessor"),
-                            ),
+            EvidenceBindingSource::Parent { dictionary, index } => match &values[*dictionary] {
+                HiddenEvidenceArgValue::TraitDictionary(dictionary) => {
+                    match &runtime.dictionary_value(dictionary).parents()[index.as_index()] {
+                        ParentAccessor::Capture(capture) => {
+                            dictionary.captures[capture.as_index()].clone()
                         }
+                        parent => materialize_static_evidence(
+                            parent.static_evidence().expect("a static parent accessor"),
+                        ),
                     }
-                    other => panic!("a parent slot of non-dictionary evidence {other:?}"),
                 }
-            }
+                other => panic!("a parent slot of non-dictionary evidence {other:?}"),
+            },
         };
         values.push(value);
     }

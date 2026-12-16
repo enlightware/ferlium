@@ -373,6 +373,11 @@ impl<I: Id, T> IdVec<I, T> {
         Self::from(Vec::new())
     }
 
+    /// An empty vector with room for `capacity` values.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self::from(Vec::with_capacity(capacity))
+    }
+
     pub fn len(&self) -> usize {
         self.data.len()
     }
@@ -418,6 +423,14 @@ impl<I: Id, T> IdVec<I, T> {
     /// The values, mutably, for code that does not tell them by their ids.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.data
+    }
+
+    /// Whether some value equals `value`.
+    pub fn contains(&self, value: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.data.contains(value)
     }
 
     /// The id of the first value that `predicate` accepts.
