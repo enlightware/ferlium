@@ -22,6 +22,9 @@ use crate::{
     types::r#type::{Type, TypeKind},
 };
 
+/// An initialization state for each place.
+pub(crate) type InitStates = IdVec<LogicalPlaceId, InitState>;
+
 /// Possible initialization states at a control-flow point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitState {
@@ -72,7 +75,7 @@ pub(crate) struct Place {
 
 /// Logical storage paths and MIR definitions used to derive initialization-state transitions.
 pub(crate) struct Places {
-    pub nodes: Vec<Place>,
+    pub nodes: IdVec<LogicalPlaceId, Place>,
     pub values: FxHashMap<Value, LogicalPlaceId>,
     pub definitions: FxHashMap<ValueId, Operation>,
 }
@@ -97,7 +100,6 @@ impl Places {
         initial: InitState,
         env: ModuleEnv<'_>,
     ) -> LogicalPlaceId {
-        let id = LogicalPlaceId::from_index(self.nodes.len());
         let structural = match &*ty.data() {
             TypeKind::Named(named) => !env.type_def(named.def).has_custom_value_impl,
             _ => true,
@@ -110,8 +112,7 @@ impl Places {
             variant: structural_variant(ty, &env).is_some(),
             structural,
             split: false,
-        });
-        id
+        })
     }
 
     fn field(
@@ -121,24 +122,20 @@ impl Places {
         ty: Type,
         env: ModuleEnv<'_>,
     ) -> LogicalPlaceId {
-        if let Some((_, id)) = self.nodes[base.as_index()]
-            .children
-            .iter()
-            .find(|(f, _)| *f == field)
-        {
+        if let Some((_, id)) = self.nodes[base].children.iter().find(|(f, _)| *f == field) {
             return *id;
         }
-        let initial = self.nodes[base.as_index()].initial;
-        if matches!(field, Field::Product(_)) && self.nodes[base.as_index()].children.is_empty() {
-            let members = product_member_types(self.nodes[base.as_index()].ty, &env)
+        let initial = self.nodes[base].initial;
+        if matches!(field, Field::Product(_)) && self.nodes[base].children.is_empty() {
+            let members = product_member_types(self.nodes[base].ty, &env)
                 .expect("logical product projection must have a product shape");
             for (index, ty) in members.into_iter().enumerate() {
                 let id = self.add(ty, Some(base), initial, env);
-                self.nodes[base.as_index()]
+                self.nodes[base]
                     .children
                     .push((Field::Product(ProjectionIndex::from_index(index)), id));
             }
-            return self.nodes[base.as_index()]
+            return self.nodes[base]
                 .children
                 .iter()
                 .find(|(f, _)| *f == field)
@@ -146,13 +143,13 @@ impl Places {
                 .1;
         }
         let id = self.add(ty, Some(base), initial, env);
-        self.nodes[base.as_index()].children.push((field, id));
+        self.nodes[base].children.push((field, id));
         id
     }
 
     pub fn of(body: &Function, env: ModuleEnv<'_>) -> Self {
         let mut result = Self {
-            nodes: vec![],
+            nodes: IdVec::new(),
             values: FxHashMap::default(),
             definitions: FxHashMap::default(),
         };
@@ -295,7 +292,7 @@ impl Places {
             .collect::<Vec<_>>();
         for &(a, b) in &replacements {
             assert!(
-                result.nodes[a.as_index()].parent.is_none(),
+                result.nodes[a].parent.is_none(),
                 "replace replacement must be a whole logical place"
             );
             let contains = |ancestor: LogicalPlaceId, mut place: LogicalPlaceId| {
@@ -303,7 +300,7 @@ impl Places {
                     if ancestor == place {
                         break true;
                     }
-                    let Some(parent) = result.nodes[place.as_index()].parent else {
+                    let Some(parent) = result.nodes[place].parent else {
                         break false;
                     };
                     place = parent;
@@ -326,10 +323,10 @@ impl Places {
         // Record fields that construction, movement or replacement can initialize independently.
         for op in &operations {
             for id in result.writes(op) {
-                let mut parent = result.nodes[id.as_index()].parent;
+                let mut parent = result.nodes[id].parent;
                 while let Some(id) = parent {
-                    result.nodes[id.as_index()].split = true;
-                    parent = result.nodes[id.as_index()].parent;
+                    result.nodes[id].split = true;
+                    parent = result.nodes[id].parent;
                 }
             }
         }
@@ -354,8 +351,8 @@ impl Places {
         if receiver == displaced {
             return;
         }
-        for (field, child) in self.nodes[displaced.as_index()].children.clone() {
-            let other = self.field(receiver, field, self.nodes[child.as_index()].ty, env);
+        for (field, child) in self.nodes[displaced].children.clone() {
+            let other = self.field(receiver, field, self.nodes[child].ty, env);
             self.inherit_paths(other, child, env);
         }
     }
@@ -364,9 +361,9 @@ impl Places {
         if a == b {
             return;
         }
-        self.nodes[a.as_index()].split |= self.nodes[b.as_index()].split;
-        for (field, child) in self.nodes[b.as_index()].children.clone() {
-            let other = self.nodes[a.as_index()]
+        self.nodes[a].split |= self.nodes[b].split;
+        for (field, child) in self.nodes[b].children.clone() {
+            let other = self.nodes[a]
                 .children
                 .iter()
                 .find(|(f, _)| *f == field)
@@ -382,21 +379,21 @@ impl Places {
         writes
     }
 
-    pub fn set(&self, state: &mut [InitState], id: LogicalPlaceId, value: InitState) {
-        state[id.as_index()] = value;
-        for &(_, child) in &self.nodes[id.as_index()].children {
+    pub fn set(&self, state: &mut InitStates, id: LogicalPlaceId, value: InitState) {
+        state[id] = value;
+        for &(_, child) in &self.nodes[id].children {
             self.set(state, child, value);
         }
     }
 
     /// Whole storage is atomic unless independent descendant writes split its state.
-    pub fn status(&self, state: &[InitState], id: LogicalPlaceId) -> InitState {
-        let node = &self.nodes[id.as_index()];
+    pub fn status(&self, state: &InitStates, id: LogicalPlaceId) -> InitState {
+        let node = &self.nodes[id];
         if !node.split || node.children.is_empty() {
-            return state[id.as_index()];
+            return state[id];
         }
-        let mut live = !node.variant || state[id.as_index()] == Live;
-        let mut absent = !node.variant || state[id.as_index()] == Absent;
+        let mut live = !node.variant || state[id] == Live;
+        let mut absent = !node.variant || state[id] == Absent;
         for &(_, child) in &node.children {
             let status = self.status(state, child);
             live &= status == Live;
@@ -404,17 +401,17 @@ impl Places {
         }
         if live {
             Live
-        } else if absent || node.variant && state[id.as_index()] == Absent {
+        } else if absent || node.variant && state[id] == Absent {
             Absent
         } else {
             MaybeLive
         }
     }
 
-    pub fn partial(&self, state: &[InitState], id: LogicalPlaceId) -> bool {
-        self.nodes[id.as_index()].structural
-            && self.nodes[id.as_index()].split
-            && !self.nodes[id.as_index()].children.is_empty()
+    pub fn partial(&self, state: &InitStates, id: LogicalPlaceId) -> bool {
+        self.nodes[id].structural
+            && self.nodes[id].split
+            && !self.nodes[id].children.is_empty()
             && self.status(state, id) == MaybeLive
     }
 
@@ -425,12 +422,12 @@ impl Places {
         let Some(&id) = self.values.get(&op.operands[0]) else {
             return vec![];
         };
-        if matches!(op.kind, OperationKind::IsInitialized) && self.nodes[id.as_index()].variant {
+        if matches!(op.kind, OperationKind::IsInitialized) && self.nodes[id].variant {
             return vec![id];
         }
         let mut nodes = vec![];
         fn visit(places: &Places, id: LogicalPlaceId, nodes: &mut Vec<LogicalPlaceId>) {
-            let node = &places.nodes[id.as_index()];
+            let node = &places.nodes[id];
             if !node.split || node.children.is_empty() {
                 nodes.push(id);
                 return;
@@ -458,9 +455,9 @@ impl Places {
         if success
             && let Some(result) = op.result_id()
             && let Some(&id) = self.values.get(&Value::Register(result))
-            && self.nodes[id.as_index()].parent.is_none()
+            && self.nodes[id].parent.is_none()
         {
-            visit(id, Update::Set(self.nodes[id.as_index()].initial));
+            visit(id, Update::Set(self.nodes[id].initial));
         }
         let mut effect = |value: &Value, update| {
             if let Some(&id) = self.values.get(value) {
@@ -478,7 +475,7 @@ impl Places {
                     }) = self.definitions.get(&id)
                     && let Some(&base) = self.values.get(&op.operands[1])
                 {
-                    for &(field, child) in &self.nodes[base.as_index()].children {
+                    for &(field, child) in &self.nodes[base].children {
                         if field == Field::Payload(metadata.payload_ty)
                             && metadata.payload_ty != Type::unit()
                         {
@@ -568,8 +565,8 @@ impl Places {
         out: &mut Vec<(LogicalPlaceId, Update)>,
     ) {
         out.push((receiver, Update::Copy(displaced)));
-        for &(field, child) in &self.nodes[receiver.as_index()].children {
-            if let Some(&(_, source)) = self.nodes[displaced.as_index()]
+        for &(field, child) in &self.nodes[receiver].children {
+            if let Some(&(_, source)) = self.nodes[displaced]
                 .children
                 .iter()
                 .find(|(f, _)| *f == field)
@@ -586,28 +583,28 @@ impl Places {
 
     pub fn each(&self, id: LogicalPlaceId, f: &mut impl FnMut(LogicalPlaceId)) {
         f(id);
-        for &(_, child) in &self.nodes[id.as_index()].children {
+        for &(_, child) in &self.nodes[id].children {
             self.each(child, f);
         }
     }
 
-    pub fn transfer(&self, state: &mut [InitState], op: &Operation, success: bool) {
+    pub fn transfer(&self, state: &mut InitStates, op: &Operation, success: bool) {
         let mut writes = self.updates(op, success);
         // Snapshot every source before assigning any target (notably for Replace).
         for (_, value) in &mut writes {
             if let Update::Copy(source) = *value {
-                *value = Update::Set(state[source.as_index()]);
+                *value = Update::Set(state[source]);
             }
         }
         for (id, value) in writes {
             let Update::Set(value) = value else {
                 unreachable!()
             };
-            state[id.as_index()] = value;
+            state[id] = value;
         }
     }
 
-    pub fn analyze(&self, body: &Function) -> IdVec<BlockId, Option<Vec<InitState>>> {
+    pub fn analyze(&self, body: &Function) -> IdVec<BlockId, Option<InitStates>> {
         self.analyze_with(body, |state, op, success| self.transfer(state, op, success))
     }
 
@@ -615,10 +612,10 @@ impl Places {
     pub fn analyze_with(
         &self,
         body: &Function,
-        transfer: impl Fn(&mut [InitState], &Operation, bool),
-    ) -> IdVec<BlockId, Option<Vec<InitState>>> {
+        transfer: impl Fn(&mut InitStates, &Operation, bool),
+    ) -> IdVec<BlockId, Option<InitStates>> {
         let mut entries = body.block_table(None);
-        entries[body.entry()] = Some(self.nodes.iter().map(|n| n.initial).collect::<Vec<_>>());
+        entries[body.entry()] = Some(self.nodes.iter().map(|n| n.initial).collect::<InitStates>());
         let mut pending = VecDeque::from([body.entry()]);
         let mut queued = vec![false; entries.len()];
         queued[body.entry().as_index()] = true;
@@ -656,9 +653,9 @@ impl Places {
                         // Only refine an immediately preceding observation: intervening writes
                         // could make an older initialization query stale.
                         // Variant queries concern their shell, not the payload being constructed.
-                        if self.nodes[place.as_index()].variant {
-                            yes[place.as_index()] = Live;
-                            state[place.as_index()] = Absent;
+                        if self.nodes[place].variant {
+                            yes[place] = Live;
+                            state[place] = Absent;
                         } else {
                             self.set(&mut yes, place, Live);
                         }

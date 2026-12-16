@@ -97,8 +97,8 @@ enum PlaceBinding {
 #[derive(Default)]
 pub(crate) struct PlaceBindings {
     registers: FxHashMap<ValueId, PlaceBinding>,
-    parameters: Vec<PlaceId>,
-    places: Vec<Place>,
+    parameters: IdVec<ParameterId, PlaceId>,
+    places: IdVec<PlaceId, Place>,
 }
 
 struct PlaceBuilder {
@@ -114,8 +114,8 @@ impl PlaceBuilder {
             roots: FxHashMap::default(),
             fields: FxHashMap::default(),
         };
-        for index in 0..func.parameters().len() {
-            let parameter = builder.intern_root(Root::Parameter(ParameterId::from_index(index)));
+        for id in func.parameters().ids() {
+            let parameter = builder.intern_root(Root::Parameter(id));
             builder.bindings.parameters.push(parameter);
         }
         builder
@@ -125,8 +125,7 @@ impl PlaceBuilder {
         if let Some(place) = self.roots.get(&root) {
             return *place;
         }
-        let place = PlaceId::from_index(self.bindings.places.len());
-        self.bindings.places.push(Place {
+        let place = self.bindings.places.push(Place {
             root,
             children: Vec::new(),
             depth: 0,
@@ -139,13 +138,12 @@ impl PlaceBuilder {
         if let Some(place) = self.fields.get(&(parent, index)) {
             return *place;
         }
-        let place = PlaceId::from_index(self.bindings.places.len());
-        self.bindings.places.push(Place {
-            root: self.bindings.places[parent.as_index()].root,
+        let place = self.bindings.places.push(Place {
+            root: self.bindings.places[parent].root,
             children: Vec::new(),
-            depth: self.bindings.places[parent.as_index()].depth + 1,
+            depth: self.bindings.places[parent].depth + 1,
         });
-        self.bindings.places[parent.as_index()].children.push(place);
+        self.bindings.places[parent].children.push(place);
         self.fields.insert((parent, index), place);
         place
     }
@@ -162,7 +160,7 @@ impl PlaceBindings {
                 PlaceBinding::Exact(place) => Some(*place),
                 PlaceBinding::Root(_) => None,
             },
-            mir::Value::Parameter(id) => self.parameters.get(id.as_index()).copied(),
+            mir::Value::Parameter(id) => self.parameters.get(*id).copied(),
             _ => None,
         }
     }
@@ -178,13 +176,13 @@ impl PlaceBindings {
     pub(crate) fn depth_of(&self, operand: &mir::Value) -> Option<usize> {
         match operand {
             mir::Value::Register(id) => match self.registers.get(id)? {
-                PlaceBinding::Exact(place) => Some(self.places[place.as_index()].depth),
+                PlaceBinding::Exact(place) => Some(self.places[*place].depth),
                 PlaceBinding::Root(_) => None,
             },
             mir::Value::Parameter(id) => self
                 .parameters
-                .get(id.as_index())
-                .map(|place| self.places[place.as_index()].depth),
+                .get(*id)
+                .map(|place| self.places[*place].depth),
             _ => None,
         }
     }
@@ -197,11 +195,11 @@ impl PlaceBindings {
     }
 
     fn root_of_place(&self, place: PlaceId) -> Root {
-        self.places[place.as_index()].root
+        self.places[place].root
     }
 
     fn children(&self, place: PlaceId) -> &[PlaceId] {
-        &self.places[place.as_index()].children
+        &self.places[place].children
     }
 }
 
@@ -820,9 +818,9 @@ fn entry_state(
     escaped: &FxHashSet<Root>,
 ) -> State {
     let mut state = State::default();
-    for (index, parameter) in func.parameters().iter().enumerate() {
+    for (id, parameter) in func.parameters().iter_enumerated() {
         if parameter.kind.is_visible() {
-            let place = bindings.parameters[index];
+            let place = bindings.parameters[id];
             if !escaped.contains(&bindings.root_of_place(place)) {
                 let fact = type_fact(parameter.ty, env);
                 if fact != Fact::Unknown {

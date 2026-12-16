@@ -23,9 +23,10 @@ use crate::{
     mir::{
         BlockId, Function, Operation, OperationKind,
         edit::FunctionEdit,
+        initialization::InitStates,
         initialization::{InitState, Places, Update},
     },
-    module::{ModuleEnv, id::Id},
+    module::ModuleEnv,
 };
 
 /// Removes the drops of storage that is absent on every path reaching them.
@@ -54,11 +55,7 @@ pub(crate) fn remove_absent_drops(func: &Function, env: ModuleEnv<'_>) -> Option
         for (index, op) in func.block(block).operations().iter().enumerate() {
             if is_drop(&op.kind) {
                 let nodes = places.tested_nodes(op);
-                if !nodes.is_empty()
-                    && nodes
-                        .iter()
-                        .all(|id| state[id.as_index()] == InitState::Absent)
-                {
+                if !nodes.is_empty() && nodes.iter().all(|id| state[*id] == InitState::Absent) {
                     absent.entry(block).or_default().insert(index);
                 }
             }
@@ -80,10 +77,10 @@ pub(crate) fn remove_absent_drops(func: &Function, env: ModuleEnv<'_>) -> Option
 }
 
 /// Marks maybe live what `op` writes when it succeeds, as a failure can leave it partly built.
-fn leave_writes_maybe_live(places: &Places, state: &mut [InitState], op: &Operation) {
+fn leave_writes_maybe_live(places: &Places, state: &mut InitStates, op: &Operation) {
     for (id, update) in places.updates(op, true) {
         if matches!(update, Update::Set(InitState::Live)) {
-            state[id.as_index()] = InitState::MaybeLive;
+            state[id] = InitState::MaybeLive;
         }
     }
 }

@@ -66,7 +66,10 @@ use crate::{
         self, BlockId, Function, Operation, OperationKind, Parameter, ParameterId,
         dominance::Dominance, terminator::TerminatorKind, value::ValueId,
     },
-    module::{FunctionId, ProjectionIndex, id::Id},
+    module::{
+        FunctionId, ProjectionIndex,
+        id::{Id, IdVec},
+    },
     std::math::Int,
     types::r#type::Type,
 };
@@ -133,7 +136,7 @@ struct PlaceNode {
 /// The storage slots one analysis run has named, as a tree.
 #[derive(Default)]
 pub(crate) struct Places {
-    nodes: Vec<PlaceNode>,
+    nodes: IdVec<PlaceId, PlaceNode>,
     roots: FxHashMap<Root, PlaceId>,
     fields: FxHashMap<(PlaceId, ProjectionIndex), PlaceId>,
 }
@@ -152,7 +155,7 @@ impl Places {
         if let Some(id) = self.fields.get(&(base, index)) {
             return *id;
         }
-        let id = self.push(self.nodes[base.as_index()].root, Some(base), Some(index));
+        let id = self.push(self.nodes[base].root, Some(base), Some(index));
         self.fields.insert((base, index), id);
         id
     }
@@ -163,25 +166,23 @@ impl Places {
         parent: Option<PlaceId>,
         field: Option<ProjectionIndex>,
     ) -> PlaceId {
-        let id = PlaceId::from_index(self.nodes.len());
         self.nodes.push(PlaceNode {
             root,
             parent,
             field,
-        });
-        id
+        })
     }
 
     pub(crate) fn root_of(&self, place: PlaceId) -> Root {
-        self.nodes[place.as_index()].root
+        self.nodes[place].root
     }
 
     fn parent(&self, place: PlaceId) -> Option<PlaceId> {
-        self.nodes[place.as_index()].parent
+        self.nodes[place].parent
     }
 
     fn is_root(&self, place: PlaceId) -> bool {
-        self.nodes[place.as_index()].parent.is_none()
+        self.nodes[place].parent.is_none()
     }
 
     /// The field positions leading from `base` down to `inner`.
@@ -189,7 +190,7 @@ impl Places {
         let mut path = Vec::new();
         let mut current = inner;
         while current != base {
-            let node = &self.nodes[current.as_index()];
+            let node = &self.nodes[current];
             let (Some(parent), Some(field)) = (node.parent, node.field) else {
                 break;
             };
@@ -748,7 +749,7 @@ impl State {
         match places.parent(place) {
             None => self.current.get(&place),
             Some(parent) => {
-                let field = places.nodes[place.as_index()]
+                let field = places.nodes[place]
                     .field
                     .expect("a slot inside another is one of its fields");
                 self.bound(parent, places)?.field(field)
@@ -762,7 +763,7 @@ impl State {
         let mut path = Vec::new();
         while let Some(parent) = places.parent(root) {
             path.push(
-                places.nodes[root.as_index()]
+                places.nodes[root]
                     .field
                     .expect("a slot inside another is one of its fields"),
             );

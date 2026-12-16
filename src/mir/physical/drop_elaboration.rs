@@ -12,6 +12,7 @@ use crate::{
     mir::{
         BlockId, Function, Operation, OperationKind, ParameterId, ParameterKind, Value,
         edit::FunctionEdit,
+        initialization::InitStates,
         initialization::{Field, InitState, LogicalPlaceId, Places, Update},
         pass::{
             dataflow::resolve_dictionary_callee,
@@ -73,8 +74,8 @@ pub(super) fn elaborate(
                         block,
                         index,
                         op.clone(),
-                        places.nodes[id.as_index()].variant,
-                        state[id.as_index()],
+                        places.nodes[id].variant,
+                        state[id],
                     ));
                     break 'blocks;
                 }
@@ -210,24 +211,24 @@ pub(super) fn failure_may_leave_result(body: &Function, env: ModuleEnv<'_>) -> b
 /// [`transfer_owned_parts`]. A variant's own state is its shell, which owns nothing.
 fn may_own_live_resources(
     places: &Places,
-    state: &[InitState],
+    state: &InitStates,
     id: LogicalPlaceId,
     env: ModuleEnv<'_>,
 ) -> bool {
-    let node = &places.nodes[id.as_index()];
+    let node = &places.nodes[id];
     if node.split && !node.children.is_empty() {
         return node
             .children
             .iter()
             .any(|&(_, child)| may_own_live_resources(places, state, child, env));
     }
-    state[id.as_index()] != Absent && !concrete_type_is_trivial_copy(node.ty, &env)
+    state[id] != Absent && !concrete_type_is_trivial_copy(node.ty, &env)
 }
 
 /// [`Places::transfer`], also marking absent the payloads of the cases a stored shell excludes.
 /// [`Places::transfer`] marks them live, which is vacuous for destruction but would mix with real
 /// payloads of other paths at joins.
-fn transfer_owned_parts(places: &Places, state: &mut [InitState], op: &Operation, success: bool) {
+fn transfer_owned_parts(places: &Places, state: &mut InitStates, op: &Operation, success: bool) {
     places.transfer(state, op, success);
     if matches!(op.kind, OperationKind::Store)
         && let Value::Register(value) = op.operands[0]
@@ -237,7 +238,7 @@ fn transfer_owned_parts(places: &Places, state: &mut [InitState], op: &Operation
         }) = places.definitions.get(&value)
         && let Some(&id) = places.values.get(&op.operands[1])
     {
-        for &(field, child) in &places.nodes[id.as_index()].children {
+        for &(field, child) in &places.nodes[id].children {
             if field != Field::Payload(metadata.payload_ty) {
                 places.set(state, child, Absent);
             }
@@ -248,7 +249,7 @@ fn transfer_owned_parts(places: &Places, state: &mut [InitState], op: &Operation
 fn emit_flags(
     body: Function,
     places: Places,
-    entries: IdVec<BlockId, Option<Vec<InitState>>>,
+    entries: IdVec<BlockId, Option<InitStates>>,
     env: ModuleEnv<'_>,
 ) -> Function {
     let mut needed = FxHashSet::default();
@@ -266,13 +267,13 @@ fn emit_flags(
                     && places
                         .values
                         .get(&op.operands[0])
-                        .is_some_and(|id| !places.nodes[id.as_index()].structural);
+                        .is_some_and(|id| !places.nodes[*id].structural);
                 let decisive = if any { Live } else { Absent };
-                if !nodes.iter().any(|id| state[id.as_index()] == decisive) {
+                if !nodes.iter().any(|id| state[*id] == decisive) {
                     needed.extend(
-                        nodes.into_iter().filter(|&i| {
-                            state[i.as_index()] != Live && state[i.as_index()] != Absent
-                        }),
+                        nodes
+                            .into_iter()
+                            .filter(|&i| state[i] != Live && state[i] != Absent),
                     );
                 }
             }
@@ -322,8 +323,7 @@ fn emit_flags(
     let mut flags = FxHashMap::default();
     let mut prologue = vec![];
     let mut query_slot = None;
-    for (index, node) in places.nodes.iter().enumerate() {
-        let id = LogicalPlaceId::from_index(index);
+    for (id, node) in places.nodes.iter_enumerated() {
         if !needed.contains(&id) {
             continue;
         }
@@ -358,24 +358,24 @@ fn emit_flags(
                     .get(&op.operands[0])
                     .copied()
                     .expect("destruction must refer to a logical place");
-                let any = matches!(op.kind, OperationKind::Drop { .. })
-                    && !places.nodes[id.as_index()].structural;
+                let any =
+                    matches!(op.kind, OperationKind::Drop { .. }) && !places.nodes[id].structural;
                 let nodes = places.tested_nodes(&op);
                 // A custom destructor must never silently abandon a partial receiver. Guard on
                 // any ownership, leaving DropInitialized's completeness contract to diagnose it.
                 // This still accepts control-flow joins of entirely live and entirely absent.
                 let status = if any {
-                    if nodes.iter().any(|&i| state[i.as_index()] == Live) {
+                    if nodes.iter().any(|&i| state[i] == Live) {
                         Live
-                    } else if nodes.iter().all(|&i| state[i.as_index()] == Absent) {
+                    } else if nodes.iter().all(|&i| state[i] == Absent) {
                         Absent
                     } else {
                         MaybeLive
                     }
                 } else if matches!(op.kind, OperationKind::IsInitialized)
-                    && places.nodes[id.as_index()].variant
+                    && places.nodes[id].variant
                 {
-                    state[id.as_index()]
+                    state[id]
                 } else {
                     places.status(&state, id)
                 };
@@ -383,12 +383,12 @@ fn emit_flags(
                 let neutral = if any { Absent } else { Live };
                 let short_circuit = if any { &true_value } else { &false_value };
                 let identity = if any { &false_value } else { &true_value };
-                let value = if nodes.iter().any(|&i| state[i.as_index()] == decisive) {
+                let value = if nodes.iter().any(|&i| state[i] == decisive) {
                     short_circuit.clone()
                 } else {
                     let dynamic = nodes
                         .into_iter()
-                        .filter(|&i| state[i.as_index()] != neutral)
+                        .filter(|&i| state[i] != neutral)
                         .collect::<Vec<_>>();
                     match dynamic.as_slice() {
                         [] => identity.clone(),
@@ -725,7 +725,7 @@ mod tests {
             let entries = places.analyze(&body);
             let mut state = entries[entry].clone().unwrap();
             let parent = places.values[&parent];
-            assert!(places.nodes[parent.as_index()].split);
+            assert!(places.nodes[parent].split);
             assert_eq!(places.status(&state, parent), Live);
             for op in &body.block(entry).operations()[..2] {
                 places.transfer(&mut state, op, true);
@@ -739,7 +739,7 @@ mod tests {
 
             // For a custom destructor, partial storage is a contract violation, not an absent
             // receiver. Keep the unconditional operation so the checked executor diagnoses it.
-            places.nodes[parent.as_index()].structural = false;
+            places.nodes[parent].structural = false;
             let body = emit_flags(body, places, entries, env);
             assert!(body.blocks().flat_map(|b| body.block(b).operations()).any(|op|
                 matches!(op.kind, OperationKind::DropInitialized { ty: dropped } if dropped == ty)
@@ -814,16 +814,15 @@ mod tests {
         let entries = places.analyze(&body);
         let id = places.values[&loaded];
         let mut state = entries[repeat].clone().unwrap();
-        assert_eq!(state[id.as_index()], MaybeLive);
+        assert_eq!(state[id], MaybeLive);
         let load = &body.block(repeat).operations()[1];
         places.transfer(&mut state, load, false);
         assert_eq!(
-            state[id.as_index()],
-            MaybeLive,
+            state[id], MaybeLive,
             "a failing definition must not reset ownership"
         );
         places.transfer(&mut state, load, true);
-        assert_eq!(state[id.as_index()], Live);
+        assert_eq!(state[id], Live);
         // Fresh runtime storage starts absent every time its definition is evaluated too.
         let mut edit = FunctionEdit::new(body.clone());
         let extent =
@@ -837,13 +836,13 @@ mod tests {
         let allocating_body = edit.finish_unverified();
         let allocating_places = Places::of(&allocating_body, env);
         let allocation = allocating_places.values[&allocation];
-        let mut state = vec![Live; allocating_places.nodes.len()];
+        let mut state = InitStates::from(vec![Live; allocating_places.nodes.len()]);
         allocating_places.transfer(
             &mut state,
             allocating_body.block(repeat).operations().last().unwrap(),
             true,
         );
-        assert_eq!(state[allocation.as_index()], Absent);
+        assert_eq!(state[allocation], Absent);
         let body = elaborate(body, semantic, env, |_, _| unreachable!());
         verify_physical_function(&body, env);
         assert_eq!(
@@ -918,21 +917,25 @@ mod tests {
         let a = places.values[&a];
         let b = places.values[&b];
         let child = places.values[&child];
-        let a_child = places.nodes[a.as_index()].children[0].1;
-        let mut state = places.nodes.iter().map(|n| n.initial).collect::<Vec<_>>();
+        let a_child = places.nodes[a].children[0].1;
+        let mut state = places
+            .nodes
+            .iter()
+            .map(|n| n.initial)
+            .collect::<InitStates>();
         // A wholly absent displaced value must also clear paths known only on the receiver.
         places.set(&mut state, child, Absent);
         places.transfer(&mut state, &body.block(block).operations()[1], true);
-        assert_eq!(state[a.as_index()], Absent);
-        assert_eq!(state[a_child.as_index()], Absent);
-        assert_eq!(state[child.as_index()], Live);
+        assert_eq!(state[a], Absent);
+        assert_eq!(state[a_child], Absent);
+        assert_eq!(state[child], Live);
         // Restore a complete replacement before the next operation. Snapshot the displaced
         // partial state before replacing b with a complete value.
         places.set(&mut state, a, Live);
         places.set(&mut state, child, Absent);
         places.transfer(&mut state, &body.block(block).operations()[2], true);
-        assert_eq!(state[a.as_index()], Live);
-        assert_eq!(state[a_child.as_index()], Absent);
+        assert_eq!(state[a], Live);
+        assert_eq!(state[a_child], Absent);
         assert_eq!(places.status(&state, b), Live);
     }
 
@@ -1140,8 +1143,8 @@ mod tests {
         let places = Places::of(&body, env);
         let entries = places.analyze(&body);
         let state = entries[absent].as_ref().unwrap();
-        assert_eq!(state[places.values[&parent].as_index()], Absent);
-        assert_eq!(state[places.values[&payload].as_index()], MaybeLive);
+        assert_eq!(state[places.values[&parent]], Absent);
+        assert_eq!(state[places.values[&payload]], MaybeLive);
         let body = emit_flags(body, places, entries, env);
         // Find the absent branch by its literal false result (block ordering is rewritten).
         let absent = body
@@ -1227,19 +1230,18 @@ mod tests {
         builder.set_terminator(entry, Terminator::ret(span));
         let body = builder.finish_unverified();
         let places = Places::of(&body, env);
-        let mut state = places.nodes.iter().map(|n| n.initial).collect::<Vec<_>>();
+        let mut state = places
+            .nodes
+            .iter()
+            .map(|n| n.initial)
+            .collect::<InitStates>();
         for op in body.block(entry).operations() {
             places.transfer(&mut state, op, true);
         }
         let replacement = places.values[&replacement];
         assert_eq!(places.status(&state, replacement), MaybeLive);
-        assert_eq!(state[replacement.as_index()], Live);
-        assert_eq!(
-            state[places.nodes[replacement.as_index()].children[0]
-                .1
-                .as_index()],
-            Absent
-        );
+        assert_eq!(state[replacement], Live);
+        assert_eq!(state[places.nodes[replacement].children[0].1], Absent);
         assert_eq!(places.status(&state, places.values[&target]), Live);
     }
 }
