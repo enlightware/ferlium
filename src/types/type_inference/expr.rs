@@ -436,6 +436,9 @@ struct SubscriptReceiver {
     node: NodeId,
     ty: Type,
     mut_ty: MutType,
+    /// The access that the steps giving the receiver take: at least the one that the subscript
+    /// asks of its receiver.
+    access: MutType,
 }
 
 impl SubscriptReceiver {
@@ -3994,6 +3997,15 @@ impl TypeInference {
             .iter()
             .map(|arg_ty| arg_ty.mut_ty)
             .collect::<Vec<_>>();
+        // The steps that give the receiver take at least the access that the subscript asks of
+        // it: a member on the way is chosen by that access.
+        let receiver_span = env.ir_arena[receiver.node].span;
+        self.add_mut_be_at_least_constraint(
+            receiver.access,
+            receiver_span,
+            arg_tys[0].mut_ty,
+            expected_span,
+        );
         let mut drivers = self.driven_access_chain_args(env, args, modes);
         // The access evaluates its receiver itself, and reads an argument that it takes by
         // value where it is written.
@@ -4544,6 +4556,7 @@ impl TypeInference {
         };
         let (root_node, root_mut) = self.infer_expr_for_use(env, place.root, usage)?;
         let root_ty = env.ir_arena[root_node].ty;
+        let first_mode = self.segment_access(&place.steps, 0, mode);
         self.infer_access_chain_steps_with_body(
             env,
             &place.steps,
@@ -4551,12 +4564,32 @@ impl TypeInference {
             root_node,
             root_ty,
             root_mut,
+            first_mode,
             mode,
             chain_use,
             false,
             expr_span,
             Box::new(build_body),
         )
+    }
+
+    /// The access asked of the steps of a chain from `from` up to its next named subscript:
+    /// the one that the subscript asks of its receiver, which is known once types are solved, or
+    /// `chain_mode`, the access asked of the chain, if no named subscript follows.
+    fn segment_access(
+        &mut self,
+        steps: &[AccessChainStep],
+        from: usize,
+        chain_mode: MutType,
+    ) -> MutType {
+        if steps[from..]
+            .iter()
+            .any(|step| matches!(step, AccessChainStep::NamedSubscript { .. }))
+        {
+            MutType::variable(self.fresh_mut_var())
+        } else {
+            chain_mode
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4569,6 +4602,7 @@ impl TypeInference {
         place_ty: Type,
         place_mut: MutType,
         mode: MutType,
+        chain_mode: MutType,
         chain_use: AccessChainUse,
         inside_yielded: bool,
         expr_span: Location,
@@ -4646,6 +4680,7 @@ impl TypeInference {
                             node: place_node,
                             ty: place_ty,
                             mut_ty: place_mut,
+                            access: mode,
                         },
                         Box::new(move |this, env, place, place_ty, inside_yielded| {
                             let (node, _) = this.infer_access_chain_steps_with_body(
@@ -4656,6 +4691,7 @@ impl TypeInference {
                                 place_ty,
                                 MutType::mutable(),
                                 mode,
+                                chain_mode,
                                 chain_use,
                                 inside_yielded,
                                 expr_span,
@@ -4717,6 +4753,7 @@ impl TypeInference {
                                     place_ty,
                                     MutType::mutable(),
                                     mode,
+                                    chain_mode,
                                     chain_use,
                                     inside_yielded,
                                     expr_span,
@@ -4734,6 +4771,7 @@ impl TypeInference {
                             next_ty,
                             next_mut,
                             mode,
+                            chain_mode,
                             chain_use,
                             inside_yielded,
                             expr_span,
@@ -4784,6 +4822,7 @@ impl TypeInference {
                     next_ty,
                     next_mut,
                     mode,
+                    chain_mode,
                     chain_use,
                     inside_yielded,
                     expr_span,
@@ -4806,60 +4845,68 @@ impl TypeInference {
                     next_ty,
                     next_mut,
                     mode,
+                    chain_mode,
                     chain_use,
                     inside_yielded,
                     expr_span,
                     build_body,
                 )
             }
-            AccessChainStep::NamedSubscript { data } => self.infer_named_subscript_accessor_call(
-                env,
-                data,
-                mode,
-                expr_span,
-                SubscriptReceiver {
-                    node: place_node,
-                    ty: place_ty,
-                    mut_ty: place_mut,
-                },
-                chain_use,
-                Box::new(move |this, env, accessor| {
-                    let accessor = match accessor {
-                        PreparedNamedSubscriptAccessor::Ready(call) => call,
-                        PreparedNamedSubscriptAccessor::DivergedBeforeYield(node) => {
-                            return Ok((node, MutType::constant()));
-                        }
-                    };
-                    this.infer_prepared_accessor_with_body(
-                        env,
-                        accessor,
-                        mode,
-                        chain_use.access(),
-                        inside_yielded,
-                        expr_span,
-                        Box::new(move |this, env, place, place_ty, inside_yielded| {
-                            let (node, _) = this.infer_access_chain_steps_with_body(
-                                env,
-                                steps,
-                                step_index + 1,
-                                place,
-                                place_ty,
-                                // The accessor member selection above has already enforced
-                                // `mode`. The internal binding must be mutable so subsequent
-                                // direct field/index/project steps can describe the consumer's
-                                // final place.
-                                MutType::mutable(),
-                                mode,
-                                chain_use,
-                                inside_yielded,
-                                expr_span,
-                                build_body,
-                            )?;
-                            Ok((node, env.ir_arena[node].ty))
-                        }),
-                    )
-                }),
-            ),
+            AccessChainStep::NamedSubscript { data } => {
+                // The steps before take the access that the subscript asks of its receiver,
+                // and the subscript the one asked of the steps after it.
+                let next_mode = self.segment_access(steps, step_index + 1, chain_mode);
+                self.infer_named_subscript_accessor_call(
+                    env,
+                    data,
+                    next_mode,
+                    expr_span,
+                    SubscriptReceiver {
+                        node: place_node,
+                        ty: place_ty,
+                        mut_ty: place_mut,
+                        access: mode,
+                    },
+                    chain_use,
+                    Box::new(move |this, env, accessor| {
+                        let accessor = match accessor {
+                            PreparedNamedSubscriptAccessor::Ready(call) => call,
+                            PreparedNamedSubscriptAccessor::DivergedBeforeYield(node) => {
+                                return Ok((node, MutType::constant()));
+                            }
+                        };
+                        this.infer_prepared_accessor_with_body(
+                            env,
+                            accessor,
+                            next_mode,
+                            chain_use.access(),
+                            inside_yielded,
+                            expr_span,
+                            Box::new(move |this, env, place, place_ty, inside_yielded| {
+                                let (node, _) = this.infer_access_chain_steps_with_body(
+                                    env,
+                                    steps,
+                                    step_index + 1,
+                                    place,
+                                    place_ty,
+                                    // The accessor member selection above has already enforced
+                                    // `next_mode`. The internal binding must be mutable so subsequent
+                                    // direct field/index/project steps can describe the consumer's
+                                    // final place.
+                                    MutType::mutable(),
+                                    next_mode,
+                                    chain_mode,
+                                    chain_use,
+                                    inside_yielded,
+                                    expr_span,
+                                    build_body,
+                                )?;
+                                Ok((node, env.ir_arena[node].ty))
+                            }),
+                        )
+                    }),
+                )
+            }
         }
     }
 
@@ -6065,13 +6112,16 @@ impl TypeInference {
              _inside_yielded: bool| {
                 this.mark_opened_bindings(env, first_binding, driven);
                 this.pending_places.insert(place);
-                // The chain stays open only if the argument is a mutable place, which each
-                // access on the way then takes with its mutable member: what may fail then is
-                // what may fail for that member.
+                // The chain stays open only if the argument is a mutable place. What may fail
+                // then is what may fail for the member that each access on the way takes, which
+                // its own access tells: a step before a named subscript takes the access that
+                // the subscript asks of its receiver.
                 let mut fails_if = env.open_slides[outer_slides..]
                     .iter()
                     .filter_map(|slide| match slide {
-                        OpenSlide::MayFail { failure, .. } => failure.mutable.then(Vec::new),
+                        OpenSlide::MayFail { failure, access } => {
+                            Self::slide_fails_if(*failure, *access)
+                        }
                         OpenSlide::Late { fails_if } => Some(fails_if.clone()),
                     })
                     .collect::<Vec<_>>();

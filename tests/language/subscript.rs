@@ -1806,6 +1806,97 @@ fn explicit_projection_write_requires_mutable_receiver() {
         .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
 }
 
+/// An argument whose mode is known late holds what crosses the slides of its chain only if the
+/// member that each step takes may fail: a step before a subscript that takes its receiver by
+/// value takes the `ref` member, whatever the mode of the argument.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_late_argument_holds_across_the_member_that_its_steps_take() {
+    for (failing, held) in [("ref", true), ("mut", false)] {
+        let (ref_end, mut_end) = if failing == "ref" {
+            (r#"; panic("ref")"#, "")
+        } else {
+            ("", r#"; panic("mut")"#)
+        };
+        for binding in ["let", "let mut"] {
+            let src = formatdoc! { r#"
+                subscript cell(x: &access int) -> int {{
+                    ref {{ let n = x; yield n{ref_end} }}
+                    mut {{ let mut n = x; yield n; x = n{mut_end} }}
+                }}
+                subscript local(x: int) -> int {{
+                    mut {{ let mut v = x; yield v }}
+                }}
+                subscript outer(x: int, y: &mut int, z: int) -> int {{
+                    ref {{ y += z; x }}
+                }}
+                pub fn go<R>(make: () -> R, b: bool) -> R {{
+                    let mut x = 3;
+                    {binding} t = outer;
+                    let n = 0->[t](x->[cell]->[local], if b {{ return make() }} else {{ 1 }});
+                    make()
+                }}
+            "# };
+            let expected = if held {
+                "fn go<R ! e₀>(make: () -> R ! e₀, b: bool) -> R ! (fallible, e₀) where R: Value"
+            } else {
+                "fn go<R ! e₀>(make: () -> R ! e₀, b: bool) -> R ! e₀"
+            };
+            assert_eq!(
+                signature(&mut experimental_session(), &src, "go").trim_end(),
+                expected,
+                "{binding}, panic in {failing}"
+            );
+        }
+    }
+}
+
+/// The steps before a named subscript take the access that it asks of its receiver: a read
+/// through a subscript that takes its receiver as `&mut` takes the `mut` member before it, and
+/// one that takes its receiver by value or by access keeps the `ref` member.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_named_subscript_asks_its_access_of_the_steps_before_it() {
+    let declarations = indoc! { r#"
+        struct P { a: int }
+        struct O { p: P, q: P }
+        subscript O.part(self) -> P { ref { self.p } mut { self.q } }
+        subscript part2(o: &mut O) -> P { ref { o.p } mut { o.q } }
+        subscript tick(p: &mut P) -> int { ref { p.a += 1; p.a } mut { p.a += 10; p.a } }
+        subscript peek(p: P) -> int { ref { p.a } }
+        subscript look(p: &access P) -> int { ref { p.a } mut { p.a } }
+        fn id(v: int) -> int { v }
+        let mut o = O { p: P { a: 3 }, q: P { a: 5 } };
+    "# };
+    let mut session = experimental_session();
+    for (body, expected) in [
+        ("let n = o.part->[tick]; (n, o.p.a, o.q.a)", (6, 3, 6)),
+        ("let n = id(o.part->[tick]); (n, o.p.a, o.q.a)", (6, 3, 6)),
+        (
+            "let mut g = id; let n = g(o.part->[tick]); (n, o.p.a, o.q.a)",
+            (6, 3, 6),
+        ),
+        (
+            "let t = part2; let n = o->[t]->[tick]; (n, o.p.a, o.q.a)",
+            (6, 3, 6),
+        ),
+        ("let n = o.part->[peek]; (n, o.p.a, o.q.a)", (3, 3, 5)),
+        ("let n = o.part->[look]; (n, o.p.a, o.q.a)", (3, 3, 5)),
+        // These assignments take `part`'s `mut` member, as `look` takes its receiver by access
+        // and `tick` as `&mut`; one by value would keep its `ref` member.
+        ("o.part->[look] = 7; (0, o.p.a, o.q.a)", (0, 3, 7)),
+        ("o.part->[tick] = 9; (0, o.p.a, o.q.a)", (0, 3, 9)),
+    ] {
+        let source = format!("{declarations}{body}");
+        let (n, p, q) = expected;
+        assert_val_eq!(
+            session.run(&source),
+            tuple!(int(n), int(p), int(q)),
+            "{body}"
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn generic_projection_uses_explicit_private_repr_projection_evidence() {
