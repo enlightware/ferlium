@@ -32,9 +32,7 @@ use std::mem;
 
 use crate::{
     compiler::Specialization,
-    mir::{
-        self, Function, ParameterId, ParameterKind, edit::FunctionEdit, terminator::TerminatorKind,
-    },
+    mir::{self, Function, ParameterKind, edit::FunctionEdit, terminator::TerminatorKind},
     module::{ModuleId, id::Id},
 };
 
@@ -91,10 +89,9 @@ pub(crate) fn drop_dead_specialization_evidence(
 fn dead_dictionary_parameters(body: &Function) -> usize {
     let dictionaries = body
         .parameters()
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, parameter)| matches!(parameter.kind, ParameterKind::Dictionary))
-        .map(|(index, _)| ParameterId::from_index(index))
+        .map(|(id, _)| id)
         .collect::<Vec<_>>();
     if dictionaries.is_empty() {
         return 0;

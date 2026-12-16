@@ -316,7 +316,7 @@ fn plan_inlinings<'a>(
                 refuse(NotInlinable::CalleeNotDirect);
                 continue;
             };
-            if !hot[block.as_index()] {
+            if !hot[block] {
                 refuse(NotInlinable::ColdCallSite);
                 continue;
             }

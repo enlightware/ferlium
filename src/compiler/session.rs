@@ -2203,7 +2203,7 @@ mod tests {
     #[test]
     fn every_published_std_callable_has_snapshot_provenance() {
         let session = CompilerSession::new();
-        for (index, function) in session.std_module().functions.iter().enumerate() {
+        for (index, function) in session.std_module().functions.iter_enumerated() {
             match function.origin {
                 CallableOrigin::Script
                 | CallableOrigin::StructuralFieldAddressor { .. }
@@ -2213,9 +2213,9 @@ mod tests {
                 } => {}
                 CallableOrigin::Native {
                     canonical_name: None,
-                } => panic!("std function {index} has no canonical native name"),
+                } => panic!("std function {index:?} has no canonical native name"),
                 CallableOrigin::Transient => {
-                    panic!("std function {index} retained a transient body")
+                    panic!("std function {index:?} retained a transient body")
                 }
             }
         }

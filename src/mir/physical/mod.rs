@@ -820,12 +820,9 @@ fn collect_native_signatures(
 ) -> Result<FxHashMap<FunctionId, NativeSignature>, BackendReadinessError> {
     let mut referenced = FxHashSet::default();
     // Declared entries remain artifact roots: an embedder can call them even without a MIR use.
-    for (index, function) in env.current.functions.iter().enumerate() {
+    for (id, function) in env.current.functions.iter_enumerated() {
         if matches!(function.origin, CallableOrigin::Native { .. }) {
-            referenced.insert(FunctionId::new(
-                env.current.module_id(),
-                LocalFunctionId::from_index(index),
-            ));
+            referenced.insert(FunctionId::new(env.current.module_id(), id));
         }
     }
     for body in entries.iter().flatten() {
@@ -1123,10 +1120,9 @@ impl<'a> PhysicalLowerer<'a> {
         } else {
             let mut dictionaries = edit
                 .parameters()
-                .iter()
-                .enumerate()
+                .iter_enumerated()
                 .filter(|(_, parameter)| parameter.kind == ParameterKind::Dictionary)
-                .map(|(index, _)| Value::Parameter(ParameterId::from_index(index)));
+                .map(|(id, _)| Value::Parameter(id));
             let witness =
                 dictionaries
                     .next()

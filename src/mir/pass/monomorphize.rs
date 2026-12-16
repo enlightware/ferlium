@@ -1827,10 +1827,9 @@ fn substitute_reading_arguments(
 fn bind_dictionaries(edit: &mut FunctionEdit, dictionaries: &[StaticEvidence]) {
     let parameters: Vec<ParameterId> = edit
         .parameters()
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, parameter)| matches!(parameter.kind, ParameterKind::Dictionary))
-        .map(|(index, _)| ParameterId::from_index(index))
+        .map(|(id, _)| id)
         .collect();
     assert_eq!(
         parameters.len(),
@@ -2205,11 +2204,7 @@ fn repeated_callback_parameters(body: &Function, identity: FunctionId) -> FxHash
     let cyclic = (!self_recursive).then(|| cost::cyclic_blocks(body));
     invoked
         .into_iter()
-        .filter(|(block, _)| {
-            cyclic
-                .as_ref()
-                .is_none_or(|cyclic| cyclic[block.as_index()])
-        })
+        .filter(|(block, _)| cyclic.as_ref().is_none_or(|cyclic| cyclic[*block]))
         .map(|(_, parameter)| parameter)
         .collect()
 }
@@ -2235,10 +2230,9 @@ fn visible_start(operation: &Operation) -> Option<usize> {
 /// Visible positions exclude dictionary and result parameters, even after evidence narrowing.
 fn visible_parameters(parameters: &IdVec<ParameterId, mir::Parameter>) -> Vec<ParameterId> {
     parameters
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, parameter)| parameter.kind.is_visible())
-        .map(|(index, _)| ParameterId::from_index(index))
+        .map(|(id, _)| id)
         .collect()
 }
 
@@ -3039,10 +3033,9 @@ fn worth_specializing(
     }
     let parameters: Vec<ParameterId> = body
         .parameters()
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter(|(_, parameter)| matches!(parameter.kind, ParameterKind::Dictionary))
-        .map(|(index, _)| ParameterId::from_index(index))
+        .map(|(id, _)| id)
         .collect();
     if parameters.len() != dictionaries.len() {
         // The call's evidence does not line up with the body's parameters. Not a case that should
@@ -3637,10 +3630,9 @@ mod tests {
         let dictionary_parameters: Vec<_> = site
             .body
             .parameters()
-            .iter()
-            .enumerate()
+            .iter_enumerated()
             .filter(|(_, parameter)| matches!(parameter.kind, ParameterKind::Dictionary))
-            .map(|(index, _)| ParameterId::from_index(index))
+            .map(|(id, _)| id)
             .collect();
         assert!(
             uses_any_parameter(&site.body, &dictionary_parameters),
@@ -3784,10 +3776,9 @@ fn use_it(x: int) { with_zero(x) }",
         let dictionary_parameters: Vec<ParameterId> = site
             .body
             .parameters()
-            .iter()
-            .enumerate()
+            .iter_enumerated()
             .filter(|(_, parameter)| matches!(parameter.kind, ParameterKind::Dictionary))
-            .map(|(index, _)| ParameterId::from_index(index))
+            .map(|(id, _)| id)
             .collect();
         assert!(
             uses_any_parameter(&site.body, &dictionary_parameters),

@@ -1314,14 +1314,13 @@ fn drop_owned_locals_on_error_from(
     start_environment_index: usize,
     span: Location,
 ) -> Result<(), RuntimeError> {
-    for (index, local) in locals.iter().enumerate().rev() {
+    for (id, local) in locals.iter_enumerated().rev() {
         if !local.owns_storage() {
             continue;
         }
         let Some(drop) = local.local_drop() else {
             continue;
         };
-        let id = LocalDeclId::from_index(index);
         let target_index = local_environment_index(ctx, locals, id);
         if target_index < start_environment_index {
             continue;

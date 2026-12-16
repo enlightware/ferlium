@@ -262,13 +262,13 @@ fn analyze(
     let mut entry_states = func.block_table(None);
     entry_states[func.entry()] = Some(Frontier::default());
     let mut pending = VecDeque::from([func.entry()]);
-    let mut queued = vec![false; entry_states.len()];
-    queued[func.entry().as_index()] = true;
+    let mut queued = func.block_table(false);
+    queued[func.entry()] = true;
 
     // A state is initialized by its first reached predecessor and can only shrink afterwards.
     // Revisit just the successors of a changed block rather than sweeping the whole function.
     while let Some(block) = pending.pop_front() {
-        queued[block.as_index()] = false;
+        queued[block] = false;
         let mut state = entry_states[block]
             .clone()
             .expect("only reached blocks enter the frontier worklist");
@@ -289,8 +289,8 @@ fn analyze(
                 .map_or_else(|| state.clone(), |existing| intersect(existing, &state));
             if slot.as_ref() != Some(&updated) {
                 *slot = Some(updated);
-                if !queued[successor.as_index()] {
-                    queued[successor.as_index()] = true;
+                if !queued[successor] {
+                    queued[successor] = true;
                     pending.push_back(successor);
                 }
             }
@@ -370,10 +370,10 @@ fn allocation_states(
     let mut inputs = func.block_table(None);
     inputs[func.entry()] = Some(AllocationState::default());
     let mut pending = VecDeque::from([func.entry()]);
-    let mut queued = vec![false; inputs.len()];
-    queued[func.entry().as_index()] = true;
+    let mut queued = func.block_table(false);
+    queued[func.entry()] = true;
     while let Some(block) = pending.pop_front() {
-        queued[block.as_index()] = false;
+        queued[block] = false;
         let mut state = inputs[block].clone().unwrap();
         let basic = func.block(block);
         for operation in basic.operations() {
@@ -396,8 +396,8 @@ fn allocation_states(
             );
             if slot.as_ref() != Some(&updated) {
                 *slot = Some(updated);
-                if !queued[successor.as_index()] {
-                    queued[successor.as_index()] = true;
+                if !queued[successor] {
+                    queued[successor] = true;
                     pending.push_back(successor);
                 }
             }

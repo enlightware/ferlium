@@ -1420,8 +1420,8 @@ pub(crate) fn elaborate_hir_with_warnings<'d, 'sr, 'sm>(
     hir::value_dispatch::elaborate_local_ownership_and_value_dispatches(src, &mut locals, ctx)?;
     let mut elaboration = HirElaboration::new(dst, ctx, locals, warnings);
     // A parameter that no node uses still has a value laid out by the back ends.
-    for index in elaboration.locals.ids() {
-        let local = &elaboration.locals[index];
+    for id in elaboration.locals.ids() {
+        let local = &elaboration.locals[id];
         let ty = local.viewed_value.map_or(local.ty, |value| src[value].ty);
         elaboration.check_representation(ty, local.name.1)?;
     }

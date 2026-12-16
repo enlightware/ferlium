@@ -842,10 +842,10 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
     /// Verify the function-scoped evidence graph and selected dictionary ABIs.
     pub(crate) fn assert_evidence_bindings_valid(&self) {
         let mut saw_non_parameter = false;
-        for (index, binding) in self.evidence_bindings.iter().enumerate() {
+        for (id, binding) in self.evidence_bindings.iter_enumerated() {
             if let EvidenceBindingSource::Parameter(parameter) = &binding.source {
                 assert!(
-                    !saw_non_parameter && parameter.as_index() == index,
+                    !saw_non_parameter && EvidenceBindingId::of_parameter(*parameter) == id,
                     "evidence parameters must form an identity-indexed graph prefix"
                 );
             } else {
@@ -856,8 +856,8 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
                 | EvidenceBindingSource::ConstructedSubscript { captures, .. } => captures,
                 EvidenceBindingSource::Parent { dictionary, .. } => {
                     assert!(
-                        dictionary.as_index() < index,
-                        "evidence binding {index} must refer only to earlier bindings"
+                        dictionary.as_index() < id.as_index(),
+                        "evidence binding {id:?} must refer only to earlier bindings"
                     );
                     continue;
                 }
@@ -866,8 +866,10 @@ impl<'d, 'sr, 'sm> DictElaborationCtx<'d, 'sr, 'sm> {
                 }
             };
             assert!(
-                captures.iter().all(|capture| capture.as_index() < index),
-                "evidence binding {index} must refer only to earlier bindings"
+                captures
+                    .iter()
+                    .all(|capture| capture.as_index() < id.as_index()),
+                "evidence binding {id:?} must refer only to earlier bindings"
             );
 
             let EvidenceBindingSource::ConstructedDictionary {

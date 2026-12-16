@@ -512,7 +512,7 @@ impl<'a, 's> Body<'a, 's> {
                 this.slot(value, this.size(&MirType::Lowered(constant.ty))?)?;
             }
         }
-        for (index, parameter) in body.parameters().iter().enumerate() {
+        for (id, parameter) in body.parameters().iter_enumerated() {
             // A value parameter is read from its input local, as any value.
             if parameter.is_value() {
                 continue;
@@ -522,12 +522,12 @@ impl<'a, 's> Body<'a, 's> {
                 && !signature.output())
                 || signature
                     .parameters
-                    .get(index)
+                    .get(id.as_index())
                     .is_some_and(|p| matches!(p, ParameterTransport::Direct(_)))
             {
-                let value = Value::Parameter(ParameterId::from_index(index));
+                let value = Value::Parameter(id);
                 let ty = this.pointee(&value)?;
-                if this.analysis.stack_return == Some(ParameterId::from_index(index)) {
+                if this.analysis.stack_return == Some(id) {
                     this.storage.insert(value, Storage::ReturnValue);
                 } else if this.expressions.has_place(&value) {
                     this.storage.insert(value, Storage::Expression);
@@ -537,7 +537,7 @@ impl<'a, 's> Body<'a, 's> {
                     let local = if parameter.kind == ParameterKind::Return {
                         this.local(ty.wasm())
                     } else {
-                        this.input_local(index)
+                        this.input_local(id.as_index())
                     };
                     this.storage.insert(value, Storage::Local(local));
                 }

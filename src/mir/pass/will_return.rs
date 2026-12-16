@@ -223,7 +223,7 @@ fn reachable_blocks(body: &Function) -> IdVec<BlockId, bool> {
 /// Kahn's algorithm over the reachable CFG. Anything left after removing indegree-zero blocks is
 /// on or downstream of a directed cycle; only the count matters here.
 fn has_cycle(body: &Function, reachable: &IdVec<BlockId, bool>) -> bool {
-    let mut indegree = vec![0usize; reachable.len()];
+    let mut indegree = body.block_table(0usize);
     let reachable_count = reachable
         .iter()
         .filter(|&&is_reachable| is_reachable)
@@ -231,13 +231,13 @@ fn has_cycle(body: &Function, reachable: &IdVec<BlockId, bool>) -> bool {
     for block in body.blocks().filter(|block| reachable[*block]) {
         for successor in body.block(block).terminator().successors() {
             if reachable[successor] {
-                indegree[successor.as_index()] += 1;
+                indegree[successor] += 1;
             }
         }
     }
     let mut pending: VecDeque<_> = body
         .blocks()
-        .filter(|block| reachable[*block] && indegree[block.as_index()] == 0)
+        .filter(|block| reachable[*block] && indegree[*block] == 0)
         .collect();
     let mut removed = 0;
     while let Some(block) = pending.pop_front() {
@@ -246,8 +246,8 @@ fn has_cycle(body: &Function, reachable: &IdVec<BlockId, bool>) -> bool {
             if !reachable[successor] {
                 continue;
             }
-            indegree[successor.as_index()] -= 1;
-            if indegree[successor.as_index()] == 0 {
+            indegree[successor] -= 1;
+            if indegree[successor] == 0 {
                 pending.push_back(successor);
             }
         }

@@ -2706,15 +2706,15 @@ impl Module {
             };
 
             // Compare method interface hashes (same order as functions)
-            let this_impl = &self.impls.data[this_impl_id];
-            let other_impl = &other.impls.data[other_impl_id];
+            let this_impl = &self.impls.data[*this_impl_id];
+            let other_impl = &other.impls.data[*other_impl_id];
             if this_impl.interface_hash != other_impl.interface_hash {
                 return false; // Method interfaces changed
             }
             // Has hash matches, verify actual signatures
             for (this_f_id, other_f_id) in this_impl.methods.iter().zip(other_impl.methods.iter()) {
-                let this_f = &self.functions[this_f_id];
-                let other_f = &other.functions[other_f_id];
+                let this_f = &self.functions[*this_f_id];
+                let other_f = &other.functions[*other_f_id];
                 if this_f.function.definition.signature() != other_f.function.definition.signature()
                 {
                     return false; // Hash collision - signatures actually differ

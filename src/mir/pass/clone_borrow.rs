@@ -542,7 +542,7 @@ fn lifetime(
         holder_sites.entry(usage.site).or_default().push(holder);
     }
     // State 0 is absent; state `h + 1` means `holders[h]` holds the copy.
-    let mut visited = vec![vec![false; holders.ids.len() + 1]; func.blocks().count()];
+    let mut visited = func.block_table(vec![false; holders.ids.len() + 1]);
     let OperationKind::Clone { ty: cloned } =
         func.block(clone.block).operations()[clone.index.as_index()].kind
     else {
@@ -564,10 +564,10 @@ fn lifetime(
     let mut drops = FxHashSet::default();
     let mut work = vec![(func.entry(), 0)];
     while let Some((block, mut state)) = work.pop() {
-        if visited[block.as_index()][state] {
+        if visited[block][state] {
             continue;
         }
-        visited[block.as_index()][state] = true;
+        visited[block][state] = true;
         let basic = func.block(block);
         for (index, operation) in basic
             .operations()
@@ -638,7 +638,7 @@ fn lifetime(
     // empty cleanup is harmless, but other uses could turn a destination initializer into a
     // write to borrowed storage or make the substituted register unavailable.
     for block in func.blocks() {
-        if visited[block.as_index()].iter().any(|&state| state) {
+        if visited[block].iter().any(|&state| state) {
             continue;
         }
         for (index, operation) in func.block(block).operations().iter().enumerate() {
@@ -651,10 +651,7 @@ fn lifetime(
         }
     }
     for (_, usage) in holder_uses() {
-        if visited[usage.site.block.as_index()]
-            .iter()
-            .any(|&state| state)
-        {
+        if visited[usage.site.block].iter().any(|&state| state) {
             continue;
         }
         let operation = func

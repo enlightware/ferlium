@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     mir::{BlockId, Function, dominance::Dominance, terminator::TerminatorKind},
-    module::id::Id,
+    module::id::{Id, IdVec},
 };
 
 #[derive(Clone)]
@@ -21,15 +21,14 @@ pub(crate) struct NaturalLoop {
 }
 
 /// The successor indices and the deduplicated predecessors of every block.
-pub(crate) fn cfg(func: &Function) -> (Vec<Vec<usize>>, Vec<Vec<BlockId>>) {
-    let count = func.blocks().count();
-    let mut successors = vec![Vec::new(); count];
-    let mut predecessors = vec![Vec::new(); count];
+pub(crate) fn cfg(func: &Function) -> (Vec<Vec<usize>>, IdVec<BlockId, Vec<BlockId>>) {
+    let mut successors = vec![Vec::new(); func.blocks().count()];
+    let mut predecessors = func.block_table(Vec::new());
     for block in func.blocks() {
         for successor in func.block(block).terminator().successors() {
             successors[block.as_index()].push(successor.as_index());
-            if !predecessors[successor.as_index()].contains(&block) {
-                predecessors[successor.as_index()].push(block);
+            if !predecessors[successor].contains(&block) {
+                predecessors[successor].push(block);
             }
         }
     }
@@ -42,7 +41,7 @@ pub(crate) fn cfg(func: &Function) -> (Vec<Vec<usize>>, Vec<Vec<BlockId>>) {
 pub(crate) fn natural_loops(
     func: &Function,
     successors: &[Vec<usize>],
-    predecessors: &[Vec<BlockId>],
+    predecessors: &IdVec<BlockId, Vec<BlockId>>,
     dominance: &Dominance,
 ) -> Vec<NaturalLoop> {
     let mut by_header = FxHashMap::<BlockId, FxHashSet<BlockId>>::default();
@@ -60,7 +59,7 @@ pub(crate) fn natural_loops(
             if natural.insert(tail) {
                 let mut pending = vec![tail];
                 while let Some(block) = pending.pop() {
-                    for &predecessor in &predecessors[block.as_index()] {
+                    for &predecessor in &predecessors[block] {
                         if natural.insert(predecessor) && predecessor != header {
                             pending.push(predecessor);
                         }
@@ -73,7 +72,7 @@ pub(crate) fn natural_loops(
     by_header
         .into_iter()
         .filter_map(|(header, blocks)| {
-            let outside = predecessors[header.as_index()]
+            let outside = predecessors[header]
                 .iter()
                 .copied()
                 .filter(|predecessor| !blocks.contains(predecessor))

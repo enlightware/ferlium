@@ -20,7 +20,7 @@ use super::budget::{INLINE_FUNCTION_GROWTH, INLINE_LOOP_GROWTH};
 use crate::{
     graph,
     mir::{self, BlockId, Function, Operation, OperationKind, terminator::TerminatorKind},
-    module::id::Id,
+    module::id::{Id, IdVec},
 };
 
 /// What one operation costs once lowered: nothing for frame bookkeeping, one unit otherwise.
@@ -48,7 +48,7 @@ pub(crate) fn cost(func: &Function) -> usize {
 pub(crate) fn hot_cost(func: &Function) -> usize {
     let hot = hot_blocks(func);
     func.blocks()
-        .filter(|block| hot[block.as_index()])
+        .filter(|block| hot[*block])
         .map(|block| block_cost(func, block))
         .sum()
 }
@@ -99,7 +99,7 @@ fn block_cost(func: &Function, block: BlockId) -> usize {
 /// The blocks reachable from entry without passing through a cold one, by block index.
 ///
 /// A block is cold when it contains a diverging call or all its successors are cold.
-pub(crate) fn hot_blocks(func: &Function) -> Vec<bool> {
+pub(crate) fn hot_blocks(func: &Function) -> IdVec<BlockId, bool> {
     let block_count = func.blocks().count();
     let successors: Vec<Vec<usize>> = func
         .blocks()
@@ -146,7 +146,8 @@ pub(crate) fn hot_blocks(func: &Function) -> Vec<bool> {
         hot[block] = true;
         pending.extend(&successors[block]);
     }
-    hot
+    // The graph's nodes are the blocks, in order.
+    hot.into()
 }
 
 /// What a function cost before optimization started, which its growth budgets are measured from.
@@ -179,7 +180,7 @@ impl GrowthBase {
 /// function without loops grows by [`INLINE_FUNCTION_GROWTH`].
 pub(crate) struct Growth {
     base: GrowthBase,
-    cyclic: Vec<bool>,
+    cyclic: IdVec<BlockId, bool>,
     total: usize,
     outside_loops: usize,
 }
@@ -197,7 +198,7 @@ impl Growth {
 
     /// A function of `total` cost, `outside_loops` of it outside loops, that has not grown yet.
     #[cfg(test)]
-    fn unchanged(total: usize, outside_loops: usize, cyclic: Vec<bool>) -> Self {
+    fn unchanged(total: usize, outside_loops: usize, cyclic: IdVec<BlockId, bool>) -> Self {
         Self {
             base: GrowthBase {
                 total,
@@ -211,7 +212,7 @@ impl Growth {
 
     /// Whether `block` lies in a loop.
     pub(crate) fn in_loop(&self, block: BlockId) -> bool {
-        self.cyclic[block.as_index()]
+        self.cyclic[block]
     }
 
     /// Reserves replacing operations costing `removed` in `block` by ones costing `added`, unless
@@ -242,16 +243,16 @@ impl Growth {
 }
 
 /// The cost of the blocks outside every loop.
-fn cost_outside_loops(func: &Function, cyclic: &[bool]) -> usize {
+fn cost_outside_loops(func: &Function, cyclic: &IdVec<BlockId, bool>) -> usize {
     func.blocks()
-        .filter(|block| !cyclic[block.as_index()])
+        .filter(|block| !cyclic[*block])
         .map(|block| block_cost(func, block))
         .sum()
 }
 
 /// The blocks that lie on a cycle of the control-flow graph, by block index: a call there runs once
 /// per iteration.
-pub(crate) fn cyclic_blocks(func: &Function) -> Vec<bool> {
+pub(crate) fn cyclic_blocks(func: &Function) -> IdVec<BlockId, bool> {
     struct Block(Vec<usize>);
     impl graph::Node for Block {
         type Index = usize;
@@ -281,7 +282,8 @@ pub(crate) fn cyclic_blocks(func: &Function) -> Vec<bool> {
         };
         cyclic[*single] = blocks[*single].0.contains(single);
     }
-    cyclic
+    // The graph's nodes are the blocks, in order.
+    cyclic.into()
 }
 
 #[cfg(test)]
@@ -295,7 +297,10 @@ mod tests {
             self, BlockId,
             pass::budget::{INLINE_FUNCTION_GROWTH, INLINE_LOOP_GROWTH},
         },
-        module::{LocalFunctionId, ModuleId, Path, id::Id},
+        module::{
+            LocalFunctionId, ModuleId, Path,
+            id::{Id, IdVec},
+        },
         std::STD_MODULE_ID,
     };
 
@@ -304,7 +309,7 @@ mod tests {
 
     #[test]
     fn code_outside_loops_grows_by_the_function_growth_budget() {
-        let mut growth = Growth::unchanged(10, 10, vec![false]);
+        let mut growth = Growth::unchanged(10, 10, IdVec::from([false]));
         for _ in 0..64 {
             assert!(growth.reserve(OUTSIDE, 1, 3));
         }
@@ -314,7 +319,7 @@ mod tests {
     /// What a loop takes cannot starve the code around it, whichever round inlines it.
     #[test]
     fn growth_in_loops_leaves_the_code_outside_them_its_budget() {
-        let mut growth = Growth::unchanged(20, 10, vec![false, true]);
+        let mut growth = Growth::unchanged(20, 10, IdVec::from([false, true]));
         assert!(growth.reserve(IN_LOOP, 1, INLINE_LOOP_GROWTH - INLINE_FUNCTION_GROWTH + 1));
         assert!(growth.reserve(OUTSIDE, 1, INLINE_FUNCTION_GROWTH + 1));
         assert!(!growth.reserve(OUTSIDE, 1, 2));
@@ -325,7 +330,7 @@ mod tests {
     /// A rewrite exposed by growth elsewhere must go through when it does not grow the function.
     #[test]
     fn a_rewrite_that_does_not_grow_is_accepted_beyond_the_budgets() {
-        let mut growth = Growth::unchanged(10, 10, vec![false, true]);
+        let mut growth = Growth::unchanged(10, 10, IdVec::from([false, true]));
         assert!(growth.reserve(IN_LOOP, 1, INLINE_LOOP_GROWTH + 1));
         assert!(!growth.reserve(OUTSIDE, 1, 2));
         assert!(growth.reserve(OUTSIDE, 1, 1));

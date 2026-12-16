@@ -1472,8 +1472,7 @@ impl<'a> Emitter<'a> {
             .get_function_by_id(self.context.source)
             .unwrap();
         let mut owned = Vec::new();
-        for (i, l) in f.locals.iter().enumerate() {
-            let id = LocalDeclId::from_index(i);
+        for (id, l) in f.locals.iter_enumerated() {
             if !l.owns_storage()
                 || self.context.locals.contains_key(&id)
                 || self.context.value_locals.contains_key(&id)

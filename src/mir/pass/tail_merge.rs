@@ -37,7 +37,7 @@ use crate::{
         edit::FunctionEdit,
         terminator::{TerminatorKind, TerminatorKindDiscriminant},
     },
-    module::id::Id,
+    module::id::{Id, IdVec},
 };
 
 fn hash_value(
@@ -366,7 +366,7 @@ fn equivalent_region(
 
 /// How many source failures are in flight in each block, by block index. Normal and error flow
 /// never join, so every reachable block has exactly one depth: an `invoke`'s error edge adds one.
-fn failure_depths(function: &Function) -> Vec<usize> {
+fn failure_depths(function: &Function) -> IdVec<BlockId, usize> {
     let mut depths = function.block_table(None);
     depths[function.entry()] = Some(0);
     let mut pending = vec![function.entry()];
@@ -586,7 +586,7 @@ pub(crate) fn simplify_tails(function: &Function) -> Option<SimplifiedTails> {
             continue;
         }
         let fingerprint = (
-            failures[block.as_index()],
+            failures[block],
             block_fingerprint(
                 function,
                 block,

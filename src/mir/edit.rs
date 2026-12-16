@@ -159,7 +159,12 @@ impl FunctionEdit {
         let mut renumbered = IdVec::<ParameterId, Option<ParameterId>>::new();
         let mut retained = IdVec::new();
         for parameter in mem::take(&mut self.parameters) {
-            renumbered.push((!remove(&parameter)).then(|| retained.push(parameter)));
+            let new_id = if remove(&parameter) {
+                None
+            } else {
+                Some(retained.push(parameter))
+            };
+            renumbered.push(new_id);
         }
         self.parameters = retained;
         let name = self.name;
@@ -389,8 +394,8 @@ impl FunctionEdit {
             }
         }
         let mut retained = IdVec::new();
-        for (index, mut block) in mem::take(&mut self.blocks).into_iter_enumerated() {
-            if !reachable.contains(&index) {
+        for (id, mut block) in mem::take(&mut self.blocks).into_iter_enumerated() {
+            if !reachable.contains(&id) {
                 continue;
             }
             for target in successors_mut(&mut block.terminator) {

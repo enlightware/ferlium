@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use crate::{
     FxHashMap, define_id_type,
     mir::{
-        BlockId, Function, Operation, OperationKind, ParameterId, ParameterKind, Value, ValueId,
+        BlockId, Function, Operation, OperationKind, ParameterKind, Value, ValueId,
         role::{MirType, ValueRole, ValueRoles},
         terminator::TerminatorKind,
     },
@@ -153,19 +153,14 @@ impl Places {
             values: FxHashMap::default(),
             definitions: FxHashMap::default(),
         };
-        for (index, parameter) in body.parameters().iter().enumerate() {
+        for (id, parameter) in body.parameters().iter_enumerated() {
             if parameter.kind != ParameterKind::Dictionary {
                 let initial = if parameter.kind == ParameterKind::Return {
                     Absent
                 } else {
                     Live
                 };
-                result.root(
-                    Value::Parameter(ParameterId::from_index(index)),
-                    parameter.ty,
-                    initial,
-                    env,
-                );
+                result.root(Value::Parameter(id), parameter.ty, initial, env);
             }
         }
         let operations = body
@@ -617,10 +612,10 @@ impl Places {
         let mut entries = body.block_table(None);
         entries[body.entry()] = Some(self.nodes.iter().map(|n| n.initial).collect::<InitStates>());
         let mut pending = VecDeque::from([body.entry()]);
-        let mut queued = vec![false; entries.len()];
-        queued[body.entry().as_index()] = true;
+        let mut queued = body.block_table(false);
+        queued[body.entry()] = true;
         while let Some(id) = pending.pop_front() {
-            queued[id.as_index()] = false;
+            queued[id] = false;
             let mut state = entries[id].clone().unwrap();
             let block = body.block(id);
             for op in block.operations() {
@@ -686,8 +681,8 @@ impl Places {
                     *old = Some(state);
                     true
                 };
-                if changed && !queued[target.as_index()] {
-                    queued[target.as_index()] = true;
+                if changed && !queued[target] {
+                    queued[target] = true;
                     pending.push_back(target);
                 }
             }

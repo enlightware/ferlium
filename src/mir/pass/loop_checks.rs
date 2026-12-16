@@ -50,7 +50,10 @@ use crate::{
         terminator::{Terminator, TerminatorKind},
         value::ValueId,
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::{
         logic::bool_type,
         math::{Int, int_type},
@@ -371,7 +374,7 @@ pub(crate) fn plan(
         let TerminatorKind::Invoke { error, .. } = &func.block(failure).terminator().kind else {
             unreachable!("a failure ends with its invoked report");
         };
-        let [check] = predecessors[failure.as_index()].as_slice() else {
+        let [check] = predecessors[failure].as_slice() else {
             continue;
         };
         let check = *check;
@@ -438,7 +441,7 @@ fn plan_one(
     known: &KnownCallees,
     original_of: &dyn Fn(FunctionId) -> Option<FunctionId>,
     dominance: &Dominance,
-    predecessors: &[Vec<BlockId>],
+    predecessors: &IdVec<BlockId, Vec<BlockId>>,
     definitions: &FxHashMap<ValueId, BlockId>,
     liveness: &RefCell<FxHashMap<(ValueId, BlockId), bool>>,
     natural: &NaturalLoop,
@@ -475,7 +478,7 @@ fn plan_one(
     }
 
     // Every iteration reaches the check.
-    let latches = predecessors[header.as_index()]
+    let latches = predecessors[header]
         .iter()
         .filter(|block| natural.blocks.contains(block));
     for latch in latches {

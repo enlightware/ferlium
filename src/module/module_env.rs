@@ -1385,11 +1385,10 @@ impl<'m> ModuleEnv<'m> {
     ) -> Option<TraitMethodDescription<'m>> {
         trait_def
             .methods
-            .iter()
-            .enumerate()
+            .iter_enumerated()
             .find_map(|(index, function)| {
                 if function.0 == method_name {
-                    Some((trait_id, TraitMethodIndex::from_index(index), &function.1))
+                    Some((trait_id, index, &function.1))
                 } else {
                     None
                 }

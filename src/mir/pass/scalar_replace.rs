@@ -39,7 +39,10 @@ use crate::{
         self, BlockId, Function, Operation, OperationKind, ValueId, edit::FunctionEdit,
         terminator::TerminatorKind,
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::value::{structural_variant, variant_payload_storage_for_payload_type},
     types::{
         effects::no_effects,
@@ -1067,7 +1070,7 @@ fn uninitialized_payload_reads(
             .into_iter()
             .all(|bit| !payload[bit] || state[bit / 64] & (1 << (bit % 64)) != 0)
     };
-    let block_count = func.blocks().count();
+    let _block_count = func.blocks().count();
     let mut predecessors = func.block_table(Vec::new());
     for block in func.blocks() {
         for successor in func.block(block).terminator().successors() {
@@ -1110,7 +1113,7 @@ fn uninitialized_payload_reads(
     };
     // Must-analysis: every block but the entry starts at the top and only loses bits.
     let entry = func.entry();
-    let mut outputs = vec![vec![u64::MAX; words]; block_count];
+    let mut outputs = func.block_table(vec![u64::MAX; words]);
     let mut changed = true;
     while changed {
         changed = false;
@@ -1121,8 +1124,8 @@ fn uninitialized_payload_reads(
                 meet(&predecessors[block], &outputs, words)
             };
             transfer(&mut state, block, None);
-            if state != outputs[block.as_index()] {
-                outputs[block.as_index()] = state;
+            if state != outputs[block] {
+                outputs[block] = state;
                 changed = true;
             }
         }
@@ -1221,24 +1224,24 @@ fn uninitialized_payload_reads(
             }
         }
     };
-    let union = |predecessors: &[BlockId], outputs: &[Vec<u64>]| {
+    let union = |predecessors: &[BlockId], outputs: &IdVec<BlockId, Vec<u64>>| {
         let mut state = vec![0; words];
         for predecessor in predecessors {
-            for (word, output) in state.iter_mut().zip(&outputs[predecessor.as_index()]) {
+            for (word, output) in state.iter_mut().zip(&outputs[*predecessor]) {
                 *word |= output;
             }
         }
         state
     };
-    let mut outputs = vec![vec![0; words]; block_count];
+    let mut outputs = func.block_table(vec![0; words]);
     let mut changed = true;
     while changed {
         changed = false;
         for block in func.blocks() {
             let mut state = union(&predecessors[block], &outputs);
             may_transfer(&mut state, block, None);
-            if state != outputs[block.as_index()] {
-                outputs[block.as_index()] = state;
+            if state != outputs[block] {
+                outputs[block] = state;
                 changed = true;
             }
         }
@@ -1250,10 +1253,10 @@ fn uninitialized_payload_reads(
     rejected
 }
 
-fn meet(predecessors: &[BlockId], outputs: &[Vec<u64>], words: usize) -> Vec<u64> {
+fn meet(predecessors: &[BlockId], outputs: &IdVec<BlockId, Vec<u64>>, words: usize) -> Vec<u64> {
     let mut state = vec![u64::MAX; words];
     for predecessor in predecessors {
-        for (word, output) in state.iter_mut().zip(&outputs[predecessor.as_index()]) {
+        for (word, output) in state.iter_mut().zip(&outputs[*predecessor]) {
             *word &= output;
         }
     }

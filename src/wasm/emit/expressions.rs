@@ -20,7 +20,10 @@ use crate::{
         terminator::TerminatorKind,
         value::ConstantId,
     },
-    module::{FunctionId, ModuleEnv, id::Id},
+    module::{
+        FunctionId, ModuleEnv,
+        id::{Id, IdVec},
+    },
     std::math::Float,
     wasm::abi::{CallAbi, Parameter as ParameterTransport, ResultKind, WasmFunctionId},
 };
@@ -85,13 +88,13 @@ impl Source {
 }
 
 struct OperationLayout {
-    bases: Vec<FlatOperationId>,
+    bases: IdVec<BlockId, FlatOperationId>,
     operation_count: usize,
 }
 
 impl OperationLayout {
     fn of(body: &Function) -> Self {
-        let mut bases = Vec::with_capacity(body.blocks().count());
+        let mut bases = IdVec::with_capacity(body.blocks().count());
         let mut operation_count = 0;
         for block in body.blocks() {
             bases.push(FlatOperationId::from_index(operation_count));
@@ -106,7 +109,7 @@ impl OperationLayout {
 
     fn index(&self, source: Source) -> FlatOperationId {
         FlatOperationId::from_index(
-            self.bases[source.block.as_index()].as_index() + source.operation.as_index(),
+            self.bases[source.block].as_index() + source.operation.as_index(),
         )
     }
 }
@@ -124,7 +127,7 @@ enum ComparisonFusion {
 pub(super) struct Analysis {
     parameter_count: usize,
     register_count: usize,
-    operation_bases: Vec<FlatOperationId>,
+    operation_bases: IdVec<BlockId, FlatOperationId>,
     addressed: Vec<bool>,
     intrinsics: Vec<Option<KnownCallee>>,
     comparison_fusions: Vec<Option<ComparisonFusion>>,
@@ -234,8 +237,7 @@ impl Analysis {
 
     fn operation_index(&self, source: Source) -> FlatOperationId {
         FlatOperationId::from_index(
-            self.operation_bases[source.block.as_index()].as_index()
-                + source.operation_id().as_index(),
+            self.operation_bases[source.block].as_index() + source.operation_id().as_index(),
         )
     }
 
@@ -582,7 +584,7 @@ impl Plan {
         let mut accepted = vec![false; layout.operation_count];
         for block_id in body.blocks() {
             let block = body.block(block_id);
-            let base = layout.bases[block_id.as_index()];
+            let base = layout.bases[block_id];
             for root_offset in 0..=block.operations().len() {
                 let root_source = Source::from_index(block_id, root_offset);
                 let root = layout.index(root_source);

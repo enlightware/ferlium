@@ -62,9 +62,9 @@ pub(super) fn verify(
         }
     }
     if !lifecycle {
-        for (index, parameter) in body.parameters().iter().enumerate() {
+        for (id, parameter) in body.parameters().iter_enumerated() {
             if parameter.kind == ParameterKind::Place(ArgConvention::MutableRef) {
-                places.insert(Value::Parameter(ParameterId::from_index(index)), LIVE);
+                places.insert(Value::Parameter(id), LIVE);
             }
         }
     }
