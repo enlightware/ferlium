@@ -16,7 +16,6 @@ pub mod format;
 mod graph;
 pub mod hir;
 pub mod ide;
-pub mod list;
 pub mod mir;
 pub mod module;
 pub mod parser;
