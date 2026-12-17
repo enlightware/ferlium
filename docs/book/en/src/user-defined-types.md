@@ -131,6 +131,19 @@ type Value = Bool(bool) | Int(int);
 
 The name `never` is reserved for the type of computations that never produce a value, so it cannot name a tag or a type.
 
+### Standard library sum types
+
+The standard library defines two commonly used structural sum types.
+
+```ferlium
+pub type Option<T> = Some(T) | None;
+pub type Ordering = Less | Equal | Greater;
+```
+
+`Option<T>` represents the presence or absence of a value of type `T`.
+`Ordering` represents the result of a comparison.
+Both are type aliases. Their tags can also appear in other structural sum types.
+
 ### Inference with sum types
 
 Inference works with sum types as well.

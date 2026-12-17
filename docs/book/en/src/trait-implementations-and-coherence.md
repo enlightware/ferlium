@@ -258,7 +258,7 @@ That first local input owns the impl.
 This restriction is called the orphan rule.
 More generally:
 
-- a local trait may be implemented freely
+- a local trait requires no local input type
 - a foreign trait requires a local named input type, with no bare type parameter before it
 
 For traits with several inputs, the order matters.
@@ -289,6 +289,11 @@ impl SizedSeq for int {
 ```
 
 The orphan rule gives each trait application a single module that may implement it, so modules that do not know each other never provide competing impls.
+
+## Structural types
+
+Ferlium currently disallows direct implementations on tuples, records, structural variants, and function types, even for local traits.
+This restriction also applies to aliases of these types, such as `Option<T>`.
 
 ## Sealed traits
 
