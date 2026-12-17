@@ -16,9 +16,10 @@ use crate::{
     format::FormatWith,
     hir::{
         CallArgument, ENodeArena, ENodeId, Elaborated, HirPhase, NodeArena, NodeId, NodeKind,
-        PlaceAccess, StaticCalleeMetadata, Unelaborated, WithPlace,
-        addressor_place_base_argument_index, elaborated_node_is_place_reference,
-        function::ArgConvention, node_is_place_reference, value::LiteralValue,
+        PendingAssignment, PlaceAccess, StaticCalleeMetadata, Unelaborated, WithPlace,
+        addressor_place_base_argument_index, assignment::destination_scopes,
+        elaborated_node_is_place_reference, function::ArgConvention, node_is_place_reference,
+        value::LiteralValue,
     },
     internal_compilation_error,
     module::{FunctionId, LocalDeclId, LocalDecls, id::Id},
@@ -128,6 +129,29 @@ struct Path {
     parts: Vec<PathPart>,
 }
 
+/// Where a place lives, as far as overlap with caller storage goes.
+enum Provenance {
+    /// Within a root: a local of the caller, or a binding that owns storage of its own.
+    Path(Path),
+    /// Storage that evaluating the node creates, which no caller path reaches.
+    Fresh,
+    /// Missing provenance, which overlaps every place.
+    Unknown,
+}
+
+impl Provenance {
+    /// The provenance of a part of this place: the same root, one part further.
+    fn extend(self, part: PathPart) -> Self {
+        match self {
+            Self::Path(mut path) => {
+                path.parts.push(part);
+                Self::Path(path)
+            }
+            other => other,
+        }
+    }
+}
+
 impl Path {
     fn from_local(id: LocalDeclId) -> Self {
         Self {
@@ -143,32 +167,34 @@ impl Path {
         }
     }
 
-    /// Builds a caller-storage path when `node_id` is rooted in an existing local.
-    ///
-    /// Plain values (including structural projections of fresh temporaries) have no caller path.
-    /// A borrowed result or alias with missing provenance instead has an unknown root, which must
-    /// overlap every caller path. These queries also run before mutability/type checking finishes.
+    /// The caller-storage path of the place that `node_id` gives: its path if it has one, an
+    /// unknown root if its provenance is missing, which overlaps every caller path, and none if it
+    /// is fresh storage, which no caller path reaches (see [`Provenance`]). These queries also
+    /// run before mutability/type checking finishes.
     fn try_from_node(
         arena: &NodeArena,
         node_id: NodeId,
         context: &BorrowContext<'_>,
     ) -> Option<Self> {
+        match Self::provenance(arena, node_id, context) {
+            Provenance::Path(path) => Some(path),
+            Provenance::Unknown => Some(Self::unknown()),
+            Provenance::Fresh => None,
+        }
+    }
+
+    /// Where the place that `node_id` gives lives, in one traversal: through projections, the
+    /// base of a call that returns a place, the tails of blocks and the bindings of places.
+    fn provenance(arena: &NodeArena, node_id: NodeId, context: &BorrowContext<'_>) -> Provenance {
         let node = &arena[node_id];
         use NodeKind::*;
         match &node.kind {
-            Project(project) => {
-                let mut path = Self::try_from_node(arena, project.value, context)?;
-                path.parts
-                    .push(PathPart::Projection(project.index.as_index()));
-                Some(path)
-            }
-            FieldAccess(field_access) => {
-                let mut path = Self::try_from_node(arena, field_access.value, context)?;
-                // Unresolved field evidence may select an arbitrary projection subscript.
-                // Concrete structural fields use `Project` and retain field disjointness.
-                path.parts.push(PathPart::OpaqueProjection);
-                Some(path)
-            }
+            Project(project) => Self::provenance(arena, project.value, context)
+                .extend(PathPart::Projection(project.index.as_index())),
+            // Unresolved field evidence may select an arbitrary projection subscript. Concrete
+            // structural fields use `Project` and retain field disjointness.
+            FieldAccess(field_access) => Self::provenance(arena, field_access.value, context)
+                .extend(PathPart::OpaqueProjection),
             StaticApply(app) if app.ty.result_convention.returns_borrow() => {
                 Self::from_addressor_place_arguments(
                     arena,
@@ -193,21 +219,30 @@ impl Path {
                 let tail = block
                     .tail_node()
                     .expect("place block should have a tail expression");
-                Self::try_from_node(arena, tail, context)
+                Self::provenance(arena, tail, context)
             }
             // The value of a scoped place binding is its body, in which the binding is an alias.
-            WithPlace(node) => Self::try_from_node(
+            WithPlace(node) => Self::provenance(
                 arena,
                 node.body,
                 &context.with_alias(node.binding, node.place),
             ),
             LoadLocal(node) => match context.aliases.get(node.id) {
-                Some(source) => {
-                    Some(Self::try_from_node(arena, source, context).unwrap_or_else(Self::unknown))
-                }
-                None => Some(Self::from_local(node.id)),
+                Some(source) => match Self::provenance(arena, source, context) {
+                    // A binding of storage that its source creates, such as what an accessor
+                    // gives of a temporary receiver, owns that storage, as lowering stores it in
+                    // a local: it is a root of its own, which other uses of the binding overlap.
+                    Provenance::Fresh => Provenance::Path(Self::from_local(node.id)),
+                    provenance => provenance,
+                },
+                None => Provenance::Path(Self::from_local(node.id)),
             },
-            _ => None,
+            // Storage still to be initialized supplies no provenance.
+            Uninit => Provenance::Unknown,
+            // A place of a form that this traversal does not follow has missing provenance; any
+            // other node is a value, which is fresh storage.
+            _ if node_is_place_reference(arena, node_id) => Provenance::Unknown,
+            _ => Provenance::Fresh,
         }
     }
 
@@ -216,25 +251,18 @@ impl Path {
         arguments: &[CallArgument],
         context: &BorrowContext<'_>,
         disjoint_indices: bool,
-    ) -> Option<Self> {
+    ) -> Provenance {
         let Some(base_index) = addressor_place_base_argument_index(arena, arguments) else {
             // A yielded accessor need not have a receiver. Without caller provenance its
             // returned storage cannot establish disjointness.
-            return Some(Self::unknown());
+            return Provenance::Unknown;
         };
-        let base = arguments[base_index].value;
-        let mut path = match Self::try_from_node(arena, base, context) {
-            Some(path) => path,
-            None if node_is_place_reference(arena, base) => Self::unknown(),
-            // A value result is fresh storage, not a caller alias.
-            None => return None,
+        let part = match arguments.get(base_index + 1) {
+            Some(index) if disjoint_indices => Self::index_part(arena, index.value),
+            _ => PathPart::OpaqueProjection,
         };
-        if disjoint_indices && let Some(index) = arguments.get(base_index + 1) {
-            path.parts.push(Self::index_part(arena, index.value));
-        } else {
-            path.parts.push(PathPart::OpaqueProjection);
-        }
-        Some(path)
+        // What it gives of fresh storage is fresh storage, not a caller alias.
+        Self::provenance(arena, arguments[base_index].value, context).extend(part)
     }
 
     /// A subscript index is static only when it is a non-negative integer literal. Any other
@@ -269,85 +297,138 @@ pub(crate) fn call_arguments(kind: &NodeKind) -> Option<&[CallArgument]> {
 /// call-lifetime planning the local write footprint that ordinary effect types intentionally do
 /// not carry. Keep this query on unelaborated HIR: both type inference and final HIR elaboration
 /// need to make the same semantic snapshot decision from the original argument expressions.
+///
+/// It is [`node_writes_path`] over every node, each in the context that [`any_scoped_child`]
+/// gives it; a walk that also follows evaluation order reuses both.
 fn evaluation_may_write_path(
     arena: &NodeArena,
     node_id: NodeId,
     observed: &Path,
     context: &BorrowContext<'_>,
 ) -> bool {
-    let node = &arena[node_id];
-
-    // A later argument can open its own projection scope. Its binding is an alias just like
-    // bindings already active around the outer call, not an unrelated local write.
-    let binding = match &node.kind {
-        NodeKind::WithPlace(node) => Some((node.binding, node.place, node.body)),
-        NodeKind::WithYielded(node) => Some((node.binding, node.accessor, node.body)),
-        _ => None,
-    };
-    if let Some((binding, source, body)) = binding {
-        if evaluation_may_write_path(arena, source, observed, context) {
-            return true;
-        }
-        return evaluation_may_write_path(
-            arena,
-            body,
-            observed,
-            &context.with_alias(binding, source),
-        );
-    }
-
-    match &node.kind {
-        NodeKind::Assign(assign) => {
-            // Yielded calls are not directly usable places; WithYielded supplies the scoped
-            // binding handled above. Provenance analysis also understands their accessor source.
-            if node_is_place_reference(arena, assign.place) {
-                match Path::try_from_node(arena, assign.place, context) {
-                    Some(written) if do_paths_overlap(&written, observed) => return true,
-                    // A place-shaped destination without a caller-storage path is rooted in a
-                    // temporary and cannot alias `observed`.
-                    Some(_) | None => {}
-                }
-            }
-        }
-        NodeKind::StoreLocal(store) => {
-            if do_paths_overlap(&Path::from_local(store.id), observed) {
-                return true;
-            }
-        }
-        NodeKind::TakeLocalValue(take) => {
-            if do_paths_overlap(&Path::from_local(take.id), observed) {
-                return true;
-            }
-        }
-        NodeKind::DropClosureEnv(drop) if node_is_place_reference(arena, drop.target) => {
-            match Path::try_from_node(arena, drop.target, context) {
-                Some(written) if do_paths_overlap(&written, observed) => return true,
-                Some(_) | None => {}
-            }
-        }
-        NodeKind::DropSubscriptValue(drop) if node_is_place_reference(arena, drop.target) => {
-            match Path::try_from_node(arena, drop.target, context) {
-                Some(written) if do_paths_overlap(&written, observed) => return true,
-                Some(_) | None => {}
-            }
-        }
-        _ => {}
-    }
-
-    if call_arguments(&node.kind).is_some_and(|arguments| {
-        arguments.iter().any(|argument| {
-            argument.passing == ArgConvention::MutableRef
-                && Path::try_from_node(arena, argument.value, context)
-                    .is_some_and(|written| do_paths_overlap(&written, observed))
+    node_writes_path(arena, node_id, observed, context)
+        || any_scoped_child(arena, node_id, context, &mut |child, context| {
+            evaluation_may_write_path(arena, child, observed, context)
         })
-    }) {
-        return true;
-    }
+}
 
-    node.kind
-        .child_node_ids()
-        .into_iter()
-        .any(|child| evaluation_may_write_path(arena, child, observed, context))
+/// Whether `node_id` itself, not one of its children, writes a place overlapping `observed`: the
+/// one list of the forms that write.
+fn node_writes_path(
+    arena: &NodeArena,
+    node_id: NodeId,
+    observed: &Path,
+    context: &BorrowContext<'_>,
+) -> bool {
+    let overlaps = |written: Option<Path>| {
+        // A place-shaped target without a caller-storage path is rooted in a temporary and cannot
+        // alias `observed`.
+        written.is_some_and(|written| do_paths_overlap(&written, observed))
+    };
+    let kind = &arena[node_id].kind;
+    let writes = match kind {
+        // Yielded calls are not directly usable places; the `WithYielded` around them supplies the
+        // scoped binding. Provenance analysis also understands their accessor source.
+        NodeKind::Assign(assign) => {
+            node_is_place_reference(arena, assign.place)
+                && overlaps(Path::try_from_node(arena, assign.place, context))
+        }
+        NodeKind::StoreLocal(store) => overlaps(Some(Path::from_local(store.id))),
+        NodeKind::TakeLocalValue(take) => overlaps(Some(Path::from_local(take.id))),
+        NodeKind::DropClosureEnv(drop) => {
+            node_is_place_reference(arena, drop.target)
+                && overlaps(Path::try_from_node(arena, drop.target, context))
+        }
+        NodeKind::DropSubscriptValue(drop) => {
+            node_is_place_reference(arena, drop.target)
+                && overlaps(Path::try_from_node(arena, drop.target, context))
+        }
+        _ => false,
+    };
+    writes
+        || call_arguments(kind).is_some_and(|arguments| {
+            arguments.iter().any(|argument| {
+                argument.passing == ArgConvention::MutableRef
+                    && overlaps(Path::try_from_node(arena, argument.value, context))
+            })
+        })
+}
+
+/// Visits the children of `node_id` in evaluation order, each with the context of the bindings
+/// under which it is evaluated, until `visit` returns true; returns whether it did.
+///
+/// A `WithPlace` or `WithYielded` evaluates its body under its binding. A source assignment that
+/// inference has not lowered yet evaluates its destination, then, unless the destination
+/// diverges, its right-hand side, then its update, which writes through a binding that stands for
+/// the destination: lowering opens the update inside the scopes that the destination opens, so
+/// there the binding stands for the place that they give, under their bindings
+/// ([`destination_scopes`]). Within the destination, the inputs that lowering captures come
+/// before the right-hand side and its opening after it.
+fn any_scoped_child(
+    arena: &NodeArena,
+    node_id: NodeId,
+    context: &BorrowContext<'_>,
+    visit: &mut dyn FnMut(NodeId, &BorrowContext<'_>) -> bool,
+) -> bool {
+    match &arena[node_id].kind {
+        NodeKind::WithPlace(node) => {
+            visit(node.place, context)
+                || visit(node.body, &context.with_alias(node.binding, node.place))
+        }
+        NodeKind::WithYielded(node) => {
+            visit(node.accessor, context)
+                || visit(node.body, &context.with_alias(node.binding, node.accessor))
+        }
+        NodeKind::PendingAssignment(plan) => match plan.as_ref() {
+            PendingAssignment::Update {
+                destination,
+                rhs,
+                update,
+                ..
+            } => {
+                if visit(*destination, context) {
+                    return true;
+                }
+                // A destination that diverges never reaches the right-hand side.
+                if arena[*destination].ty == Type::never() {
+                    return false;
+                }
+                if visit(*rhs, context) {
+                    return true;
+                }
+                let Some((binding, body)) = update else {
+                    return false;
+                };
+                let (scopes, place) = destination_scopes(arena, *destination);
+                visit_under_scopes(&scopes, context, &mut |context| {
+                    visit(*body, &context.with_alias(*binding, place))
+                })
+            }
+            PendingAssignment::DivergingInputs { .. } => arena[node_id]
+                .kind
+                .child_node_ids()
+                .into_iter()
+                .any(|child| visit(child, context)),
+        },
+        kind => kind
+            .child_node_ids()
+            .into_iter()
+            .any(|child| visit(child, context)),
+    }
+}
+
+/// Calls `visit` with `context` under the bindings of `scopes`, outermost first.
+fn visit_under_scopes(
+    scopes: &[(LocalDeclId, NodeId)],
+    context: &BorrowContext<'_>,
+    visit: &mut dyn FnMut(&BorrowContext<'_>) -> bool,
+) -> bool {
+    match scopes.split_first() {
+        Some(((binding, source), rest)) => {
+            visit_under_scopes(rest, &context.with_alias(*binding, *source), visit)
+        }
+        None => visit(context),
+    }
 }
 
 /// Whether the binding of `node` is a snapshot of its place, taken where it opens.

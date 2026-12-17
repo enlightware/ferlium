@@ -21,6 +21,43 @@ use crate::{
     },
 };
 
+/// The bindings that an assignment's `destination` opens around the place that it writes,
+/// outermost first, each with the node that it stands for, and that place.
+///
+/// This is how lowering reads a destination: `AssignmentLowering::prepare` keeps the setup of a
+/// block before the assignment and goes on with its tail, an argument whose mode is not known yet
+/// binds what its chain gives, and `AssignmentLowering::open` puts the update inside the scopes
+/// that remain. A walk that must agree with lowering on what the update writes, without lowering
+/// first, binds these in the same order.
+pub(crate) fn destination_scopes(
+    arena: &NodeArena,
+    destination: NodeId,
+) -> (Vec<(LocalDeclId, NodeId)>, NodeId) {
+    let mut scopes = Vec::new();
+    let mut node = destination;
+    loop {
+        match &arena[node].kind {
+            NodeKind::WithPlace(with) => scopes.push((with.binding, with.place)),
+            NodeKind::WithYielded(with) => scopes.push((with.binding, with.accessor)),
+            NodeKind::PendingArgument(argument) => {
+                for opener in argument.openers(arena) {
+                    match &arena[opener].kind {
+                        NodeKind::WithPlace(with) => scopes.push((with.binding, with.place)),
+                        NodeKind::WithYielded(with) => scopes.push((with.binding, with.accessor)),
+                        _ => unreachable!("an opener binds a place"),
+                    }
+                }
+                scopes.push((argument.binding, argument.place));
+            }
+            _ => {}
+        }
+        match hir::tail_child(arena, node) {
+            Some(tail) => node = tail,
+            None => return (scopes, node),
+        }
+    }
+}
+
 /// Recursively expand pending assignments into ordinary HIR after argument passing is resolved.
 /// One is expanded before those within it, so that it reads its destination as `captured_inputs`
 /// does.

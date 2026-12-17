@@ -415,6 +415,113 @@ fn value_for_a_snapshot_follows_the_modes_of_the_callee() {
     }
 }
 
+/// An assignment in a later argument writes what an earlier argument reads, so the earlier one is a
+/// snapshot that needs `Value`, whether the assignment writes the whole place, a part of it, or
+/// sits in another assignment's value, and before type inference has lowered the assignment.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_assignment_in_a_later_argument_asks_value_for_the_snapshot() {
+    for (argument, result) in [
+        ("{ x = (x.0, (3, 0)); 0 }", (1, 3)),
+        ("{ x.1.0 = 3; 0 }", (1, 3)),
+        ("{ x.1.0 += 2; 0 }", (1, 3)),
+        ("{ let mut y = 0; y = { x.1.0 = 3; 4 }; y }", (5, 3)),
+    ] {
+        let source = format!(
+            "fn g(a, n: int) -> int {{ a.1.0 + n }}
+             pub fn f(x) -> int {{ g(x, {argument}) }}
+             let mut p = ([1], (1, 2));
+             (f(p), p.1.0)"
+        );
+        let mut session = TestSession::new();
+        let signature = signature(&mut session, &source, "f");
+        assert!(signature.contains("Value"), "{argument}: {signature}");
+        // `g` reads `x` as it was before the later argument wrote it.
+        let mut session = TestSession::new();
+        assert_val_eq!(
+            session.run(&source),
+            int_tuple!(result.0, result.1),
+            "{argument}"
+        );
+    }
+}
+
+/// An assignment in a later argument writes only its destination, read as lowering reads it, so an
+/// earlier argument that it does not reach needs no snapshot and no `Value`: through a member that
+/// yields, of a temporary receiver or a part of one, through a subscript whose argument modes are
+/// known late,
+/// through a destination that a block sets up, and when the destination diverges before the
+/// right-hand side writes.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_assignment_in_a_later_argument_asks_no_value_elsewhere() {
+    let cell = "subscript cell(v: &mut int) -> int { mut { let mut n = v; yield n; v = n } }";
+    let late = "subscript late(v: &mut int, w: int) -> int { mut { v } }";
+    let temporary = "subscript logged(v: int, log: &mut int) -> int {
+                         mut { let mut n = v; yield n; log = n }
+                     }
+                     fn mk() -> int { 1 }
+                     fn pair() -> (int, int) { (1, 2) }";
+    let setup = "subscript setup(v: &mut int, w: bool, u: &mut int) -> int {
+                     mut { let mut n = v; yield n; v = n }
+                 }
+                 subscript view(v: &mut int) -> int { mut { return v } }";
+    for (subscripts, body, result) in [
+        (cell, "let mut z = y.0; g(x, { z->[cell] = 3; 0 })", 0),
+        (cell, "let mut z = y; g(x, { z.0->[cell] = 3; 0 })", 0),
+        (cell, "let mut z = y.0; g(x, { z->[cell] += 1; 0 })", 0),
+        (
+            late,
+            "let mut z = 0;
+             let w = (1, 2);
+             let c = if true { late } else { late };
+             g(x, { z->[c](w.0) = 3; 0 })",
+            0,
+        ),
+        (
+            setup,
+            "let mut z = 0; let mut w = 1; g(x, { z->[setup](not true, w->[view]) = 3; 0 })",
+            0,
+        ),
+        (
+            temporary,
+            "let mut log = 0; g(x, { mk()->[logged](log) = 3; log })",
+            3,
+        ),
+        (
+            temporary,
+            "let mut log = 0; g(x, { mk()->[logged](log) += 2; log })",
+            3,
+        ),
+        (
+            temporary,
+            "let mut log = 0; let c = logged; g(x, { pair().0->[c](log) = 3; log })",
+            3,
+        ),
+        (
+            "",
+            "let mut a = [1];
+             g(x, if y.1 == 0 { a[{ return 3 }] = { x.1 = true; 0 } } else { 9 })",
+            9,
+        ),
+    ] {
+        let source = format!(
+            "{subscripts}
+             fn g(a, n: int) -> int {{ n }}
+             pub fn f(x, y: (int, int)) -> int {{ {body} }}
+             let mut x = ([1], false);
+             f(x, (2, 3))"
+        );
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        let signature = signature(&mut session, &source, "f");
+        assert!(!signature.contains("Value"), "{body}: {signature}");
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        assert_val_eq!(session.run(&source), int(result), "{body}");
+    }
+}
+
 /// A mode that is known late decides `Value` beyond the arguments of its own call: for a call
 /// around it, whose earlier argument it may write, and for a local that reads its argument.
 #[test]
