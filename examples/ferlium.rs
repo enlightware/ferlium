@@ -154,6 +154,26 @@ extern "C" fn console_print(message: &FerliumString) {
     println!("{}", message.as_ref());
 }
 
+fn cli_session(allow_experimental: bool, optimization: MirOptimization) -> CompilerSession {
+    let mut session = CompilerSession::new();
+    session.set_allow_experimental(allow_experimental);
+    session.set_mir_optimization(optimization);
+    session.register_module(
+        Path::single_str("console"),
+        repl::console_module(session.modules().next_id(), console_print),
+    );
+    session
+}
+
+fn cli_uses() -> Uses {
+    let mut uses = Uses::new_with_std();
+    uses.wildcards.push(UseData::new(
+        Path::single_str("console"),
+        Location::new_synthesized(),
+    ));
+    uses
+}
+
 #[derive(Clone, Copy)]
 struct InspectionOptions {
     module: bool,
@@ -183,14 +203,7 @@ fn process_input(
         |(module, _, _)| module.own_symbols().map(|(sym, _)| sym).collect(),
     );
 
-    let mut uses = Uses::new_with_std();
-    if is_repl {
-        uses.wildcards.push(UseData::new(
-            Path::single_str("console"),
-            Location::new_synthesized(),
-        ));
-    }
-    let uses = repl::submission_uses(session, &local_symbols, fill_use_until, uses);
+    let uses = repl::submission_uses(session, &local_symbols, fill_use_until, cli_uses());
 
     // Compile the input to a module and an expression (if any)
     let path = Path::single_str(name);
@@ -335,9 +348,8 @@ fn annotated_source(input: &str, annotations: &[AnnotationData]) -> String {
     output
 }
 
-fn print_pipe_annotations(input: &str, allow_experimental: bool) -> i32 {
-    let mut compiler = IdeCompiler::new();
-    compiler.set_allow_experimental(allow_experimental);
+fn print_pipe_annotations(input: &str, session: CompilerSession) -> i32 {
+    let mut compiler = IdeCompiler::new_with_session_and_uses(session, cli_uses());
     if let Some(errors) = compiler.compile(input) {
         for error in errors {
             eprintln!("{error}");
@@ -368,14 +380,10 @@ fn process_pipe_input(
         return 1;
     }
 
+    let mut session = cli_session(allow_experimental, optimization);
     if print_annotations {
-        return print_pipe_annotations(&input, allow_experimental);
+        return print_pipe_annotations(&input, session);
     }
-
-    // Initialize ferlium contexts
-    let mut session = CompilerSession::new();
-    session.set_allow_experimental(allow_experimental);
-    session.set_mir_optimization(optimization);
 
     // Process the input
     process_input(
@@ -606,13 +614,7 @@ fn run_interactive_repl(
     env_logger::init();
 
     // ferlium emission and evaluation contexts
-    let mut session = CompilerSession::new();
-    session.set_allow_experimental(allow_experimental);
-    session.set_mir_optimization(optimization);
-    session.register_module(
-        Path::single_str("console"),
-        repl::console_module(session.modules().next_id(), console_print),
-    );
+    let mut session = cli_session(allow_experimental, optimization);
     // Last module that compiled successfully, start with the std module.
     let mut last_module = ModuleId::from_index(0);
     let mut last_expr = None;
@@ -814,14 +816,7 @@ fn run_interactive_repl(
                             }
                         }
                         "reset" => {
-                            let optimization = session.mir_optimization();
-                            session = CompilerSession::new();
-                            session.set_allow_experimental(allow_experimental);
-                            session.set_mir_optimization(optimization);
-                            session.register_module(
-                                Path::single_str("console"),
-                                repl::console_module(session.modules().next_id(), console_print),
-                            );
+                            session = cli_session(allow_experimental, session.mir_optimization());
                             last_module = ModuleId::from_index(0);
                             last_expr = None;
                             counter = 0;

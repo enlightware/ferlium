@@ -67,7 +67,7 @@ The same `CompilerSession` API is what powers the [Playground](https://enlightwa
 ## Getting started
 
 * **Online playground:** <https://enlightware.github.io/ferlium/playground/>
-* **REPL:** `cargo run --example ferlium` (use `print(string)` in REPL to print to console).
+* **REPL:** `cargo run --example ferlium`. Use `print(string)` to write to the console in the REPL or in piped scripts.
   Pass `--allow-experimental` to the example REPL or pipe mode to try safe, [experimental language features](docs/book/en/src/experimental.md).
 * **Book:** <https://enlightware.github.io/ferlium/book/>
 * **Chat:** [ferlium.zulipchat.com](https://ferlium.zulipchat.com)

@@ -13,6 +13,7 @@ You can interact with Ferlium in three common ways:
 This chapter focuses on what to type once you are able to run Ferlium code using one of these methods.
 
 When Ferlium is embedded in a host, this host can provide functions beyond the standard library.
+For example, the REPL and piped scripts provide `print` to display text.
 
 ## Your first expression
 

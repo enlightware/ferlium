@@ -179,7 +179,7 @@ pub fn console_module(module_id: ModuleId, print: extern "C" fn(&FerliumString))
         ustr("print"),
         NativeFnR::new(print).description(
             ["message"],
-            "Prints `message` to the REPL console.",
+            "Prints `message` to the console.",
             effect_write(),
         ),
     );
