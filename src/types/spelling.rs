@@ -61,7 +61,15 @@ fn candidate_names(env: &TypingEnv<'_>) -> impl Iterator<Item = Ustr> {
 }
 
 /// Unlike inference, a speculative lookup must not register module dependencies.
-fn callable_definition(env: &TypingEnv<'_>, name: Ustr, arity: usize) -> Option<Location> {
+pub(super) fn callable_definition(
+    env: &TypingEnv<'_>,
+    name: Ustr,
+    arity: usize,
+) -> Option<Location> {
+    // Only suggest names that can be called without an r# prefix.
+    if !is_identifier(&name) || is_keyword(&name) {
+        return None;
+    }
     if let Some(local) = env
         .local_scope()
         .bindings()
@@ -123,8 +131,7 @@ pub(super) fn suggest_callable(
         }
         // Optimal string alignment counts an adjacent swap as one edit.
         let distance = osa_distance(&name, &candidate);
-        // Only suggest names that can be called without an r# prefix.
-        if distance > limit || !is_identifier(&candidate) || is_keyword(&candidate) {
+        if distance > limit {
             continue;
         }
         let Some(location) = callable_definition(env, candidate, arity) else {

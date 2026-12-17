@@ -24,9 +24,9 @@ use crate::{
         diagnostics::{CompilationWarning, NameKind},
         error::{
             ADTAccessType, CompilationErrorImpl, DuplicatedFieldContext, FieldAccessSite,
-            InternalCompilationError, InvalidFieldCallKind, InvalidLoopControlKind,
-            InvalidSubscriptDefinitionKind, InvalidSubscriptUseKind, InvalidYieldKind,
-            LoopControlKind, SubscriptDefinitionSubject, UnsafeFeature,
+            FunctionCallSuggestion, InternalCompilationError, InvalidFieldCallKind,
+            InvalidLoopControlKind, InvalidSubscriptDefinitionKind, InvalidSubscriptUseKind,
+            InvalidYieldKind, LoopControlKind, SubscriptDefinitionSubject, UnsafeFeature,
             UnsupportedSubscriptFeatureKind, WhatIsNotAProductType, WhichProductTypeIsNot,
         },
         lints::{PatternNames, check_name, report_needless_returns_in_tail},
@@ -198,6 +198,7 @@ pub(super) struct IndexAccess {
 /// inferring the access chain or later when solving projection constraints.
 #[derive(Debug, Clone)]
 pub(super) struct FieldCall {
+    suggestion: Option<FunctionCallSuggestion>,
     name: UstrSpan,
     callee_span: Location,
     call_span: Location,
@@ -223,7 +224,13 @@ impl FieldCall {
                 b_span: span,
                 a_type: Variant,
                 ..
-            } => (at(span)?, InvalidFieldCallKind::Variant(None)),
+            } => {
+                let call = at(span)?;
+                (
+                    call,
+                    InvalidFieldCallKind::Variant(None, call.suggestion.clone()),
+                )
+            }
             InvalidRecordField {
                 record_ty,
                 site: FieldAccessSite::Access { field_span, .. },
@@ -234,17 +241,21 @@ impl FieldCall {
                 site: FieldAccessSite::Access { field_span, .. },
                 ..
             } => {
+                let call = at(field_span)?;
                 let receiver = if record_ty.data().is_variant() {
-                    InvalidFieldCallKind::Variant(Some(*record_ty))
+                    InvalidFieldCallKind::Variant(Some(*record_ty), call.suggestion.clone())
                 } else {
-                    InvalidFieldCallKind::MissingField(*record_ty)
+                    InvalidFieldCallKind::MissingField(*record_ty, call.suggestion.clone())
                 };
-                (at(field_span)?, receiver)
+                (call, receiver)
             }
             PrivateReprAccess {
                 type_def,
                 access_span,
-            } if *type_def == array_type_def() => (at(access_span)?, InvalidFieldCallKind::Array),
+            } if *type_def == array_type_def() => {
+                let call = at(access_span)?;
+                (call, InvalidFieldCallKind::Array(call.suggestion.clone()))
+            }
             // Only a failed relation between the callee and its call diagnoses
             // the field itself. A function can also have the wrong signature.
             TypeMismatch {
@@ -7496,7 +7507,18 @@ impl TypeInference {
         let func_node_id = if Self::is_access_chain_expr(&env.ast_arena[func].kind) {
             let plan = self.access_chain_plan_for_expr(env, func);
             if let ExprKind::FieldAccess(data) = &env.ast_arena[func].kind {
+                // Resolve while the lexical scope is available. Projection solving may fail later.
+                let suggestion = spelling::callable_definition(env, data.name.0, args.len() + 1)
+                    .map(|definition| FunctionCallSuggestion {
+                        definition,
+                        // A piped argument precedes the receiver in the source.
+                        arguments: once(data.expr)
+                            .chain(args.iter().copied())
+                            .map(|arg| env.ast_arena[arg].span)
+                            .collect(),
+                    });
                 self.field_calls.push(FieldCall {
+                    suggestion,
                     name: data.name,
                     callee_span: func_span,
                     call_span: expr_span,

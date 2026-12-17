@@ -8,7 +8,7 @@ use crate::{
     CompilationError, Location, SubOrSameType,
     compiler::error::{
         CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT,
-        FieldAccessSite, INVALID_FORMAT_BRACES, ImportKind, InfiniteTypeKind,
+        FieldAccessSite, INVALID_FORMAT_BRACES, ImportKind, InfiniteTypeKind, InvalidFieldCallKind,
         InvalidRecordFieldContext, InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT,
         MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT,
         UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
@@ -76,6 +76,14 @@ impl Diagnostic {
 
     fn with_help(mut self, help: &str) -> Self {
         self.help = Some(help.to_owned());
+        self
+    }
+
+    pub(super) fn with_callable_help(mut self, help: String, definition: Location) -> Self {
+        if !definition.is_synthesized() {
+            self = self.context(definition, "Defined here");
+        }
+        self.help = Some(help);
         self
     }
 
@@ -444,7 +452,30 @@ impl CompilationError {
             }
             UnboundIndexElement { span } => error(span, UNBOUND_INDEX_ELEMENT.to_owned()),
             InvalidIndexReceiver { ty, span } => error(span, invalid_index_message(ty)),
-            InvalidFieldCall { field, span, kind } => error(span, kind.message(*field)),
+            InvalidFieldCall { field, span, kind } => {
+                let report = error(span, kind.message(*field));
+                match kind {
+                    InvalidFieldCallKind::Array(Some(call))
+                    | InvalidFieldCallKind::MissingField(_, Some(call))
+                    | InvalidFieldCallKind::Variant(_, Some(call)) => {
+                        let args = call.arguments.iter().map(snippet).map(|arg| {
+                            if arg.contains(['\n', '\r']) { "…".to_owned() } else { arg }
+                        }).join(", ");
+                        report.with_callable_help(
+                            format!("The function `{field}` is called as `{field}({args})`"),
+                            call.definition,
+                        )
+                    }
+                    InvalidFieldCallKind::Variant(_, None) => {
+                        report.with_help("Use `match` to inspect the variant")
+                    }
+                    InvalidFieldCallKind::Array(None)
+                    | InvalidFieldCallKind::MissingField(_, None) => {
+                        report.with_help("To call a function, use `f(x, …)`")
+                    }
+                    InvalidFieldCallKind::NotFunction(_) => report,
+                }
+            }
             InvalidRecordField {
                 field,
                 record_ty,

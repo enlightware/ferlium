@@ -463,28 +463,34 @@ pub enum MissingRequirement {
     Description(String),
 }
 
+/// Source sites for a possible free function call with the receiver as its first argument.
+#[derive(Debug, Clone)]
+pub struct FunctionCallSuggestion {
+    pub definition: Location,
+    pub arguments: Vec<Location>,
+}
+
 #[derive(Debug, Clone)]
 pub enum InvalidFieldCallKind<T> {
     /// Conflicting variant and field constraints can leave the type unsolved.
-    Variant(Option<T>),
-    Array,
-    MissingField(T),
+    Variant(Option<T>, Option<FunctionCallSuggestion>),
+    Array(Option<FunctionCallSuggestion>),
+    MissingField(T, Option<FunctionCallSuggestion>),
     NotFunction(T),
 }
 
 impl InvalidFieldCallKind<String> {
     pub fn message(&self, field: Ustr) -> String {
         let field = escape_identifier(&field);
-        let hint = "To call a function, use `f(x, …)`";
         match self {
-            Self::Variant(ty) => {
+            Self::Variant(ty, _) => {
                 let subject = ty
                     .as_ref()
                     .map_or_else(|| "This variant".to_string(), |ty| format!("Type `{ty}`"));
-                format!("{subject} has no field `{field}`. Use `match` to inspect the variant")
+                format!("{subject} has no field `{field}`")
             }
-            Self::Array => format!("Arrays have no public field `{field}`. {hint}"),
-            Self::MissingField(ty) => format!("Type `{ty}` has no field `{field}`. {hint}"),
+            Self::Array(_) => format!("Arrays have no public field `{field}`"),
+            Self::MissingField(ty, _) => format!("Type `{ty}` has no field `{field}`"),
             Self::NotFunction(ty) => {
                 format!("Field `{field}` is not a function. Its type is `{ty}`")
             }
@@ -2430,12 +2436,12 @@ impl CompilationError {
             InvalidFieldCall { field, span, kind } => {
                 let show = |ty: Type| ty.format_with(&display).to_string();
                 let kind = match kind {
-                    InvalidFieldCallKind::Variant(ty) => {
-                        InvalidFieldCallKind::Variant(ty.map(show))
+                    InvalidFieldCallKind::Variant(ty, call) => {
+                        InvalidFieldCallKind::Variant(ty.map(show), call)
                     }
-                    InvalidFieldCallKind::Array => InvalidFieldCallKind::Array,
-                    InvalidFieldCallKind::MissingField(ty) => {
-                        InvalidFieldCallKind::MissingField(show(ty))
+                    InvalidFieldCallKind::Array(call) => InvalidFieldCallKind::Array(call),
+                    InvalidFieldCallKind::MissingField(ty, call) => {
+                        InvalidFieldCallKind::MissingField(show(ty), call)
                     }
                     InvalidFieldCallKind::NotFunction(ty) => {
                         InvalidFieldCallKind::NotFunction(show(ty))

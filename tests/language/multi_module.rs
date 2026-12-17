@@ -1666,6 +1666,83 @@ fn capitalization_suggests_only_a_unique_closest_callable() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn missing_field_calls_suggest_visible_functions_with_matching_arity() {
+    let mut session = CompilerSession::new();
+    for module in ["base", "other"] {
+        session
+            .compile(
+                "pub fn join3(x, y, z) { x }",
+                module,
+                Path::single_str(module),
+            )
+            .unwrap();
+    }
+    for (source, expected) in [
+        ("let xs = [1]; xs.len()", Some("len(xs)")),
+        (
+            "use base::join3; let é = [1]; é.join3(2, 3)",
+            Some("join3(é, 2, 3)"),
+        ),
+        (
+            "use base::join3; let xs = [1]; 2 |> xs.join3(3)",
+            Some("join3(xs, 2, 3)"),
+        ),
+        ("fn f(x) { x } [1].f()", Some("f([1])")),
+        ("fn foo(o) { o } Some(1).foo()", Some("foo(Some(1))")),
+        (
+            "fn foo(o) { o } fn g(x: Option<int>) { x.foo() }",
+            Some("foo(x)"),
+        ),
+        (
+            "let xs = [1]; xs.map(|x| {\n  x + 1\n})",
+            Some("map(xs, …)"),
+        ),
+        ("let x: int = 5; x.len()", Some("len(x)")),
+        (
+            r#"let f: (string) -> string = |x| x; "a".f()"#,
+            Some(r#"f("a")"#),
+        ),
+        ("[1].len(2)", None),
+        ("[1].lne()", None),
+        ("let len = true; [1].len()", None),
+        ("fn len(x, y) { x } [1].len()", None),
+        ("use base::*; use other::*; [1].join3(2, 3)", None),
+        ("fn r#match(x) { x } [1].r#match()", None),
+    ] {
+        let error = session
+            .compile(source, "client", Path::single_str("client"))
+            .unwrap_err();
+        let reports = error.diagnostics(session.source_table());
+        let [report] = reports.as_slice() else {
+            panic!("{source}: {reports:?}")
+        };
+        let help = expected.map_or_else(
+            || "To call a function, use `f(x, …)`".to_owned(),
+            |call| {
+                let name = call.split_once('(').unwrap().0;
+                format!("The function `{name}` is called as `{call}`")
+            },
+        );
+        assert_eq!(report.help.as_ref(), Some(&help), "{source}: {report:?}");
+        if let Some(call) = expected {
+            let [_, definition] = report.labels() else {
+                panic!("{source}: {report:?}")
+            };
+            assert!(!definition.primary);
+            let location = definition.location;
+            let text = session
+                .source_table()
+                .get_source_text(location.source_id())
+                .unwrap();
+            assert_eq!(&text[location.as_range()], call.split_once('(').unwrap().0);
+        } else {
+            assert_eq!(report.labels().len(), 1, "{source}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn denied_lints_accompany_the_original_type_error() {
     let source = "fn double(x) { x } let é = 3; dubble(é) + 1";
     for level in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {

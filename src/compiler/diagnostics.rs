@@ -84,10 +84,7 @@ impl CompilationWarning {
             ..
         } = self
         {
-            if !definition.is_synthesized() {
-                report = report.context(definition, "Defined here");
-            }
-            report.help = Some(format!("Did you mean `{candidate}`?"));
+            report = report.with_callable_help(format!("Did you mean `{candidate}`?"), definition);
         }
         report
     }
