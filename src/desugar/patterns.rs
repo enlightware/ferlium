@@ -190,14 +190,15 @@ fn resolve_struct_pattern_type(
             }
             Ok(type_def)
         }
-        Some((_, TypeDefLookupResult::Enum(_, tag))) => {
-            Err(internal_compilation_error!(Unsupported {
-                span: path_span,
-                reason: format!(
-                    "destructuring enum variants like `{tag}` in let bindings is not supported yet"
-                ),
-            }))
-        }
+        Some((
+            _,
+            TypeDefLookupResult::Enum(_, tag) | TypeDefLookupResult::VariantAlias(_, _, tag),
+        )) => Err(internal_compilation_error!(Unsupported {
+            span: path_span,
+            reason: format!(
+                "destructuring variants like `{tag}` in let bindings is not supported yet"
+            ),
+        })),
         None => Err(internal_compilation_error!(TypeNotFound(path_span))),
     }
 }
@@ -219,7 +220,7 @@ fn tuple_pattern_type_constraint(
             let tuple_tys = payload_data.as_tuple().ok_or_else(|| {
                 internal_compilation_error!(IsNotCorrectProductType {
                     which: WhichProductTypeIsNot::Tuple,
-                    type_def,
+                    type_def: TypeDefLookupResult::Struct(type_def),
                     what: WhatIsNotAProductType::Struct,
                     instantiation_span: path_span,
                 })
@@ -251,7 +252,7 @@ fn validate_record_struct_pattern(
     let layout = shape_data.as_record().ok_or_else(|| {
         internal_compilation_error!(IsNotCorrectProductType {
             which: WhichProductTypeIsNot::Record,
-            type_def,
+            type_def: TypeDefLookupResult::Struct(type_def),
             what: WhatIsNotAProductType::Struct,
             instantiation_span: pattern_span,
         })
@@ -264,7 +265,7 @@ fn validate_record_struct_pattern(
                 .is_err()
             {
                 return Err(internal_compilation_error!(InvalidStructField {
-                    type_def,
+                    type_def: TypeDefLookupResult::Struct(type_def),
                     field_name: field.name.0,
                     field_span: field.name.1,
                     instantiation_span: pattern_span,
@@ -281,13 +282,13 @@ fn validate_record_struct_pattern(
         let field_name = field.name.0;
         if layout_field_name < field_name {
             return Err(internal_compilation_error!(MissingStructField {
-                type_def,
+                type_def: TypeDefLookupResult::Struct(type_def),
                 field_name: layout_field_name,
                 instantiation_span: pattern_span,
             }));
         } else if layout_field_name > field_name {
             return Err(internal_compilation_error!(InvalidStructField {
-                type_def,
+                type_def: TypeDefLookupResult::Struct(type_def),
                 field_name,
                 field_span: field.name.1,
                 instantiation_span: pattern_span,
@@ -297,7 +298,7 @@ fn validate_record_struct_pattern(
 
     if layout_size > fields_size {
         return Err(internal_compilation_error!(MissingStructField {
-            type_def,
+            type_def: TypeDefLookupResult::Struct(type_def),
             field_name: layout[fields_size].0,
             instantiation_span: pattern_span,
         }));
@@ -305,7 +306,7 @@ fn validate_record_struct_pattern(
     if layout_size < fields_size {
         let field = sorted_fields[layout_size];
         return Err(internal_compilation_error!(InvalidStructField {
-            type_def,
+            type_def: TypeDefLookupResult::Struct(type_def),
             field_name: field.name.0,
             field_span: field.name.1,
             instantiation_span: pattern_span,

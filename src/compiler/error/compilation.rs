@@ -18,7 +18,7 @@ use crate::{
     format::{FormatWith, escape_identifier},
     module::{
         GenericNames, GenericScope, ImplHeader, ModuleEnv, ModuleId, SubscriptMemberKind, TraitId,
-        TypeDefId, id::Id, path::Path,
+        TypeDefId, TypeDefLookupResult, id::Id, path::Path,
     },
     parser::location::{Location, SourceTable},
     types::{
@@ -1115,6 +1115,7 @@ pub trait Scope: Sized {
     type Type: Debug + Clone;
     type TypeVar: Debug + Clone;
     type TypeDefId: Debug + Clone;
+    type Constructor: Debug + Clone;
     type PubTypeConstraint: Debug + Clone;
     type TraitName: Debug + Clone;
     /// An output effect of a trait: its index among them, and its name once resolved.
@@ -1175,6 +1176,7 @@ impl Scope for Internal {
     type Type = Type;
     type TypeVar = TypeVar;
     type TypeDefId = TypeDefId;
+    type Constructor = TypeDefLookupResult;
     type PubTypeConstraint = PubTypeConstraint;
     type TraitName = TraitId;
     type OutputEffect = usize;
@@ -1191,6 +1193,7 @@ impl Scope for External {
     type Type = String;
     type TypeVar = String;
     type TypeDefId = (String, Location);
+    type Constructor = (String, Location);
     type PubTypeConstraint = String;
     type TraitName = String;
     type OutputEffect = Ustr;
@@ -1554,22 +1557,22 @@ pub enum CompilationErrorImpl<S: Scope> {
     },
     InvalidVariantConstructor {
         span: Location,
-        // The constructor path does not resolve to an enum variant.
+        // The path does not resolve to a variant constructor.
     },
     IsNotCorrectProductType {
         which: WhichProductTypeIsNot,
-        type_def: S::TypeDefId,
+        type_def: S::Constructor,
         what: WhatIsNotAProductType,
         instantiation_span: Location,
     },
     InvalidStructField {
-        type_def: S::TypeDefId,
+        type_def: S::Constructor,
         field_name: Ustr,
         field_span: Location,
         instantiation_span: Location,
     },
     MissingStructField {
-        type_def: S::TypeDefId,
+        type_def: S::Constructor,
         field_name: Ustr,
         instantiation_span: Location,
     },
@@ -2051,6 +2054,19 @@ fn type_def_origin_from_internal(
     (type_def.format_with(env).to_string(), span)
 }
 
+fn constructor_origin(
+    constructor: TypeDefLookupResult,
+    span: Location,
+    env: &ModuleEnv<'_>,
+) -> <External as Scope>::Constructor {
+    match constructor {
+        TypeDefLookupResult::Struct(id) | TypeDefLookupResult::Enum(id, _) => {
+            type_def_origin_from_internal(id, span, env)
+        }
+        TypeDefLookupResult::VariantAlias((name, at), _, _) => (name.to_string(), at),
+    }
+}
+
 pub type CompilationError = BoxedCompilationError<External>;
 
 impl FormatWith<SourceTable> for CompilationError {
@@ -2501,7 +2517,7 @@ impl CompilationError {
                 what,
                 instantiation_span,
             } => {
-                let type_def = type_def_origin_from_internal(type_def, instantiation_span, env);
+                let type_def = constructor_origin(type_def, instantiation_span, env);
                 compilation_error!(IsNotCorrectProductType {
                     which,
                     type_def,
@@ -2515,7 +2531,7 @@ impl CompilationError {
                 field_span,
                 instantiation_span,
             } => {
-                let type_def = type_def_origin_from_internal(type_def, instantiation_span, env);
+                let type_def = constructor_origin(type_def, instantiation_span, env);
                 compilation_error!(InvalidStructField {
                     type_def,
                     field_name,
@@ -2528,7 +2544,7 @@ impl CompilationError {
                 field_name,
                 instantiation_span,
             } => {
-                let type_def = type_def_origin_from_internal(type_def, instantiation_span, env);
+                let type_def = constructor_origin(type_def, instantiation_span, env);
                 compilation_error!(MissingStructField {
                     type_def,
                     field_name,

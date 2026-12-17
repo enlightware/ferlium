@@ -26,7 +26,8 @@ use crate::{
     types::effects::{EffType, no_effects},
     types::mutability::MutType,
     types::r#type::Type,
-    types::type_inference::expr::TypeInference,
+    types::type_inference::expr::{AnnotationTypeMapper, TypeInference},
+    types::type_like::TypeLike,
     types::type_scheme::PubTypeConstraint,
     types::typing_env::TypingEnv,
 };
@@ -289,30 +290,28 @@ impl TypeInference {
                         reject_reserved_name(tag, tag_span)?;
                         if path.is_qualified() {
                             let path_span = path.path.span().unwrap_or(pattern.span);
-                            match env.get_type_def(&path.path)? {
+                            let qualified_ty = match env.get_type_def(&path.path)? {
                                 Some(TypeDefLookupResult::Enum(type_def, resolved_tag)) => {
                                     debug_assert_eq!(tag, resolved_tag);
-                                    let named_ty =
-                                        if let Some(ty) = qualified_pattern_tys.get(&type_def) {
-                                            *ty
-                                        } else {
-                                            let ty = self.fresh_named_type_instance(type_def, env);
-                                            qualified_pattern_tys.insert(type_def, ty);
-                                            ty
-                                        };
-                                    self.add_sub_type_constraint(
-                                        condition_ty,
-                                        condition_span,
-                                        named_ty,
-                                        path_span,
-                                    );
+                                    *qualified_pattern_tys
+                                        .entry(type_def)
+                                        .or_insert_with(|| self.fresh_named_type_instance(type_def, env))
+                                }
+                                Some(TypeDefLookupResult::VariantAlias(_, shape, _)) => {
+                                    shape.map(&mut AnnotationTypeMapper::new(self, None))
                                 }
                                 Some(TypeDefLookupResult::Struct(_)) | None => {
                                     return Err(internal_compilation_error!(
                                         InvalidVariantConstructor { span: path_span }
                                     ));
                                 }
-                            }
+                            };
+                            self.add_sub_type_constraint(
+                                condition_ty,
+                                condition_span,
+                                qualified_ty,
+                                path_span,
+                            );
                         } else {
                             self.pattern_names.record(condition_ty, path.tag());
                         }

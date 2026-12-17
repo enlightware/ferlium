@@ -296,6 +296,10 @@ own, and so is each effect that a function type leaves unwritten; one that a typ
 stays one unknown. Mutable call arguments require the reverse compatibility check whenever the
 actual callee can write.
 
+A bare variant constructor requires its type to contain the tag. Qualifying the tag with a
+structural sum type alias gives the constructor the full expanded type, with fresh unknowns
+for its parameters. A qualified pattern constrains the matched value to that same type.
+
 Types are normalized before comparing structure: type variables through the unification table, and
 effect variables to what the effect solver holds them equal to. Effects made equal are then written
 alike, and a substituted type is a normalized one, so the two forms can be compared.

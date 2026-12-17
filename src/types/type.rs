@@ -1573,6 +1573,13 @@ impl Type {
         TypeKind::Variant(types).store()
     }
 
+    pub(crate) fn variant_payload(self, tag: Ustr) -> Option<Self> {
+        self.data()
+            .as_variant()?
+            .iter()
+            .find_map(|&(name, ty)| (name == tag).then_some(ty))
+    }
+
     pub fn tuple(elements: impl Into<Vec<Self>>) -> Self {
         let elements = elements.into();
         if elements.is_empty() {
@@ -2359,14 +2366,9 @@ impl TypeDef {
 
     pub fn payload_scheme(&self, tag: Option<Ustr>) -> TypeScheme<Type> {
         let ty = if let Some(tag) = tag {
-            *self
-                .shape
+            self.shape
                 .ty
-                .data()
-                .as_variant()
-                .unwrap()
-                .iter()
-                .find_map(|(name, ty)| if *name == tag { Some(ty) } else { None })
+                .variant_payload(tag)
                 .unwrap_or_else(|| panic!("Variant `{tag}` not found in `{}`", self.name))
         } else {
             self.shape.ty

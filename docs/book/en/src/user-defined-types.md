@@ -144,6 +144,10 @@ pub type Ordering = Less | Equal | Greater;
 `Ordering` represents the result of a comparison.
 Both are type aliases. Their tags can also appear in other structural sum types.
 
+You can qualify a tag with the alias name in a constructor or a `match` pattern.
+For example, `Ordering::Less` has type `Ordering`, while bare `Less` can belong to any sum type containing that tag.
+In `Option::Some(42)`, the payload determines the element type. For `Option::None`, the context supplies it.
+
 ### Inference with sum types
 
 Inference works with sum types as well.

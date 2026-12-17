@@ -53,7 +53,7 @@ use crate::{
         LocalFunctionId, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody, PendingLocalClone,
         PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex,
         ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMemberKind,
-        TraitId, TypeDefId, TypeDefLookupResult,
+        TraitId, TypeDefLookupResult,
         id::{Id, IdVec},
     },
     parser::location::Location,
@@ -1224,8 +1224,18 @@ impl TypeInference {
         type_def_lookup: TypeDefLookupResult,
         use_site: Location,
         module_env: &ModuleEnv<'_>,
-    ) -> (TypeDefId, Type, Type, Option<Ustr>) {
-        let (type_def, tag) = type_def_lookup.lookup_payload();
+    ) -> (Type, Type, Option<Ustr>) {
+        let (type_def, tag) = match type_def_lookup {
+            TypeDefLookupResult::Struct(id) => (id, None),
+            TypeDefLookupResult::Enum(id, tag) => (id, Some(tag)),
+            TypeDefLookupResult::VariantAlias(_, shape, tag) => {
+                // Instantiate the whole alias once so every occurrence of a parameter,
+                // including those in other alternatives, shares the payload's unknowns.
+                let ty = shape.map(&mut AnnotationTypeMapper::new(self, None));
+                let payload = ty.variant_payload(tag).expect("resolved alias variant");
+                return (payload, ty, Some(tag));
+            }
+        };
         let type_def_data = module_env.type_def(type_def);
         let (payload_ty, _inst_data, subst) = type_def_data
             .payload_scheme(tag)
@@ -1244,7 +1254,7 @@ impl TypeInference {
             .map(|effect| effect.instantiate(&subst.1))
             .collect();
         let named_ty = Type::named_with_effects(type_def, params, effect_params);
-        (type_def, payload_ty, named_ty, tag)
+        (payload_ty, named_ty, tag)
     }
 
     fn infer_abstract(
@@ -1785,10 +1795,10 @@ impl TypeInference {
                         no_effects(),
                     )
                 }
-                // Retrieve the struct constructor, if it exists
+                // Retrieve a unit constructor, if it exists
                 else if let Some(type_def) = env.get_type_def(path)? {
-                    // Retrieve the payload type and the tag, if it is an enum.
-                    let (type_def, payload_ty, ty, tag) =
+                    // Retrieve the payload type and the tag, if any.
+                    let (payload_ty, ty, tag) =
                         self.instantiate_type_def(type_def, expr_span, &env.module_env);
                     if payload_ty != Type::unit() {
                         return Err(internal_compilation_error!(IsNotCorrectProductType {
@@ -1996,7 +2006,7 @@ impl TypeInference {
                         );
                     }
                     PatternConstraintKind::NamedType(type_def) => {
-                        let (_type_def, _payload_ty, named_ty, _tag) = self.instantiate_type_def(
+                        let (_payload_ty, named_ty, _tag) = self.instantiate_type_def(
                             TypeDefLookupResult::Struct(*type_def),
                             data.span,
                             &env.module_env,
@@ -2325,7 +2335,7 @@ impl TypeInference {
                 // First check if the path is a known type definition.
                 if let Some(type_def) = env.get_type_def(&data.path)? {
                     // Then resolve the layout of the struct.
-                    let (type_def, payload_ty, ty, tag) =
+                    let (payload_ty, ty, tag) =
                         self.instantiate_type_def(type_def, expr_span, &env.module_env);
                     // Check that it is a record.
                     if !payload_ty.data().is_record() {
@@ -7804,8 +7814,8 @@ impl TypeInference {
                     (call.node, call.ty, call.mut_ty, call.effects)
                 }
             } else if let Some(type_def) = env.get_type_def(path)? {
-                // Retrieve the payload type and the tag, if it is an enum.
-                let (type_def, payload_ty, ty, tag) =
+                // Retrieve the payload type and the tag, if any.
+                let (payload_ty, ty, tag) =
                     self.instantiate_type_def(type_def, expr_span, &env.module_env);
                 // Compute the arity from the payload type.
                 let payload_tys = if payload_ty == Type::unit() {

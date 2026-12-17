@@ -1309,6 +1309,36 @@ fn no_infinite_recursion_on_circular_dep() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_aliases_respect_module_visibility() {
+    let mut session = TestSession::new();
+    compile_module(
+        &mut session,
+        "data",
+        "pub type Item<T> = Found(T) | Empty; type Hidden = Secret | Other;",
+    );
+    compile_module(
+        &mut session,
+        "client",
+        indoc! { r#"
+            use data::Item;
+            pub fn read(item) {
+                match item {
+                    data::Item::Found(x) => x,
+                    Item::Empty => 0,
+                }
+            }
+            pub fn result() { read(Item::Found(7)) }
+        "# },
+    );
+    assert_val_eq!(
+        session.run("client::result() + client::read(data::Item::Found(2))"),
+        int(9)
+    );
+    session.fail_compilation("data::Hidden::Secret");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn qualified_enum_patterns_resolve_direct_foreign_module_path() {
     let mut session = TestSession::new();
     compile_module(&mut session, "data", tree_module_src());
@@ -4456,4 +4486,48 @@ fn an_imported_subscript_is_accessed_by_its_name() {
         "# },
     );
     assert_val_eq!(session.run("b::run()"), int(3132));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_does_not_hide_explicit_enum_import() {
+    let mut session = TestSession::new();
+    compile_module(&mut session, "data", "pub enum Option { On, Off }");
+    assert_val_eq!(
+        session.run(indoc! { r#"
+            use data::Option;
+            let x: Option = Option::On;
+            match x { Option::On => 1, Option::Off => 0 }
+        "# }),
+        int(1)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_keeps_unrelated_module_constructors_visible() {
+    let mut session = TestSession::new();
+    compile_module(&mut session, "Shapes", "pub struct Point(int)");
+    assert_val_eq!(
+        session.run("type Shapes = Circle | Square; Shapes::Point(3).0"),
+        int(3)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_and_enum_from_wildcard_imports_are_ambiguous() {
+    let mut session = TestSession::new();
+    compile_module(&mut session, "data", "pub enum Option { On, Off }");
+    for src in [
+        "use data::*; let x: Option<int> = None; x",
+        "use data::*; Option::On",
+        "use data::*; Option::Some(1)",
+    ] {
+        let error = session.fail_compilation(src).into_inner();
+        assert!(
+            matches!(&error, CompilationErrorImpl::NameImportedMultipleTimes { name, .. } if *name == ustr("Option")),
+            "{src}: {error:?}"
+        );
+    }
 }

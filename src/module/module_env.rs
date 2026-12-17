@@ -34,19 +34,12 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum TypeDefLookupResult {
     Enum(TypeDefId, Ustr),
     Struct(TypeDefId),
-}
-impl TypeDefLookupResult {
-    pub fn lookup_payload(&self) -> (TypeDefId, Option<Ustr>) {
-        use TypeDefLookupResult::*;
-        match self {
-            Enum(type_def, tag) => (*type_def, Some(*tag)),
-            Struct(type_def) => (*type_def, None),
-        }
-    }
+    /// The written alias, its expanded type before instantiation, and the selected tag.
+    VariantAlias(UstrSpan, Type, Ustr),
 }
 
 fn unavailable_type_def<T>(id: TypeDefId) -> T {
@@ -845,32 +838,31 @@ impl<'m> ModuleEnv<'m> {
             .is_some_and(|module| module.is_unsafe_item(name))
     }
 
-    /// What the path of a written type names here, with the module that gives it if it is another
-    /// one. A name of this module comes first, then an alias, a named type and a native one.
+    /// Look up all kinds of type together so an explicit import takes precedence
+    /// over a wildcard import even when one names an alias and the other an enum.
     pub(crate) fn type_item<'a>(
         &'a self,
         path: &'a ast::Path,
     ) -> Result<Option<(Option<ModuleId>, TypeItem<'a>)>, InternalCompilationError> {
-        if let [(name, _)] = &path.segments[..] {
-            let current = self.current;
-            if let Some(entry) = current.get_type_alias(*name) {
-                return Ok(Some((None, TypeItem::Alias(entry))));
+        self.type_item_for_segments(&path.segments)
+    }
+
+    fn type_item_for_segments<'a>(
+        &'a self,
+        segments: &'a [UstrSpan],
+    ) -> Result<Option<(Option<ModuleId>, TypeItem<'a>)>, InternalCompilationError> {
+        self.get_module_member(segments, &|name, module| {
+            let name = ustr(name);
+            if let Some(entry) = module.get_type_alias(name) {
+                return Some(TypeItem::Alias(entry));
             }
-            if let Some(type_def) = current.get_type_def_id(*name) {
-                return Ok(Some((None, TypeItem::TypeDef(type_def))));
+            if let Some(id) = module.get_type_def_id(name) {
+                return Some(TypeItem::TypeDef(id));
             }
-            if let Some(bare) = current.get_bare_native_type_alias(*name) {
-                return Ok(Some((None, TypeItem::BareNative(bare))));
-            }
-        }
-        if let Some((module_id, entry)) = self.type_alias_with_module(path)? {
-            return Ok(Some((module_id, TypeItem::Alias(entry))));
-        }
-        if let Some((module_id, type_def)) = self.type_def_with_module(path)? {
-            return Ok(Some((module_id, TypeItem::TypeDef(type_def))));
-        }
-        let bare = self.bare_native_type_alias_with_module(path)?;
-        Ok(bare.map(|(module_id, bare)| (module_id, TypeItem::BareNative(bare))))
+            module
+                .get_bare_native_type_alias(name)
+                .map(TypeItem::BareNative)
+        })
     }
 
     /// Whether the unqualified `name` names a type here.
@@ -1091,30 +1083,34 @@ impl<'m> ModuleEnv<'m> {
         &self,
         path: &ast::Path,
     ) -> Result<Option<(Option<ModuleId>, TypeDefLookupResult)>, InternalCompilationError> {
-        // First search for a matching enum
+        // Resolve the qualifier exactly as in a type annotation, including local shadowing.
         let segments = &path.segments;
         let len = segments.len();
+        let mut unmatched_alias = None;
         if len >= 2 {
-            let enum_segments = &segments[0..len - 1];
-            let variant_name = segments[len - 1].0;
-            if let Some((module_id, ty_def)) = self
-                .get_module_member(enum_segments, &|name, module| {
-                    module.get_type_def_id(ustr(name))
-                })?
-            {
-                let ty_def_data = self.type_def(ty_def);
-                if ty_def_data.is_enum() {
-                    let ty_data = ty_def_data.shape_ty().data();
-                    let variants = ty_data.as_variant().unwrap();
-                    let variant = variants.iter().find(|(name, _)| *name == variant_name);
-                    if let Some((tag, _)) = variant {
+            let qualifier = &segments[..len - 1];
+            let tag = segments[len - 1].0;
+            if let Some((module_id, item)) = self.type_item_for_segments(qualifier)? {
+                match item {
+                    TypeItem::TypeDef(id)
+                        if self.type_def(id).shape_ty().variant_payload(tag).is_some() =>
+                    {
                         self.reject_inaccessible_private_repr(
-                            ty_def,
-                            path.span().unwrap_or(ty_def_data.span),
+                            id,
+                            path.span().unwrap_or(self.type_def(id).span),
                         )?;
-                        let td = TypeDefLookupResult::Enum(ty_def, *tag);
-                        return Ok(Some((module_id, td)));
+                        return Ok(Some((module_id, TypeDefLookupResult::Enum(id, tag))));
                     }
+                    TypeItem::Alias(alias) if alias.ty.data().is_variant() => {
+                        if alias.ty.variant_payload(tag).is_some() {
+                            let variant =
+                                TypeDefLookupResult::VariantAlias(segments[len - 2], alias.ty, tag);
+                            return Ok(Some((module_id, variant)));
+                        }
+                        // The qualifier may also name a module that exports a struct.
+                        unmatched_alias = Some((alias.ty, segments[len - 1].1));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1134,6 +1130,13 @@ impl<'m> ModuleEnv<'m> {
             }
         }
 
+        if let Some((ty, name)) = unmatched_alias {
+            return Err(internal_compilation_error!(InvalidVariantName {
+                name,
+                ty,
+                valid: (),
+            }));
+        }
         Ok(None)
     }
 

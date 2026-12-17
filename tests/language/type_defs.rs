@@ -1421,6 +1421,79 @@ fn generic_named_type_from_user_definition() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_constructors_infer_the_full_structural_type() {
+    let mut session = TestSession::new();
+    for (src, expected) in [
+        ("Ordering::Less", "Ordering"),
+        ("std::Option::Some(42)", "Option<int>"),
+        ("let x: Option<bool> = Option::None; x", "Option<bool>"),
+        (
+            "type Maybe<T> = Option<T>; (Maybe::Some(true), Maybe::Some(1))",
+            "(Option<bool>, Option<int>)",
+        ),
+        ("let x: Less | Other = Less; x", "Less | Other"),
+    ] {
+        let ty = session.run_value(src).ty;
+        assert_eq!(ty, session.resolve_defined_type(expected).unwrap(), "{src}");
+    }
+    session.fail_compilation("let x: Less | Other = Ordering::Less; x");
+    session.fail_compilation("fn f(x) { match x { Ordering::Less => 1, _ => 0 } } f(Other)");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_patterns_and_recursive_payloads() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(indoc! { r#"
+            type List<T> = Nil | Cons { head: T, tail: List<T> };
+            fn first(xs) {
+                match xs {
+                    List::Cons { head, tail } => Option::Some(head),
+                    List::Nil => Option::None,
+                }
+            }
+            match first(List::Cons { head: 42, tail: List::Nil }) {
+                Option::Some(x) => x,
+                None => 0,
+            }
+        "# }),
+        int(42)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn qualified_alias_rejects_unknown_tags_and_wrong_payloads() {
+    let mut session = TestSession::new();
+    for src in [
+        "Option::Missing",
+        "Option::Missing(1)",
+        "Option::Missing { x: 1 }",
+        "match Ordering::Less { Ordering::Missing => 1, _ => 0 }",
+    ] {
+        let CompilationErrorImpl::InvalidVariantName { name, .. } =
+            session.fail_compilation(src).into_inner()
+        else {
+            panic!("expected invalid variant name for {src}");
+        };
+        assert_eq!(name.start_usize(), src.find("Missing").unwrap());
+    }
+    for src in [
+        "Option::Some",
+        "Option::Some(1, 2)",
+        "Option::None(1)",
+        "type Flag = Set(bool) | Unset; Flag::Set(1)",
+        "type Flag = Set { value: bool } | Unset; Flag::Set { other: true }",
+        "type Flag = Set { value: bool } | Unset; Flag::Set(true)",
+        "type Pair = (int, int); Pair::First",
+    ] {
+        session.fail_compilation(src);
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn qualified_enum_patterns_infer_named_generic_type() {
     let mut session = TestSession::new();
 
