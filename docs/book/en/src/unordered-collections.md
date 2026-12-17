@@ -111,11 +111,26 @@ map_get(labels, 1)
 
 The second example replaces the earlier value for key `1`, so it evaluates to `Some("uno")`.
 
-## Order
+## Iteration and order
 
-Sets and maps do not preserve a meaningful order.
-Use them when you care about uniqueness or association, not position.
-If you need a stable, indexed sequence, use arrays instead.
+Iterating over a set yields its elements directly.
+Iterating over a map yields `(key, value)` pairs.
+
+For example, this loop counts the letters in `"cat cat bird"`, excluding spaces:
+
+```ferlium
+let counts = map { "cat" => 2, "bird" => 1 };
+let mut letters = 0;
+for (word, count) in counts {
+    letters += len(word) * count;
+};
+letters
+```
+
+Sets and maps have no guaranteed iteration order.
+In the example, the total is `10` whichever word comes first.
+
+Use an array when you need a stable, indexed sequence.
 
 ## What comes next
 
