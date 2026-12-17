@@ -299,6 +299,8 @@ actual callee can write.
 A bare variant constructor requires its type to contain the tag. Qualifying the tag with a
 structural sum type alias gives the constructor the full expanded type, with fresh unknowns
 for its parameters. A qualified pattern constrains the matched value to that same type.
+An alias to a struct or enum uses the original declaration's constructors and constraints.
+Each use infers fresh arguments for the alias while preserving the arguments it fixes.
 
 Types are normalized before comparing structure: type variables through the unification table, and
 effect variables to what the effect solver holds them equal to. Effects made equal are then written

@@ -362,11 +362,13 @@ impl CompilationError {
             .context(*expected_span, "Expected this named type"),
             PrivateReprAccess {
                 type_def,
+                alias,
                 access_span,
-            } => error(
-                access_span,
-                format!("Representation of `{}` is private", type_def.0),
-            ),
+            } => {
+                let name = alias.map(|(_, span)| snippet(&span));
+                let name = name.as_ref().unwrap_or(&type_def.0);
+                error(access_span, format!("Representation of `{name}` is private"))
+            }
             InfiniteType { kind, span } => {
                 let message = match kind {
                     InfiniteTypeKind::TypeVariableCycle { ty_var, ty } => {
@@ -508,9 +510,17 @@ impl CompilationError {
                 };
                 field_error(text, site)
             }
-            InvalidVariantName { name, ty, valid } => {
+            InvalidVariantName { name, qualifier, ty, valid } => {
+                let written = qualifier.map(|(_, span)| snippet(&span));
+                let ty = written.as_ref().unwrap_or(ty);
                 let name_text = snippet(name);
-                error(name, format!("Variant name `{name_text}` does not exist for variant type `{ty}`, valid names are `{}`", valid.join(", ")))
+                let mut message = format!(
+                    "Variant name `{name_text}` does not exist for variant type `{ty}`"
+                );
+                if !valid.is_empty() {
+                    message.push_str(&format!(", valid names are `{}`", valid.join(", ")));
+                }
+                error(name, message)
             }
             InvalidVariantType { name, ty } => {
                 let name_text = snippet(name);

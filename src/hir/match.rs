@@ -7,7 +7,9 @@ use crate::{
     compiler::error::DuplicatedVariantContext,
     hir::hir_syn::store_new_local,
     internal_compilation_error,
-    module::{LocalDecl, LocalFrameSlot, ProjectionIndex, TypeDefId, TypeDefLookupResult, id::Id},
+    module::{
+        LocalDecl, LocalFrameSlot, NamedConstructor, ProjectionIndex, TypeDefLookupResult, id::Id,
+    },
     std::core_traits_names::REPR_TRAIT_NAME,
     types::mutability::MutVal,
     types::never::reject_reserved_name,
@@ -161,7 +163,11 @@ pub(crate) struct VariantMatch {
 }
 
 impl TypeInference {
-    fn fresh_named_type_instance(&mut self, type_def: TypeDefId, env: &TypingEnv) -> Type {
+    fn fresh_named_type_instance(&mut self, named: NamedConstructor, env: &TypingEnv) -> Type {
+        if let Some(alias) = named.alias {
+            return alias.ty.map(&mut AnnotationTypeMapper::new(self, None));
+        }
+        let type_def = named.def;
         let type_def_data = env.module_env.type_def(type_def);
         let param_count = type_def_data.param_count();
         let effect_param_count = type_def_data.effect_param_count();
@@ -293,12 +299,14 @@ impl TypeInference {
                             let qualified_ty = match env.get_type_def(&path.path)? {
                                 Some(TypeDefLookupResult::Enum(type_def, resolved_tag)) => {
                                     debug_assert_eq!(tag, resolved_tag);
+                                    // Share by type, independent of spelling and span.
+                                    let key = (type_def.def, type_def.alias.map(|alias| alias.ty));
                                     *qualified_pattern_tys
-                                        .entry(type_def)
+                                        .entry(key)
                                         .or_insert_with(|| self.fresh_named_type_instance(type_def, env))
                                 }
-                                Some(TypeDefLookupResult::VariantAlias(_, shape, _)) => {
-                                    shape.map(&mut AnnotationTypeMapper::new(self, None))
+                                Some(TypeDefLookupResult::VariantAlias(alias, _)) => {
+                                    alias.ty.map(&mut AnnotationTypeMapper::new(self, None))
                                 }
                                 Some(TypeDefLookupResult::Struct(_)) | None => {
                                     return Err(internal_compilation_error!(

@@ -463,6 +463,7 @@ impl<'a> TraitSolver<'a> {
         if id.module != self.current_type_items.module.id && self.type_def(id).has_private_repr() {
             return Err(internal_compilation_error!(PrivateReprAccess {
                 type_def: id,
+                alias: None,
                 access_span,
             }));
         }

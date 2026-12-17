@@ -1468,6 +1468,7 @@ pub enum CompilationErrorImpl<S: Scope> {
     },
     PrivateReprAccess {
         type_def: S::TypeDefId,
+        alias: Option<ast::UstrSpan>,
         access_span: Location,
     },
     InfiniteType {
@@ -1560,6 +1561,7 @@ pub enum CompilationErrorImpl<S: Scope> {
     },
     InvalidVariantName {
         name: Location,
+        qualifier: Option<ast::UstrSpan>,
         ty: S::Type,
         valid: S::ValidVariant,
     },
@@ -2072,12 +2074,16 @@ fn constructor_origin(
     span: Location,
     env: &ModuleEnv<'_>,
 ) -> <External as Scope>::Constructor {
-    match constructor {
-        TypeDefLookupResult::Struct(id) | TypeDefLookupResult::Enum(id, _) => {
-            type_def_origin_from_internal(id, span, env)
+    let (name, at) = match constructor {
+        TypeDefLookupResult::Struct(named) | TypeDefLookupResult::Enum(named, _) => {
+            let Some(alias) = named.alias else {
+                return type_def_origin_from_internal(named.def, span, env);
+            };
+            alias.name
         }
-        TypeDefLookupResult::VariantAlias((name, at), _, _) => (name.to_string(), at),
-    }
+        TypeDefLookupResult::VariantAlias(alias, _) => alias.name,
+    };
+    (escape_identifier(&name), at)
 }
 
 pub type CompilationError = BoxedCompilationError<External>;
@@ -2334,11 +2340,13 @@ impl CompilationError {
             }
             PrivateReprAccess {
                 type_def,
+                alias,
                 access_span,
             } => {
                 let type_def = type_def_origin_from_internal(type_def, access_span, env);
                 compilation_error!(PrivateReprAccess {
                     type_def,
+                    alias,
                     access_span
                 })
             }
@@ -2500,15 +2508,21 @@ impl CompilationError {
                 site,
                 ctx,
             }),
-            InvalidVariantName { name, ty, .. } => compilation_error!(InvalidVariantName {
+            InvalidVariantName {
                 name,
+                qualifier,
+                ty,
+                ..
+            } => compilation_error!(InvalidVariantName {
+                name,
+                qualifier,
                 ty: ty.format_with(&display).to_string(),
                 valid: ty
                     .data()
                     .as_variant()
-                    .unwrap()
-                    .iter()
-                    .map(|(name, _)| name.to_string())
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| escape_identifier(name))
                     .collect(),
             }),
             InvalidVariantType { name, ty } => compilation_error!(InvalidVariantType {

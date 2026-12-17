@@ -34,7 +34,7 @@ use crate::{
     containers::b,
     graph::{find_strongly_connected_components, topological_sort_sccs},
     internal_compilation_error,
-    module::{Module, ModuleEnv, ModuleId, TypeDefId, TypeDefLookupResult},
+    module::{Module, ModuleEnv, ModuleId, NamedConstructor, TypeDefId, TypeDefLookupResult},
     parser::helpers::{std_path, syn_static_apply_path},
     std::{STD_MODULE_ID, math::int_type},
     types::{

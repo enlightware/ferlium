@@ -4531,3 +4531,84 @@ fn qualified_alias_and_enum_from_wildcard_imports_are_ambiguous() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn nominal_aliases_resolve_across_modules() {
+    let mut session = TestSession::new();
+    compile_module(
+        &mut session,
+        "data",
+        "pub struct Box<T>(T) pub enum E { A(int), B }",
+    );
+    compile_module(
+        &mut session,
+        "api",
+        "pub type Wrapped = data::Box<int>; pub type Event = data::E;",
+    );
+    assert_val_eq!(
+        session.run(indoc! { r#"
+            use api::Event;
+            let api::Wrapped(x) = api::Wrapped(42);
+            match Event::A(x) {
+                api::Event::A(n) => n,
+                Event::B => 0,
+            }
+        "# }),
+        int(42)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn nominal_aliases_respect_private_representations() {
+    let mut session = TestSession::new();
+    compile_module(
+        &mut session,
+        "data",
+        indoc! { r#"
+        #[private_repr]
+        pub struct S(int)
+        #[private_repr]
+        pub enum E { A, B }
+        pub type Boxed = S;
+        pub type Event = E;
+        pub fn make() { Boxed(1) }
+        pub fn event() { Event::A }
+    "# },
+    );
+    for src in [
+        "data::Boxed(1)",
+        "type Local = data::S; Local(1)",
+        "let data::Boxed(x) = data::make(); x",
+        "data::Event::A",
+        "type Local = data::E; Local::B",
+        "match data::event() { data::Event::A => 0, _ => 1 }",
+    ] {
+        let error = session.fail_compilation(src).into_inner();
+        assert!(
+            matches!(error, CompilationErrorImpl::PrivateReprAccess { .. }),
+            "{src}: {error:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn unknown_variant_diagnostics_respect_privacy_and_module_paths() {
+    let mut session = TestSession::new();
+    compile_module(&mut session, "data", private_repr_enum_module_src());
+    for tag in ["Empty", "Missing"] {
+        let error = session.fail_compilation(&format!("type Hidden = data::Secret; Hidden::{tag}"));
+        assert_eq!(
+            error.diagnostics(session.source_table())[0].message,
+            "Representation of `Hidden` is private"
+        );
+    }
+
+    compile_module(&mut session, "Shapes", "pub struct Point(int)");
+    assert_val_eq!(
+        session.run("enum E { Circle, Square } type Shapes = E; Shapes::Point(3).0"),
+        int(3)
+    );
+}

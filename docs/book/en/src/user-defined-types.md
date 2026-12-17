@@ -288,6 +288,8 @@ enum MaybeValue<T> {
 
 This lets one named type definition work for many concrete types while keeping nominal identity.
 
+Aliases to structs and enums can also be used in constructors and patterns.
+
 Ferlium also supports explicit `where` clauses on generic named types, but the full syntax and meaning of explicit generic parameters and constraints are introduced later in [Explicit Types](./explicit-types.md).
 
 ## Recursive types

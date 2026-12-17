@@ -1557,8 +1557,10 @@ fn qualified_enum_pattern_rejects_unknown_variant() {
         "# })
         .into_inner()
     {
-        CompilationErrorImpl::InvalidVariantConstructor { .. } => {}
-        error => panic!("expected invalid variant constructor, got {error:?}"),
+        CompilationErrorImpl::InvalidVariantName { valid, .. } => {
+            assert_eq!(valid, ["None", "Some"]);
+        }
+        error => panic!("expected invalid variant name, got {error:?}"),
     }
 }
 
@@ -3704,5 +3706,145 @@ fn constructor_diagnostics_distinguish_expected_and_supplied_shapes() {
             message.ends_with(&format!("expects {expected}, found {supplied}")),
             "{src}: {message}"
         );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn struct_alias_construction_and_destructuring_keep_nominal_identity() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(indoc! { r#"
+            struct Marker;
+            type Token = Marker;
+            struct Pair<A, B>(A, B)
+            type Flipped<X, Y> = Pair<Y, X>;
+            type Flagged<T> = Flipped<bool, T>;
+            struct Point<T> { x: T, y: T }
+            type Pixel = Point<int>;
+            let marker: Marker = Token;
+            let pair: Pair<int, bool> = Flagged(4, true);
+            let Flagged(x, flag) = pair;
+            let point: Point<int> = Pixel { x, y: 3 };
+            let Pixel { x, y } = point;
+            if flag { x + y } else { 0 }
+        "# }),
+        int(7)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn enum_alias_constructors_and_patterns_keep_type_arguments() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(indoc! { r#"
+            enum Event<T> { Empty, Write(T), Move { x: T } }
+            type Input<T> = Event<T>;
+            type Action = Input<int>;
+            fn read(event) {
+                match event {
+                    Action::Empty => 0,
+                    Input::Write(n) => n,
+                    Event::Move { x } => x,
+                }
+            }
+            let other: Event<bool> = Input::Write(true);
+            read(Action::Empty) + read(Input::Write(2)) + read(Action::Move { x: 3 })
+        "# }),
+        int(5)
+    );
+    session
+        .fail_compilation("enum E { A, B } type F = E; fn f(x) { match x { F::A => 1 } }")
+        .expect_missing_match_variants("F", &["B"]);
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn nominal_aliases_enforce_specializations_and_constraints() {
+    let mut session = TestSession::new();
+    for src in [
+        "struct S<T>(T) type I = S<int>; I(true)",
+        "struct S<T>(T) type I = S<int>; let I(x) = S(true); x",
+        "struct Pair<A, B>(A, B) type Same<T> = Pair<T, T>; Same(true, \"x\")",
+        "enum E<T> { A(T), B } type F = E<int>; F::A(true)",
+        "enum E<T> { A(T), B } type F = E<int>; let v: E<bool> = F::B; v",
+        "enum E<T> { A(T), B } type F = E<int>; fn f(x: E<bool>) { match x { F::B => 1, _ => 2 } }",
+        "enum E { A } type F = E; F::Missing",
+        "struct Cb<! E>(() -> int ! E) type Reader = Cb<! read>; Reader(|| idiv(1, 1))",
+    ] {
+        session.fail_compilation(src);
+    }
+    let src = join_src(&[
+        witnessed_type_def_src(),
+        "type Test = Witnessed<bool, int>; Test(true)",
+    ]);
+    session.fail_compilation(&src);
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn constructor_diagnostics_use_the_written_alias() {
+    let mut session = TestSession::new();
+    for (source, expected) in [
+        (
+            "struct S { x: int } type T = S; type U = S; T",
+            "`T` expects named fields in braces, found no arguments",
+        ),
+        (
+            "struct S { x: int } type T = S; type U = S; U {}",
+            "Field `x` from `U` is missing here",
+        ),
+        (
+            "struct S { x: int } type T = S; T { x: 1, y: 2 }",
+            "Field `y` does not exist in `T`",
+        ),
+        (
+            "enum E { A(int) } type F = E; F::A",
+            "Variant `A` of `F` expects positional arguments in parentheses, found no arguments",
+        ),
+        (
+            "type Arr = [int]; Arr(1)",
+            "Representation of `Arr` is private",
+        ),
+    ] {
+        let error = session.fail_compilation(source);
+        assert_eq!(
+            error.diagnostics(session.source_table())[0].message,
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn unknown_variant_diagnostics_use_the_qualifier_and_highlight_the_tag() {
+    let mut session = TestSession::new();
+    let error = session.fail_compilation("enum Empty {} Empty::Missing");
+    assert_eq!(
+        error.diagnostics(session.source_table())[0].message,
+        "Variant name `Missing` does not exist for variant type `Empty`"
+    );
+    for (source, qualifier) in [
+        ("enum E { A, B } type F = E; E::Missing", "E"),
+        ("enum E { A, B } type F = E; F::Missing(1)", "F"),
+        ("type F = A | B; F::Missing { x: 1 }", "F"),
+        (
+            "enum E { A, B } type F = E; match E::A { F::Missing => 0, _ => 1 }",
+            "F",
+        ),
+    ] {
+        let error = session.fail_compilation(source);
+        let reports = error.diagnostics(session.source_table());
+        assert_eq!(
+            reports[0].message,
+            format!(
+                "Variant name `Missing` does not exist for variant type `{qualifier}`, \
+                 valid names are `A, B`"
+            )
+        );
+        let span = reports[0].labels()[0].location;
+        assert_eq!(&source[span.start_usize()..span.end_usize()], "Missing");
     }
 }

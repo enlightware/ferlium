@@ -34,12 +34,26 @@ use crate::{
     },
 };
 
+/// A written constructor alias and its expanded type before instantiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConstructorAlias {
+    pub name: UstrSpan,
+    pub ty: Type,
+}
+
+/// A nominal constructor, with the expanded type when reached through an alias.
+/// The alias can fix, repeat or reorder arguments of the original declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedConstructor {
+    pub def: TypeDefId,
+    pub alias: Option<ConstructorAlias>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum TypeDefLookupResult {
-    Enum(TypeDefId, Ustr),
-    Struct(TypeDefId),
-    /// The written alias, its expanded type before instantiation, and the selected tag.
-    VariantAlias(UstrSpan, Type, Ustr),
+    Enum(NamedConstructor, Ustr),
+    Struct(NamedConstructor),
+    VariantAlias(ConstructorAlias, Ustr),
 }
 
 fn unavailable_type_def<T>(id: TypeDefId) -> T {
@@ -87,6 +101,22 @@ pub(crate) enum TypeItem<'a> {
     Alias(&'a TypeAliasEntry),
     TypeDef(TypeDefId),
     BareNative(BareNativeTypeB),
+}
+
+impl TypeItem<'_> {
+    fn named_constructor(&self, name: UstrSpan) -> Option<NamedConstructor> {
+        match self {
+            Self::TypeDef(def) => Some(NamedConstructor {
+                def: *def,
+                alias: None,
+            }),
+            Self::Alias(entry) => Some(NamedConstructor {
+                def: entry.ty.data().as_named()?.def,
+                alias: Some(ConstructorAlias { name, ty: entry.ty }),
+            }),
+            Self::BareNative(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1067,12 +1097,15 @@ impl<'m> ModuleEnv<'m> {
 
     fn reject_inaccessible_private_repr(
         &self,
-        id: TypeDefId,
+        named: NamedConstructor,
         access_span: Location,
     ) -> Result<(), InternalCompilationError> {
-        if id.module != self.current.module_id() && self.type_def(id).has_private_repr() {
+        if named.def.module != self.current.module_id()
+            && self.type_def(named.def).has_private_repr()
+        {
             return Err(internal_compilation_error!(PrivateReprAccess {
-                type_def: id,
+                type_def: named.def,
+                alias: named.alias.map(|alias| alias.name),
                 access_span,
             }));
         }
@@ -1084,55 +1117,59 @@ impl<'m> ModuleEnv<'m> {
         path: &ast::Path,
     ) -> Result<Option<(Option<ModuleId>, TypeDefLookupResult)>, InternalCompilationError> {
         // Resolve the qualifier exactly as in a type annotation, including local shadowing.
-        let segments = &path.segments;
-        let len = segments.len();
-        let mut unmatched_alias = None;
-        if len >= 2 {
-            let qualifier = &segments[..len - 1];
-            let tag = segments[len - 1].0;
-            if let Some((module_id, item)) = self.type_item_for_segments(qualifier)? {
-                match item {
-                    TypeItem::TypeDef(id)
-                        if self.type_def(id).shape_ty().variant_payload(tag).is_some() =>
-                    {
+        let Some((&(tag, tag_span), qualifier)) = path.segments.split_last() else {
+            return Ok(None);
+        };
+        let mut unmatched = None;
+        if let Some(&name) = qualifier.last()
+            && let Some((module_id, item)) = self.type_item_for_segments(qualifier)?
+        {
+            if let Some(named) = item.named_constructor(name) {
+                let def = self.type_def(named.def);
+                // An enum with no tags has the representation `never`.
+                if def.is_enum() || def.shape_ty() == Type::never() {
+                    if def.shape_ty().variant_payload(tag).is_some() {
                         self.reject_inaccessible_private_repr(
-                            id,
-                            path.span().unwrap_or(self.type_def(id).span),
+                            named,
+                            path.span().unwrap_or(def.span),
                         )?;
-                        return Ok(Some((module_id, TypeDefLookupResult::Enum(id, tag))));
+                        return Ok(Some((module_id, TypeDefLookupResult::Enum(named, tag))));
                     }
-                    TypeItem::Alias(alias) if alias.ty.data().is_variant() => {
-                        if alias.ty.variant_payload(tag).is_some() {
-                            let variant =
-                                TypeDefLookupResult::VariantAlias(segments[len - 2], alias.ty, tag);
-                            return Ok(Some((module_id, variant)));
-                        }
-                        // The qualifier may also name a module that exports a struct.
-                        unmatched_alias = Some((alias.ty, segments[len - 1].1));
-                    }
-                    _ => {}
+                    unmatched = Some((name, def.shape_ty(), Some(named)));
                 }
+            } else if let TypeItem::Alias(alias) = item
+                && alias.ty.data().is_variant()
+            {
+                if alias.ty.variant_payload(tag).is_some() {
+                    let alias = ConstructorAlias { name, ty: alias.ty };
+                    return Ok(Some((
+                        module_id,
+                        TypeDefLookupResult::VariantAlias(alias, tag),
+                    )));
+                }
+                unmatched = Some((name, alias.ty, None));
             }
         }
-        // Not found, search for a matching struct
-        if len >= 1 {
-            if let Some((module_id, ty_def)) = self
-                .get_module_member(segments, &|name, module| module.get_type_def_id(ustr(name)))?
-            {
-                if self.type_def(ty_def).is_struct_like() {
-                    self.reject_inaccessible_private_repr(
-                        ty_def,
-                        path.span().unwrap_or(self.type_def(ty_def).span),
-                    )?;
-                    let td = TypeDefLookupResult::Struct(ty_def);
-                    return Ok(Some((module_id, td)));
-                }
-            }
+        // The qualifier may also name a module that exports a struct.
+        if let Some((module_id, item)) = self.type_item(path)?
+            && let Some(named) = item.named_constructor((tag, tag_span))
+            && self.type_def(named.def).is_struct_like()
+        {
+            self.reject_inaccessible_private_repr(
+                named,
+                path.span().unwrap_or(self.type_def(named.def).span),
+            )?;
+            return Ok(Some((module_id, TypeDefLookupResult::Struct(named))));
         }
 
-        if let Some((ty, name)) = unmatched_alias {
+        if let Some((name, ty, named)) = unmatched {
+            // An unknown tag must not reveal the alternatives of a private enum.
+            if let Some(named) = named {
+                self.reject_inaccessible_private_repr(named, path.span().unwrap_or(tag_span))?;
+            }
             return Err(internal_compilation_error!(InvalidVariantName {
-                name,
+                name: tag_span,
+                qualifier: Some(name),
                 ty,
                 valid: (),
             }));

@@ -252,6 +252,7 @@ impl FieldCall {
             PrivateReprAccess {
                 type_def,
                 access_span,
+                ..
             } if *type_def == array_type_def() => {
                 let call = at(access_span)?;
                 (call, InvalidFieldCallKind::Array(call.suggestion.clone()))
@@ -1225,18 +1226,18 @@ impl TypeInference {
         use_site: Location,
         module_env: &ModuleEnv<'_>,
     ) -> (Type, Type, Option<Ustr>) {
-        let (type_def, tag) = match type_def_lookup {
+        let (named, tag) = match type_def_lookup {
             TypeDefLookupResult::Struct(id) => (id, None),
             TypeDefLookupResult::Enum(id, tag) => (id, Some(tag)),
-            TypeDefLookupResult::VariantAlias(_, shape, tag) => {
+            TypeDefLookupResult::VariantAlias(alias, tag) => {
                 // Instantiate the whole alias once so every occurrence of a parameter,
                 // including those in other alternatives, shares the payload's unknowns.
-                let ty = shape.map(&mut AnnotationTypeMapper::new(self, None));
+                let ty = alias.ty.map(&mut AnnotationTypeMapper::new(self, None));
                 let payload = ty.variant_payload(tag).expect("resolved alias variant");
                 return (payload, ty, Some(tag));
             }
         };
-        let type_def_data = module_env.type_def(type_def);
+        let type_def_data = module_env.type_def(named.def);
         let (payload_ty, _inst_data, subst) = type_def_data
             .payload_scheme(tag)
             .instantiate_with_fresh_vars(self, use_site, None, *module_env);
@@ -1253,7 +1254,14 @@ impl TypeInference {
             .map(|(index, _)| EffType::single_variable(EffectVar::new(index as u32)))
             .map(|effect| effect.instantiate(&subst.1))
             .collect();
-        let named_ty = Type::named_with_effects(type_def, params, effect_params);
+        let named_ty = Type::named_with_effects(named.def, params, effect_params);
+        if let Some(alias) = named.alias {
+            // Keep the declaration's payload and obligations, specializing its
+            // parameters to the arguments of this fresh use of the alias.
+            let ty = alias.ty.map(&mut AnnotationTypeMapper::new(self, None));
+            self.add_same_type_constraint(named_ty, ty, use_site);
+            return (payload_ty, ty, tag);
+        }
         (payload_ty, named_ty, tag)
     }
 
@@ -4368,6 +4376,7 @@ impl TypeInference {
                     {
                         return Err(internal_compilation_error!(PrivateReprAccess {
                             type_def: named.def,
+                            alias: None,
                             access_span: field_span,
                         }));
                     }

@@ -15,7 +15,7 @@ use crate::{
         FormatWith, write_identifier, write_with_separator, write_with_separator_and_format_fn,
     },
     hir::value::LiteralValue,
-    module::{ModuleEnv, TypeDefId, Visibility},
+    module::{ModuleEnv, NamedConstructor, Visibility},
     types::{
         mutability::MutVal,
         r#type::{Type as IrType, TypeDefShapeDocs},
@@ -43,7 +43,7 @@ impl Display for LetBindingPattern {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternConstraintKind {
     ExactTuple(usize),
-    NamedType(TypeDefId),
+    NamedType(NamedConstructor),
 }
 
 impl Display for PatternConstraintKind {
@@ -53,7 +53,11 @@ impl Display for PatternConstraintKind {
                 write!(f, "exact {element_count}-tuple")
             }
             PatternConstraintKind::NamedType(type_def) => {
-                write!(f, "named type #{}:{}", type_def.module, type_def.index)
+                write!(
+                    f,
+                    "named type #{}:{}",
+                    type_def.def.module, type_def.def.index
+                )
             }
         }
     }

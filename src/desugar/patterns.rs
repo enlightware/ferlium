@@ -181,7 +181,7 @@ fn resolve_struct_pattern_type(
     path: &ast::Path,
     ctx: &DesugarCtx,
     modules_used: &mut FxHashSet<ModuleId>,
-) -> Result<TypeDefId, InternalCompilationError> {
+) -> Result<NamedConstructor, InternalCompilationError> {
     let path_span = path.span().unwrap();
     match ctx.module_env.type_def_for_construction(path)? {
         Some((module_id, TypeDefLookupResult::Struct(type_def))) => {
@@ -192,7 +192,7 @@ fn resolve_struct_pattern_type(
         }
         Some((
             _,
-            TypeDefLookupResult::Enum(_, tag) | TypeDefLookupResult::VariantAlias(_, _, tag),
+            TypeDefLookupResult::Enum(_, tag) | TypeDefLookupResult::VariantAlias(_, tag),
         )) => Err(internal_compilation_error!(Unsupported {
             span: path_span,
             reason: format!(
@@ -215,7 +215,7 @@ fn tuple_pattern_type_constraint(
         let path_span = path.span().unwrap_or(pattern_span);
         let type_def = resolve_struct_pattern_type(path, ctx, modules_used)?;
         let arity = {
-            let payload_ty = ctx.module_env.type_def(type_def).shape_ty();
+            let payload_ty = ctx.module_env.type_def(type_def.def).shape_ty();
             let payload_data = payload_ty.data();
             let tuple_tys = payload_data.as_tuple().ok_or_else(|| {
                 internal_compilation_error!(IsNotCorrectProductType {
@@ -243,13 +243,13 @@ fn tuple_pattern_type_constraint(
 }
 
 fn validate_record_struct_pattern(
-    type_def: TypeDefId,
+    type_def: NamedConstructor,
     sorted_fields: &[&LetRecordPatternField],
     pattern_span: Location,
     has_rest: bool,
     env: &ModuleEnv<'_>,
 ) -> Result<(), InternalCompilationError> {
-    let shape = env.type_def(type_def).shape_ty();
+    let shape = env.type_def(type_def.def).shape_ty();
     let shape_data = shape.data();
     let layout = shape_data.as_record().ok_or_else(|| {
         internal_compilation_error!(IsNotCorrectProductType {

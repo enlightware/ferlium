@@ -3021,6 +3021,7 @@ impl UnifiedTypeInference {
                 } else {
                     Err(internal_compilation_error!(InvalidVariantName {
                         name: payload_span,
+                        qualifier: None,
                         ty,
                         valid: ()
                     }))
