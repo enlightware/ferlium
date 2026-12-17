@@ -3660,3 +3660,49 @@ fn enum_default_attribute_rejects_duplicate_on_variant() {
         other => panic!("expected invalid attribute error, got {other:?}"),
     }
 }
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn constructor_diagnostics_distinguish_expected_and_supplied_shapes() {
+    let mut session = TestSession::new();
+    for (src, expected, supplied) in [
+        (
+            "Option::Some { x: 1 }",
+            "positional arguments in parentheses",
+            "named fields in braces",
+        ),
+        (
+            "enum E { Move { x: int } } E::Move(1)",
+            "named fields in braces",
+            "positional arguments in parentheses",
+        ),
+        (
+            "struct Point { x: int } Point",
+            "named fields in braces",
+            "no arguments",
+        ),
+        (
+            "Ordering::Less { x: 1 }",
+            "no arguments",
+            "named fields in braces",
+        ),
+        (
+            "struct Point { x: int } let Point(x) = Point { x: 1 }; x",
+            "named fields in braces",
+            "positional arguments in parentheses",
+        ),
+        (
+            "struct Box(int) let Box { x } = Box(1); x",
+            "positional arguments in parentheses",
+            "named fields in braces",
+        ),
+    ] {
+        let error = session.fail_compilation(src);
+        let reports = error.diagnostics(session.source_table());
+        let message = &reports[0].message;
+        assert!(
+            message.ends_with(&format!("expects {expected}, found {supplied}")),
+            "{src}: {message}"
+        );
+    }
+}

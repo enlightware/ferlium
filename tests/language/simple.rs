@@ -1130,6 +1130,21 @@ fn match_coverage_preserves_inferred_inputs_and_payload_errors() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_coverage_with_an_input_inferred_from_qualified_patterns() {
+    let mut session = TestSession::new();
+    session
+        .fail_compilation("fn f(x) { match x { Ordering::Less => 0, Ordering::Equal => 1 } }")
+        .expect_missing_match_variants("Ordering", &["Greater"]);
+    session
+        .fail_compilation("enum E { A, B } fn f(x) { match x { E::A => 0 } }")
+        .expect_missing_match_variants("E", &["B"]);
+    let error = session
+        .fail_compilation("fn f(x) { match x { Option::Some(a, b) => a, Option::None => 0 } }");
+    assert!(error.is_type_mismatch(), "{error:?}");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn match_coverage_uses_the_enum_known_when_lowering_the_arms() {
     let mut session = TestSession::new();
     let program = |arms: &str| {

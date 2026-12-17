@@ -2725,7 +2725,12 @@ where
         ),
     };
     pattern_names.check(&mut ty_inf, warnings);
-    emitted.map_err(|error| ty_inf.name_error(error))
+    emitted.map_err(|error| {
+        let error = ty_inf
+            .missing_match_variants(&error, &ModuleEnv::new(output, others))
+            .unwrap_or(error);
+        ty_inf.name_error(error)
+    })
 }
 
 /// The functions of a group and what their declarations give, in the order of the group.

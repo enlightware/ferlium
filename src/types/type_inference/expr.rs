@@ -26,8 +26,8 @@ use crate::{
             ADTAccessType, CompilationErrorImpl, DuplicatedFieldContext, FieldAccessSite,
             FunctionCallSuggestion, InternalCompilationError, InvalidFieldCallKind,
             InvalidLoopControlKind, InvalidSubscriptDefinitionKind, InvalidSubscriptUseKind,
-            InvalidYieldKind, LoopControlKind, SubscriptDefinitionSubject, UnsafeFeature,
-            UnsupportedSubscriptFeatureKind, WhatIsNotAProductType, WhichProductTypeIsNot,
+            InvalidYieldKind, LoopControlKind, ProductShape, SubscriptDefinitionSubject,
+            UnsafeFeature, UnsupportedSubscriptFeatureKind, WhatIsNotAProductType,
         },
         lints::{PatternNames, check_name, report_needless_returns_in_tail},
     },
@@ -1802,7 +1802,8 @@ impl TypeInference {
                         self.instantiate_type_def(type_def, expr_span, &env.module_env);
                     if payload_ty != Type::unit() {
                         return Err(internal_compilation_error!(IsNotCorrectProductType {
-                            which: WhichProductTypeIsNot::Unit,
+                            expected: ProductShape::of(payload_ty),
+                            supplied: ProductShape::Unit,
                             type_def,
                             what: WhatIsNotAProductType::from_tag(tag),
                             instantiation_span: expr_span,
@@ -2340,7 +2341,8 @@ impl TypeInference {
                     // Check that it is a record.
                     if !payload_ty.data().is_record() {
                         return Err(internal_compilation_error!(IsNotCorrectProductType {
-                            which: WhichProductTypeIsNot::Record,
+                            expected: ProductShape::of(payload_ty),
+                            supplied: ProductShape::Record,
                             type_def,
                             what: WhatIsNotAProductType::from_tag(tag),
                             instantiation_span: expr_span,
@@ -7825,7 +7827,8 @@ impl TypeInference {
                         TypeKind::Tuple(tuple) => tuple.clone(),
                         TypeKind::Record(_) => {
                             return Err(internal_compilation_error!(IsNotCorrectProductType {
-                                which: WhichProductTypeIsNot::Tuple,
+                                expected: ProductShape::Record,
+                                supplied: ProductShape::Tuple,
                                 type_def,
                                 what: WhatIsNotAProductType::from_tag(tag),
                                 instantiation_span: expr_span,

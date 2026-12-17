@@ -219,7 +219,8 @@ fn tuple_pattern_type_constraint(
             let payload_data = payload_ty.data();
             let tuple_tys = payload_data.as_tuple().ok_or_else(|| {
                 internal_compilation_error!(IsNotCorrectProductType {
-                    which: WhichProductTypeIsNot::Tuple,
+                    expected: ProductShape::of(payload_ty),
+                    supplied: ProductShape::Tuple,
                     type_def: TypeDefLookupResult::Struct(type_def),
                     what: WhatIsNotAProductType::Struct,
                     instantiation_span: path_span,
@@ -248,10 +249,12 @@ fn validate_record_struct_pattern(
     has_rest: bool,
     env: &ModuleEnv<'_>,
 ) -> Result<(), InternalCompilationError> {
-    let shape_data = env.type_def(type_def).shape_ty().data();
+    let shape = env.type_def(type_def).shape_ty();
+    let shape_data = shape.data();
     let layout = shape_data.as_record().ok_or_else(|| {
         internal_compilation_error!(IsNotCorrectProductType {
-            which: WhichProductTypeIsNot::Record,
+            expected: ProductShape::of(shape),
+            supplied: ProductShape::Record,
             type_def: TypeDefLookupResult::Struct(type_def),
             what: WhatIsNotAProductType::Struct,
             instantiation_span: pattern_span,

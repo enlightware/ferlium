@@ -152,7 +152,7 @@ pub(crate) fn is_definitely_uninhabited(ty: Type, env: &impl TypeDefEnv) -> bool
 }
 
 /// Origin of the subtype constraint for a match without a wildcard.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct VariantMatch {
     pub match_span: Location,
     pub alternatives_span: Location,

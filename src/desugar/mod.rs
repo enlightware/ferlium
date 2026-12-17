@@ -28,7 +28,7 @@ use crate::{
         error::{
             DuplicatedFieldContext, DuplicatedVariantContext, GenericParamsOwner, InfiniteTypeKind,
             InternalCompilationError, InvalidEnumDefaultAttributeKind, InvalidGenericParamsKind,
-            InvalidTraitConstraintKind, WhatIsNotAProductType, WhichProductTypeIsNot,
+            InvalidTraitConstraintKind, ProductShape, WhatIsNotAProductType,
         },
     },
     containers::b,

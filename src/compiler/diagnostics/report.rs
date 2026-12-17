@@ -10,13 +10,13 @@ use crate::{
         CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT,
         FieldAccessSite, INVALID_FORMAT_BRACES, ImportKind, InfiniteTypeKind, InvalidFieldCallKind,
         InvalidRecordFieldContext, InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT,
-        MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT,
+        MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT, ProductShape,
         UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
-        WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
-        format_output_effect_mismatches, generic_fixed_by_impl_message,
-        impl_effect_restriction_message, invalid_index_message, missing_value_message,
-        missing_variants_message, output_effect_not_chosen_message, overlap_effects_hint,
-        undeclared_assignment_message, undeclared_requirement_message, wildcard_arm_message,
+        applying_impl_unknown_message, effect_arguments_message, format_output_effect_mismatches,
+        generic_fixed_by_impl_message, impl_effect_restriction_message, invalid_index_message,
+        missing_value_message, missing_variants_message, output_effect_not_chosen_message,
+        overlap_effects_hint, undeclared_assignment_message, undeclared_requirement_message,
+        wildcard_arm_message,
     },
     format::FormatWith,
     parser::location::SourceTable,
@@ -521,16 +521,16 @@ impl CompilationError {
             }
             ReturnOutsideFunction { span } => error(span, "Return statement can only be used inside a function, but found within an expression".to_string()),
             IsNotCorrectProductType {
-                which,
+                expected,
+                supplied,
                 type_def,
                 what,
                 instantiation_span,
             } => {
-                use WhichProductTypeIsNot::*;
-                let which = match which {
-                    Unit => "arguments, but none are provided here",
-                    Record => "a record, but none is provided here",
-                    Tuple => "a tuple, but none is provided here",
+                let syntax = |shape: &ProductShape| match shape {
+                    ProductShape::Unit => "no arguments",
+                    ProductShape::Record => "named fields in braces",
+                    ProductShape::Tuple => "positional arguments in parentheses",
                 };
                 let what = match what {
                     WhatIsNotAProductType::EnumVariant(tag) => {
@@ -538,7 +538,10 @@ impl CompilationError {
                     }
                     WhatIsNotAProductType::Struct => format!("`{}`", type_def.0),
                 };
-                error(instantiation_span, format!("{what} requires {which}"))
+                error(
+                    instantiation_span,
+                    format!("{what} expects {}, found {}", syntax(expected), syntax(supplied)),
+                )
             }
             InvalidStructField {
                 type_def,

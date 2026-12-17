@@ -66,6 +66,7 @@ use crate::{
         type_inference::substitution::InstSubst,
         type_like::{TypeLike, instantiate_types},
         type_mapper::{BitmapInstantiationMapper, EffectErasingMapper, TypeMapper},
+        type_properties::TypeDefEnv,
         type_scheme::{ConstraintOrigin, PubTypeConstraint},
         type_substitution::map_type_recursive,
         type_visitor::{OncePerType, TypeInnerVisitor},
@@ -268,6 +269,8 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
 pub struct UnifiedTypeInference {
     // Projection lookup can still fail after numeric defaulting.
     field_calls: Vec<FieldCall>,
+    // The input of a match can be selected only when publishing a function.
+    variant_matches: Vec<VariantMatch>,
     /// The pairs of members of recursive types that a trial made the same, see
     /// [`Self::relate_trial_partners`], and the two recursive types being made the same, by
     /// their worlds, with where their pairs start.
@@ -1646,6 +1649,7 @@ impl UnifiedTypeInference {
         let effect_constraints = effects.drain_constraints();
         let mut unified_ty_inf = UnifiedTypeInference {
             field_calls,
+            variant_matches,
             trial_partners: Vec::new(),
             trial_instance: None,
             selection_stats: SelectionStats::default(),
@@ -1871,7 +1875,7 @@ impl UnifiedTypeInference {
             }
             (Err(error), _) | (Ok(_), Some(error)) => {
                 let error = unified_ty_inf
-                    .missing_match_variants(&error, &variant_matches, trait_solver)
+                    .missing_match_variants(&error, trait_solver)
                     .or_else(|| invalid_index_receiver(&error, &indices))
                     .or_else(|| FieldCall::refine(&error, &unified_ty_inf.field_calls))
                     .unwrap_or(error);
@@ -1890,11 +1894,10 @@ impl UnifiedTypeInference {
     /// A closed match infers its input from the arms. Only refine a failed
     /// relation when the arms form a strict subset of the actual tags.
     /// As in unification, compare tags before checking payloads.
-    fn missing_match_variants(
+    pub(crate) fn missing_match_variants(
         &mut self,
         error: &InternalCompilationError,
-        matches: &[VariantMatch],
-        solver: &TraitSolver<'_>,
+        env: &impl TypeDefEnv,
     ) -> Option<InternalCompilationError> {
         let CompilationErrorImpl::TypeMismatch {
             current_ty,
@@ -1905,7 +1908,8 @@ impl UnifiedTypeInference {
         else {
             return None;
         };
-        let site = matches
+        let site = *self
+            .variant_matches
             .iter()
             .find(|m| m.alternatives_span == *expected_span)?;
         // A nested payload mismatch can have the very same source spans.
@@ -1925,7 +1929,7 @@ impl UnifiedTypeInference {
         let actual = current_ty.data().as_variant()?.clone();
         let mut missing = Vec::new();
         for (tag, payload) in actual {
-            if !covered.remove(&tag) && !(can_omit && is_definitely_uninhabited(payload, solver)) {
+            if !covered.remove(&tag) && !(can_omit && is_definitely_uninhabited(payload, env)) {
                 missing.push(tag);
             }
         }

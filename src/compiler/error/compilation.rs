@@ -226,10 +226,22 @@ impl DuplicatedVariantContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WhichProductTypeIsNot {
+pub enum ProductShape {
     Unit,
     Record,
     Tuple,
+}
+
+impl ProductShape {
+    pub(crate) fn of(ty: Type) -> Self {
+        if ty == Type::unit() {
+            Self::Unit
+        } else if ty.data().is_record() {
+            Self::Record
+        } else {
+            Self::Tuple
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1560,7 +1572,8 @@ pub enum CompilationErrorImpl<S: Scope> {
         // The path does not resolve to a variant constructor.
     },
     IsNotCorrectProductType {
-        which: WhichProductTypeIsNot,
+        expected: ProductShape,
+        supplied: ProductShape,
         type_def: S::Constructor,
         what: WhatIsNotAProductType,
         instantiation_span: Location,
@@ -2512,14 +2525,16 @@ impl CompilationError {
                 compilation_error!(ReturnOutsideFunction { span })
             }
             IsNotCorrectProductType {
-                which,
+                expected,
+                supplied,
                 type_def,
                 what,
                 instantiation_span,
             } => {
                 let type_def = constructor_origin(type_def, instantiation_span, env);
                 compilation_error!(IsNotCorrectProductType {
-                    which,
+                    expected,
+                    supplied,
                     type_def,
                     what,
                     instantiation_span,
