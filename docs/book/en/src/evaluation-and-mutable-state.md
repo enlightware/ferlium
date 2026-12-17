@@ -179,3 +179,7 @@ The effect system from the previous chapter tracks environment interaction and f
 
 Mutable updates to Ferlium-owned values via mutable references are a separate mechanism from environment effects.
 A function can be pure with respect to environment effects and still perform in-place mutation on values passed to it.
+
+## What comes next
+
+The next chapter explains how to control compiler optimizations and covers Ferlium's limits on nesting depth and type size.
