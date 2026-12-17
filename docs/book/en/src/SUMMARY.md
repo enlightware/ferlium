@@ -29,6 +29,7 @@
 
 # Standard Library
 
+- [Strings](./strings.md)
 - [Sequence Processing](./sequence-processing.md)
 - [Unordered Collections](./unordered-collections.md)
 - [Numbers](./numbers.md)
