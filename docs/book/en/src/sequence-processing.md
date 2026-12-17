@@ -250,6 +250,30 @@ You can combine `join` with other functions:
 join(chain(["Hello", "world"], ["how", "are", "you", "?"]), " ")
 ```
 
+### Folding a sequence
+
+When a custom function must be applied to each element, the sequence can be folded:
+`fold` starts with an initial value called the accumulator.
+For each element, the function returns the next accumulator.
+
+```ferlium
+[2, 3, 4] |> fold(1, |product, x| product * x)
+```
+
+The product starts at `1`, then becomes `2`, `6`, and finally `24`.
+
+With `try_fold`, the function returns `Continue(value)` to update the accumulator or `Break` to stop early.
+
+```ferlium
+["2", "oops", "4"] |> try_fold(1, |product, text| match parse_int(text) {
+    Some(x) => Continue(product * x),
+    None => Break,
+})
+```
+
+This returns `Break` at `"oops"` without parsing `"4"`.
+Replacing `"oops"` with `"3"` gives `Continue(24)`.
+
 ### Building sequences in place
 
 Use `concat`, `chain`, and `join` when you want to produce a new value.
