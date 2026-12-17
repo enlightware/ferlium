@@ -17,7 +17,9 @@ pub(crate) fn check_name(
 ) {
     // Only cased initials carry this distinction. Leave underscores and uncased scripts alone.
     let wrong_case = match kind {
-        NameKind::ImplicitVariant | NameKind::Variant => name.starts_with(char::is_lowercase),
+        NameKind::ImplicitVariant { .. } | NameKind::Variant => {
+            name.starts_with(char::is_lowercase)
+        }
         NameKind::Binding | NameKind::Field | NameKind::Function | NameKind::Subscript => {
             name.starts_with(char::is_uppercase)
         }

@@ -1188,6 +1188,12 @@ fn emit_module_contents(
     }
     let emission = ModuleEmission {
         source: &source,
+        source_functions: source
+            .functions
+            .iter_enumerated()
+            .filter(|(id, _)| !trait_defaults.contains_key(id))
+            .map(|(_, f)| (f.name.0, (f.args.len(), f.name.1)))
+            .collect(),
         sccs: &sorted_sccs,
         subscript_ids: &subscript_ids,
         trait_defaults: &trait_defaults,
@@ -1242,7 +1248,9 @@ pub(super) struct ModuleEmission<'a> {
     pub(super) trait_defaults: &'a FxHashMap<FunctionAstIndex, (TraitId, TraitMethodIndex)>,
     pub(super) concrete_impl_stubs: &'a FxHashMap<ImplAstIndex, ImplStubData>,
     pub(super) others: &'a Modules,
-    capabilities: CompilationCapabilities,
+    pub(super) capabilities: CompilationCapabilities,
+    /// A typo creates no dependency on the intended function. It may still await inference.
+    pub(super) source_functions: FxHashMap<Ustr, (usize, Location)>,
 }
 
 /// What the emission of a module's items writes.
@@ -1293,9 +1301,8 @@ impl ModuleEmission<'_> {
             ctx.solver_arena,
             || emissions.iter().map(ModuleImplementationEmission::input),
             ctx.desugared_arena,
-            self.others,
+            self,
             &recursive_function_names,
-            self.capabilities,
             warnings,
         )
     }
@@ -1310,7 +1317,6 @@ impl ModuleEmission<'_> {
         let imp = &self.source.impls[imp_idx];
         let output = &mut *ctx.output;
         let others = self.others;
-        let capabilities = self.capabilities;
         let concrete_impl_stubs = self.concrete_impl_stubs;
         let desugared_arena = &mut *ctx.desugared_arena;
         let solver_arena = &mut *ctx.solver_arena;
@@ -1429,10 +1435,9 @@ impl ModuleEmission<'_> {
             solver_arena,
             functions,
             desugared_arena,
-            others,
+            self,
             trait_ctx,
             &recursive_function_names,
-            capabilities,
             warnings,
         )?;
         let spans = |params: &[UstrSpan]| params.iter().map(|(_, span)| *span).collect();

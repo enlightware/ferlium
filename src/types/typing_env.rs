@@ -23,10 +23,14 @@ use crate::{
         ModuleId, SubscriptDefinition, SubscriptId, SubscriptMemberKind, TraitId,
         TypeDefLookupResult, UModuleFunction,
     },
-    std::{STD_MODULE_ID, array::array_type as std_array_type},
+    std::{
+        STD_MODULE_ID,
+        array::array_type as std_array_type,
+        value::{VALUE_CLONE_METHOD_INDEX, VALUE_DROP_METHOD_INDEX, is_value_trait},
+    },
     types::{
         mutability::MutType,
-        r#trait::TraitMethodIndex,
+        r#trait::{Trait, TraitMethodIndex},
         r#type::{CallResultConvention, SubscriptMemberType, SubscriptType, Type, TypeVar},
         type_inference::substitution::InstSubst,
         type_scheme::ConstraintOrigin,
@@ -36,6 +40,19 @@ use crate::{
 /// A trait method description as result of a lookup in the typing environment.
 /// The tuple contains the trait id, the method index in the trait, and the method definition.
 pub type TraitMethodDescription<'a> = (TraitId, TraitMethodIndex, &'a CallableDefinition);
+
+/// Returns whether a trait method may only be called by compiler-generated HIR.
+pub(super) fn is_compiler_callable_only_method(
+    trait_id: TraitId,
+    trait_def: &Trait,
+    method_index: TraitMethodIndex,
+) -> bool {
+    is_value_trait(trait_id, trait_def)
+        && matches!(
+            method_index,
+            VALUE_CLONE_METHOD_INDEX | VALUE_DROP_METHOD_INDEX
+        )
+}
 
 pub type GetFunctionData<'a> = (
     &'a CallableDefinition,
@@ -186,6 +203,22 @@ impl YieldTypingContext {
     }
 }
 
+/// A lambda captures only names actually referenced. Spelling suggestions also need
+/// the other bindings that a corrected call would capture, including shadowing ones.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalScope<'a> {
+    pub(crate) locals: &'a LocalDecls,
+    pub(crate) visible: &'a [LocalDeclId],
+    pub(crate) parent: Option<&'a LocalScope<'a>>,
+}
+
+impl<'a> LocalScope<'a> {
+    pub(crate) fn bindings(self) -> impl Iterator<Item = &'a LocalDecl> {
+        std::iter::successors(Some(self), |scope| scope.parent.copied())
+            .flat_map(|scope| scope.visible.iter().rev().map(move |id| &scope.locals[*id]))
+    }
+}
+
 /// A typing environment, mapping local variable names to types.
 #[derive(new)]
 #[allow(clippy::too_many_arguments)]
@@ -195,6 +228,11 @@ pub struct TypingEnv<'m> {
     pub(crate) all_locals: &'m mut LocalDecls,
     /// The local variables existing in this environment.
     pub(crate) cur_locals: Vec<LocalDeclId>,
+    #[new(default)]
+    pub(crate) outer_scope: Option<&'m LocalScope<'m>>,
+    /// Module functions available for spelling suggestions, including later inference groups.
+    #[new(default)]
+    pub(crate) source_functions: Option<&'m FxHashMap<Ustr, (usize, Location)>>,
     /// Module dependencies discovered during type checking.
     pub(crate) new_deps: &'m mut FxHashSet<ModuleId>,
     /// The program and the module we are currently compiling.
@@ -279,6 +317,14 @@ impl<'m> TypingEnv<'m> {
         let index = base_index + self.lambda_functions.len() as u32;
         self.lambda_functions.push(function);
         LocalFunctionId::new(index)
+    }
+
+    pub(crate) fn local_scope(&self) -> LocalScope<'_> {
+        LocalScope {
+            locals: self.all_locals,
+            visible: &self.cur_locals,
+            parent: self.outer_scope,
+        }
     }
 
     pub fn has_variable_name(&self, name: Ustr) -> bool {

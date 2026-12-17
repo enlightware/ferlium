@@ -32,7 +32,7 @@ use crate::{
         },
         elaboration::elaborate_generated_functions,
         emit_hir::{
-            ImplStubData, PendingModuleFunctions, PubTypeConstraintPtr,
+            ImplStubData, ModuleEmission, PendingModuleFunctions, PubTypeConstraintPtr,
             add_pending_function_anonymous, borrow_check_and_elaborate_dict, constraint_ptr,
             default_body_only_effects_in_function_descr, default_output_effects_in_functions,
             default_unconstrained_types_to_never, first_unbound_type_in_constraints,
@@ -2421,9 +2421,8 @@ pub(super) fn emit_function_group<'a, F, I>(
     solver_arena: &mut NodeArena,
     ast_functions: F,
     desugared_arena: &DExprArena,
-    others: &Modules,
+    emission: &ModuleEmission,
     recursive_function_names: &FxHashSet<Ustr>,
-    capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<(), InternalCompilationError>
 where
@@ -2440,9 +2439,8 @@ where
         solver_arena,
         ast_functions,
         desugared_arena,
-        others,
+        emission,
         recursive_function_names,
-        capabilities,
         warnings,
     )
     .map_err(|error| error.locate_limit(span))
@@ -2454,9 +2452,8 @@ fn emit_function_group_unlocated<'a, F, I>(
     solver_arena: &mut NodeArena,
     ast_functions: F,
     desugared_arena: &DExprArena,
-    others: &Modules,
+    emission: &ModuleEmission,
     recursive_function_names: &FxHashSet<Ustr>,
-    capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<(), InternalCompilationError>
 where
@@ -2469,10 +2466,9 @@ where
             solver_arena,
             &ast_functions,
             desugared_arena,
-            others,
+            emission,
             None,
             recursive_function_names,
-            capabilities,
             warnings,
             GroupMode::Normal,
         )?;
@@ -2487,10 +2483,9 @@ where
         solver_arena,
         &ast_functions,
         desugared_arena,
-        others,
+        emission,
         None,
         recursive_function_names,
-        capabilities,
         warnings,
         GroupMode::Discover,
     );
@@ -2529,10 +2524,9 @@ where
         solver_arena,
         &ast_functions,
         desugared_arena,
-        others,
+        emission,
         None,
         recursive_function_names,
-        capabilities,
         warnings,
         GroupMode::Settle {
             shapes: &shapes,
@@ -2609,10 +2603,9 @@ pub(super) fn emit_impl_methods<'a, F, I>(
     solver_arena: &mut NodeArena,
     ast_functions: F,
     desugared_arena: &DExprArena,
-    others: &Modules,
+    emission: &ModuleEmission,
     trait_ctx: EmitTraitCtx,
     recursive_function_names: &FxHashSet<Ustr>,
-    capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<EmitTraitOutput, InternalCompilationError>
 where
@@ -2626,10 +2619,9 @@ where
         solver_arena,
         &ast_functions,
         desugared_arena,
-        others,
+        emission,
         Some(trait_ctx),
         recursive_function_names,
-        capabilities,
         warnings,
         GroupMode::Normal,
     )
@@ -2648,10 +2640,9 @@ fn emit_functions<'a, F, I>(
     solver_arena: &mut NodeArena,
     ast_functions: &F,
     desugared_arena: &DExprArena,
-    others: &Modules,
+    emission: &ModuleEmission,
     trait_ctx: Option<EmitTraitCtx>,
     recursive_function_names: &FxHashSet<Ustr>,
-    capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
     mode: GroupMode<'_>,
 ) -> Result<Emitted, InternalCompilationError>
@@ -2659,6 +2650,8 @@ where
     I: Iterator<Item = EmitFunctionInput<'a>>,
     F: Fn() -> I,
 {
+    let others = emission.others;
+    let capabilities = emission.capabilities;
     let mut ty_inf = TypeInference::default();
     if matches!(mode, GroupMode::Discover) {
         // The shapes are types, which effects do not decide: an effect that does not fit is
@@ -2696,13 +2689,12 @@ where
     .map_err(|error| ty_inf.name_error(error))?;
     let mut bodies = infer_bodies(
         output,
-        others,
+        emission,
         ast_functions,
         desugared_arena,
         &trait_ctx,
         impl_head.as_ref().map(|head| &head.trait_output),
         recursive_function_names,
-        capabilities,
         warnings,
         &declarations,
         &mut ty_inf,
@@ -3653,13 +3645,12 @@ where
 #[allow(clippy::too_many_arguments)]
 fn infer_bodies<'a, F, I>(
     output: &mut Module,
-    others: &Modules,
+    emission: &ModuleEmission,
     ast_functions: &F,
     desugared_arena: &DExprArena,
     trait_ctx: &Option<EmitTraitCtx>,
     trait_output: Option<&EmitTraitOutput>,
     recursive_function_names: &FxHashSet<Ustr>,
-    capabilities: CompilationCapabilities,
     warnings: &mut Vec<CompilationWarning>,
     declarations: &GroupDeclarations,
     ty_inf: &mut TypeInference,
@@ -3668,6 +3659,8 @@ where
     I: Iterator<Item = EmitFunctionInput<'a>>,
     F: Fn() -> I,
 {
+    let others = emission.others;
+    let capabilities = emission.capabilities;
     let GroupDeclarations {
         local_fns,
         owners,
@@ -3740,6 +3733,7 @@ where
             &mut fn_arena,
             warnings,
         );
+        ty_env.source_functions = Some(&emission.source_functions);
         ty_env.function_name = Some(function.name.0);
         ty_env.function_id = Some(*id);
         if let EmitFunctionKind::SubscriptMember { subscript_name, .. } = kind {

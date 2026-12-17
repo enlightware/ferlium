@@ -1,9 +1,8 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{ops::Range, sync::LazyLock};
+use std::ops::Range;
 
-use regex::Regex;
 use ustr::{Ustr, ustr};
 
 use crate::{
@@ -12,6 +11,7 @@ use crate::{
         DExpr as Expr, DExprArena, DExprId, DExprKind as ExprKind, DLetPattern as LetPattern, Path,
     },
     compiler::error::InternalCompilationError,
+    format::is_identifier,
     hir::value::LiteralValue,
     internal_compilation_error,
     parser::{escapes::decode_string_escapes, helpers::syn_static_apply_path},
@@ -21,9 +21,6 @@ use crate::{
     },
     types::mutability::MutVal,
 };
-
-static PLACEHOLDER_IDENTIFIER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\p{L}_][\p{L}\p{Nd}_]*$").unwrap());
 
 /// A piece of an interpolated string, with its source location.
 enum Part<'a> {
@@ -66,7 +63,7 @@ fn parse_parts(
         let name = input[brace + 1..close].trim_start();
         let name_start = close - name.len();
         let name = name.trim_end();
-        if !PLACEHOLDER_IDENTIFIER_RE.is_match(name) {
+        if !is_identifier(name) {
             return Err(invalid(brace..close + 1));
         }
         if !text.is_empty() {

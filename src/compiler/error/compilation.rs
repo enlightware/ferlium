@@ -12,7 +12,7 @@ use itertools::Itertools;
 use ustr::Ustr;
 
 use crate::{
-    FxHashMap,
+    Diagnostic, FxHashMap,
     ast::{self, PatternType, PropertyAccess},
     containers::iterable_to_string,
     format::{FormatWith, escape_identifier},
@@ -1315,7 +1315,7 @@ impl InvalidRecursiveTypeKind {
 pub enum CompilationErrorImpl<S: Scope> {
     CompilerLimitExceeded(CompilerLimit),
     ParsingFailed(Vec<LocatedError>),
-    DeniedLints(Vec<LocatedError>),
+    DeniedLints(Vec<Diagnostic>),
     NameDefinedMultipleTimes {
         name: Ustr,
         first_occurrence: Location,

@@ -1,15 +1,26 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fmt::{self, Display};
+use std::{
+    fmt::{self, Display},
+    sync::LazyLock,
+};
 
 use derive_new::new;
+use regex::Regex;
 
 use crate::{
     FxHashMap,
     module::id::{Id, IdVec},
     types::never::Never,
 };
+
+/// Whether a name can be written as an identifier (possibly with a raw prefix).
+pub(crate) fn is_identifier(name: &str) -> bool {
+    static IDENTIFIER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}_][\p{L}\p{Nd}_]*$").unwrap());
+    IDENTIFIER.is_match(name)
+}
 
 /// Whether the parser reserves `identifier`, which a source then writes as `r#identifier`.
 pub(crate) fn is_keyword(identifier: &str) -> bool {

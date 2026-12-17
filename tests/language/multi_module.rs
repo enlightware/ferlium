@@ -1554,8 +1554,120 @@ fn overlapping_impls_keep_both_sources_in_one_report() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn capitalization_suggests_only_a_unique_closest_callable() {
+    let mut session = CompilerSession::new();
+    session
+        .compile(
+            "pub fn double(x) { x } fn hidden(x) { x }
+             pub trait Scale<Self> { fn rescale(x: Self) -> int; }",
+            "base",
+            Path::single_str("base"),
+        )
+        .unwrap();
+    session
+        .compile("pub fn double(x) { x }", "other", Path::single_str("other"))
+        .unwrap();
+    for (source, expected) in [
+        (
+            "fn double(x) { x } fn test(x) { dubble(x) } test(21)",
+            Some("double"),
+        ),
+        (
+            "fn test(x) { dubble(x) } fn double(x) { x } test(21)",
+            Some("double"),
+        ),
+        ("use base::*; use other::*; duble(21)", None),
+        ("use base::Scale; resclae(21)", Some("rescale")),
+        ("use base::double; dubble(21)", Some("double")),
+        ("use base::*; duble(21)", Some("double")),
+        ("use base::*; hiddne(21)", None),
+        ("fn double(x) { x } let double = 42; duble(21)", None),
+        (
+            "let double: (int) -> int = |x| x; duble(21)",
+            Some("double"),
+        ),
+        ("let double: (int, int) -> int = |x,y| x; duble(21)", None),
+        ("fn double(x) { x } duble", None),
+        ("fn double(x) { x } duble(1, 2)", None),
+        ("fn double(x) { x } fn dumble(x) { x } duble(1)", None),
+        (
+            "fn double(x) { x } fn dumble(x, y) { x } duble(1)",
+            Some("double"),
+        ),
+        (
+            "fn double(x) { x } fn bubble(x) { x } fn rubble(x) { x } dubble(1)",
+            None,
+        ),
+        (
+            "fn double(x) { x } fn dabblez(x) { x } fn dabble(x) { x } dubble(1)",
+            Some("dabble"),
+        ),
+        ("fn étoile(x) { x } étiole(1)", Some("étoile")),
+        ("fn abcde(x) { x } abcxy(1)", None),
+        ("fn abcdefghi(x) { x } abcdefxyz(1)", Some("abcdefghi")),
+        ("fn f() { 1 } g()", None),
+        ("fn été() { 1 } ét()", None),
+        ("fn ét() { 1 } été()", Some("ét")),
+        ("fn r#match(x) { x } matc(1)", None),
+        ("lne([1])", Some("len")),
+        ("tot(true)", None),
+        ("fn toto(x) { x + 1 } tot(1)", Some("toto")),
+        ("addd(1, 2)", Some("add")),
+        (r#"uppercse("abc")"#, Some("uppercase")),
+        ("let len = true; lne([1])", None),
+        ("let len = true; let f = || lne([1]); f()", None),
+        (
+            "let double: (int) -> int = |x| x; let f = || dubble(1); f()",
+            Some("double"),
+        ),
+    ] {
+        let id = session
+            .compile(source, "client", Path::single_str("client"))
+            .unwrap_or_else(|e| panic!("{source}: {e:?}"))
+            .module_id;
+        let diagnostics = session.modules().info(id).unwrap().diagnostics();
+        let [lint] = diagnostics else {
+            panic!("{source}: {diagnostics:?}")
+        };
+        assert_eq!(lint.report.severity, DiagnosticSeverity::Warning);
+        assert!(
+            lint.report.message.contains("variant constructor"),
+            "{source}"
+        );
+        assert_eq!(
+            lint.report.help,
+            expected.map(|name| format!("Did you mean `{name}`?")),
+            "{source}"
+        );
+        let labels = lint.report.labels();
+        match expected {
+            None | Some("uppercase") => assert_eq!(labels.len(), 1, "{source}"),
+            Some(name) => {
+                let [site, definition] = labels else {
+                    panic!("{source}: {labels:?}")
+                };
+                assert!(!definition.primary);
+                assert_eq!(definition.message.as_deref(), Some("Defined here"));
+                let location = definition.location;
+                assert_eq!(
+                    site.location.source_id() != location.source_id(),
+                    source.starts_with("use ") || matches!(name, "len" | "add"),
+                    "{source}"
+                );
+                let text = session
+                    .source_table()
+                    .get_source_text(location.source_id())
+                    .unwrap();
+                assert_eq!(&text[location.as_range()], name, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn denied_lints_accompany_the_original_type_error() {
-    let source = "let é = 3; dubble(é) + 1";
+    let source = "fn double(x) { x } let é = 3; dubble(é) + 1";
     for level in [LintLevel::Allow, LintLevel::Warn, LintLevel::Deny] {
         let mut session = CompilerSession::new();
         session.set_lint_levels(LintLevels {
@@ -1578,6 +1690,7 @@ fn denied_lints_accompany_the_original_type_error() {
         } else {
             let [lint] = lints else { panic!() };
             assert_eq!(&source[lint.report.primary().location.as_range()], "dubble");
+            assert_eq!(lint.report.help.as_deref(), Some("Did you mean `double`?"));
             assert_eq!(
                 lint.report.severity,
                 if level == LintLevel::Deny {
@@ -1603,7 +1716,7 @@ fn lint_levels_control_recompilation_and_preserve_other_diagnostics() {
     assert_eq!(
         errors
             .iter()
-            .map(|(_, loc)| &source[loc.as_range()])
+            .map(|report| &source[report.primary().location.as_range()])
             .collect::<Vec<_>>(),
         ["missing", "unknown"]
     );

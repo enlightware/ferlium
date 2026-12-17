@@ -63,7 +63,6 @@ use crate::{
         core_traits_names::{REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
         math::int_type,
         string::{STRING_FROM_STATIC_FUNCTION_NAME, StaticStr, static_str_type, string_type},
-        value::{VALUE_CLONE_METHOD_INDEX, VALUE_DROP_METHOD_INDEX, is_value_trait},
     },
     types::{
         effects::{
@@ -71,6 +70,7 @@ use crate::{
         },
         mutability::{MutType, MutVar, MutVarKey},
         never::reject_reserved_name,
+        spelling,
         r#trait::{FreshVariables, Trait, TraitMethodIndex},
         trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{
@@ -81,7 +81,10 @@ use crate::{
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, TypeMapper},
         type_scheme::{ConstraintOrigin, ProjectionRequirementKind, PubTypeConstraint, TypeScheme},
-        typing_env::{HeldValue, LateFact, LoopFrame, OpenSlide, SlideFailure, TypingEnv},
+        typing_env::{
+            HeldValue, LateFact, LocalScope, LoopFrame, OpenSlide, SlideFailure, TypingEnv,
+            is_compiler_callable_only_method,
+        },
     },
 };
 
@@ -95,6 +98,7 @@ fn repr_trait_id(env: &TypingEnv<'_>) -> TraitId {
 
 enum IdentifierUse {
     Value,
+    Call(usize),
     AssignmentTarget { needs_mut: bool },
 }
 
@@ -118,7 +122,19 @@ fn implicit_variant_tag(
             needs_mut,
         }));
     }
-    check_name((name, span), NameKind::ImplicitVariant, env.warnings);
+    let suggestion = match usage {
+        IdentifierUse::Call(arity)
+            if name.starts_with(char::is_lowercase) && !span.is_synthesized() =>
+        {
+            spelling::suggest_callable(env, name, arity)
+        }
+        _ => None,
+    };
+    check_name(
+        (name, span),
+        NameKind::ImplicitVariant { suggestion },
+        env.warnings,
+    );
     Ok(name)
 }
 
@@ -136,19 +152,6 @@ use super::{
     evidence_uses::{EvidenceUses, GivenId},
     unify::{AccessedSubscript, OpenMode, UnifiedTypeInference},
 };
-
-/// Returns whether a trait method may only be called by compiler-generated HIR.
-fn is_compiler_callable_only_method(
-    trait_id: TraitId,
-    trait_def: &Trait,
-    method_index: TraitMethodIndex,
-) -> bool {
-    is_value_trait(trait_id, trait_def)
-        && matches!(
-            method_index,
-            VALUE_CLONE_METHOD_INDEX | VALUE_DROP_METHOD_INDEX
-        )
-}
 
 fn compiler_only_trait_method_use_error(
     trait_id: TraitId,
@@ -1372,6 +1375,13 @@ impl TypeInference {
             &mut fn_arena,
             env.warnings,
         );
+        let outer_scope = LocalScope {
+            locals: env.all_locals,
+            visible: &env.cur_locals,
+            parent: env.outer_scope,
+        };
+        inner_env.outer_scope = Some(&outer_scope);
+        inner_env.source_functions = env.source_functions;
         inner_env.compilation_capabilities = env.compilation_capabilities;
         inner_env.subscript_member = env.subscript_member;
         inner_env.function_id = env.function_id;
@@ -7841,7 +7851,8 @@ impl TypeInference {
                     (node, ty, MutType::constant(), effects)
                 }
             } else {
-                let tag = implicit_variant_tag(env, path, path_span, IdentifierUse::Value)?;
+                let tag =
+                    implicit_variant_tag(env, path, path_span, IdentifierUse::Call(args.len()))?;
                 // If it is not a known function or trait or type def, assume it to be a variant constructor.
                 let (payload_node_ids, payload_types, effects, diverges) =
                     self.infer_exprs_drop_mut_until_never(env, args)?;

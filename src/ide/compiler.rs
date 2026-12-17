@@ -1543,7 +1543,7 @@ mod tests {
             ..Default::default()
         });
         let mut compiler = Compiler::new_with_session_and_uses(session, Uses::new_with_std());
-        let source = "let é = 42; (dubble(é))";
+        let source = "fn double(x) { x } let é = 42; (dubble(é))";
         let report = compiler.compile_report(source);
         assert!(!report.succeeded);
         let [error] = report.diagnostics.as_slice() else {
@@ -1551,6 +1551,7 @@ mod tests {
         };
         assert_eq!(error.severity, DiagnosticSeverity::Error);
         assert!(error.text.contains("variant constructor"));
+        assert!(error.text.ends_with("Help: Did you mean `double`?"));
         assert_eq!(
             &source.chars().collect::<Vec<_>>()[error.from as usize..error.to as usize],
             &['d', 'u', 'b', 'b', 'l', 'e']

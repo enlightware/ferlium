@@ -10,6 +10,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::{
     Location, SourceTable,
+    ast::UstrSpan,
     compiler::{
         LintLevel, LintLevels,
         error::{CompilationError, CompilationErrorImpl, InternalCompilationError},
@@ -28,7 +29,7 @@ pub enum DiagnosticSeverity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NameKind {
-    ImplicitVariant,
+    ImplicitVariant { suggestion: Option<UstrSpan> },
     Variant,
     Function,
     Subscript,
@@ -73,12 +74,30 @@ impl CompilationWarning {
         }
     }
 
-    pub(super) fn message(self) -> String {
+    pub(super) fn report(self, severity: DiagnosticSeverity) -> Diagnostic {
+        let mut report = Diagnostic::new(severity, self.location(), self.message());
+        if let Self::Capitalization {
+            kind:
+                NameKind::ImplicitVariant {
+                    suggestion: Some((candidate, definition)),
+                },
+            ..
+        } = self
+        {
+            if !definition.is_synthesized() {
+                report = report.context(definition, "Defined here");
+            }
+            report.help = Some(format!("Did you mean `{candidate}`?"));
+        }
+        report
+    }
+
+    fn message(self) -> String {
         match self {
             Self::UnreachableCode { .. } => "unreachable code".to_owned(),
             Self::NeedlessReturn { .. } => "needless return".to_owned(),
             Self::Capitalization { name, kind, .. } => match kind {
-                NameKind::ImplicitVariant => format!(
+                NameKind::ImplicitVariant { .. } => format!(
                     "`{name}` is not in scope and is interpreted as a variant constructor (tags should start with an uppercase letter)"
                 ),
                 NameKind::Variant => {
@@ -133,26 +152,28 @@ pub(crate) fn diagnostics_from_warnings(
                 LintLevel::Warn => DiagnosticSeverity::Warning,
                 LintLevel::Deny => DiagnosticSeverity::Error,
             };
-            Some(ModuleDiagnostic {
-                module_id,
-                source_version,
-                compilation_revision,
-                report: Diagnostic::new(severity, warning.location(), warning.message()),
-            })
+            Some(warning.report(severity))
         })
         .collect();
-    diagnostics.sort_by(|a, b| {
-        let a = &a.report;
-        let b = &b.report;
+    deduplicate_lints(&mut diagnostics);
+    diagnostics
+        .into_iter()
+        .map(|report| ModuleDiagnostic {
+            module_id,
+            source_version,
+            compilation_revision,
+            report,
+        })
+        .collect()
+}
+
+pub(super) fn deduplicate_lints(reports: &mut Vec<Diagnostic>) {
+    reports.sort_by(|a, b| {
         let x = a.primary().location;
         let y = b.primary().location;
         (x.start(), x.end(), &a.message).cmp(&(y.start(), y.end(), &b.message))
     });
-    diagnostics.dedup_by(|a, b| {
-        a.report.primary().location == b.report.primary().location
-            && a.report.message == b.report.message
-    });
-    diagnostics
+    reports.dedup_by(|a, b| a.primary().location == b.primary().location && a.message == b.message);
 }
 
 pub(crate) fn diagnostics_from_error(
@@ -180,7 +201,8 @@ pub(crate) fn error_origin(error: &InternalCompilationError) -> Option<Location>
     use CompilationErrorImpl::*;
     Some(match &**error {
         CompilerLimitExceeded(error) => error.span,
-        ParsingFailed(errors) | DeniedLints(errors) => errors.first()?.1,
+        ParsingFailed(errors) => errors.first()?.1,
+        DeniedLints(reports) => reports.first()?.primary().location,
         NameImportedMultipleTimes { occurrences, .. } => occurrences.first()?.span,
         ImportConflictsWithLocalDefinition {
             definition_span, ..

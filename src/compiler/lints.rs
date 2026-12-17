@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    Location,
+    DiagnosticSeverity, Location,
     ast::{DExprArena, DExprId, ExprKind},
     compilation_error,
-    compiler::diagnostics::CompilationWarning,
+    compiler::diagnostics::{CompilationWarning, deduplicate_lints},
     compiler::error::CompilationError,
     hir::{NodeKind, UNodeArena, UNodeId, result_tail},
     types::mutability::MutType,
@@ -57,15 +57,14 @@ impl LintLevels {
             LintLevel::Allow => false,
             LintLevel::Warn => true,
             LintLevel::Deny => {
-                errors.push((warning.message(), warning.location()));
+                errors.push(warning.report(DiagnosticSeverity::Error));
                 false
             }
         });
         if errors.is_empty() {
             return Ok(());
         }
-        errors.sort_by(|(a, x), (b, y)| (x.start(), x.end(), a).cmp(&(y.start(), y.end(), b)));
-        errors.dedup();
+        deduplicate_lints(&mut errors);
         Err(compilation_error!(DeniedLints(errors)))
     }
 }

@@ -87,7 +87,7 @@ impl Diagnostic {
         self
     }
 
-    fn context(mut self, location: Location, message: impl Into<String>) -> Self {
+    pub(super) fn context(mut self, location: Location, message: impl Into<String>) -> Self {
         if !self.labels.iter().any(|label| label.location == location) {
             self.labels.push(DiagnosticLabel {
                 location,
@@ -134,7 +134,8 @@ impl CompilationError {
         use CompilationErrorImpl::*;
 
         let diagnostic = match self.deref() {
-            ParsingFailed(errors) | DeniedLints(errors) => {
+            DeniedLints(reports) => return reports.clone(),
+            ParsingFailed(errors) => {
                 return errors
                     .iter()
                     .map(|(msg, span)| error(span, msg.clone()))
