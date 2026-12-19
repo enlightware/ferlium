@@ -107,7 +107,7 @@ fn let_chain(n: usize, base: &str) -> String {
 /// whether the innermost type is known or still a variable.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn inferred_types_are_limited_in_height() {
+fn slow_inferred_types_are_limited_in_height() {
     let deepest = TYPE_HEIGHT_LIMIT as usize - 1;
     for base in ["true", "1"] {
         assert_val_eq!(TestSession::new().run(&let_chain(deepest, base)), int(1));
@@ -251,7 +251,7 @@ fn ring_of_joins(n: usize) -> String {
 /// of a written impl, whose effects are checked along every path.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn recursive_types_cost_their_members_not_their_paths() {
+fn slow_recursive_types_cost_their_members_not_their_paths() {
     // The ring has a member for each alias and each payload, so its height is twice its length,
     // plus one for `()`.
     let longest = (TYPE_HEIGHT_LIMIT as usize - 1) / 2;
@@ -329,11 +329,11 @@ fn recursive_groups_are_limited_in_representation_height() {
 /// chain of structs, each holding the previous one, and of the longest recursive group, built 60
 /// levels deep, as its generated `Value` methods take about two calls per level, within the
 /// default call depth. The walks over them cost the compiler and the back ends stack at each level,
-/// so this test checks a stack size for hosts, as `nesting_at_the_limit_compiles` does: run it with
+/// so this test checks a stack size for hosts, as `slow_nesting_at_the_limit_compiles` does: run it with
 /// `RUST_MIN_STACK` set to that size.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn values_at_the_representation_limits_run() {
+fn slow_values_at_the_representation_limits_run() {
     let limit = REPRESENTATION_HEIGHT_LIMIT as usize;
     // As in `struct_chains_are_limited_in_representation_height` and
     // `recursive_groups_are_limited_in_representation_height`.

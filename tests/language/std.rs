@@ -3072,7 +3072,7 @@ fn hash_map_collect_replaces_duplicate_keys() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_map_grows_and_preserves_entries() {
+fn slow_hash_map_grows_and_preserves_entries() {
     let mut session = TestSession::new();
 
     assert_val_eq!(
@@ -3550,7 +3550,7 @@ const DESCENDING: &str = "[20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_set_equality_ignores_insertion_order() {
+fn slow_hash_set_equality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!("set_of({ASCENDING}) == set_of({DESCENDING})")),
         bool(true)
@@ -3559,7 +3559,7 @@ fn hash_set_equality_ignores_insertion_order() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_set_inequality_ignores_insertion_order() {
+fn slow_hash_set_inequality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!("set_of({ASCENDING}) != set_of({DESCENDING})")),
         bool(false)
@@ -3586,7 +3586,7 @@ fn hash_set_equality_rejects_different_lengths() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_map_equality_ignores_insertion_order() {
+fn slow_hash_map_equality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!("map_of({ASCENDING}) == map_of({DESCENDING})")),
         bool(true)
@@ -3595,7 +3595,7 @@ fn hash_map_equality_ignores_insertion_order() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_map_inequality_ignores_insertion_order() {
+fn slow_hash_map_inequality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!("map_of({ASCENDING}) != map_of({DESCENDING})")),
         bool(false)
@@ -3640,7 +3640,7 @@ fn hash_collections_render_their_elements() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_set_hash_ignores_insertion_order() {
+fn slow_hash_set_hash_ignores_insertion_order() {
     // Equal collections are one key of a set.
     assert_val_eq!(
         run_hash_collection(format!(
@@ -3655,7 +3655,7 @@ fn hash_set_hash_ignores_insertion_order() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_map_hash_ignores_insertion_order() {
+fn slow_hash_map_hash_ignores_insertion_order() {
     // Equal collections are one key of a set.
     assert_val_eq!(
         run_hash_collection(format!(
@@ -3681,7 +3681,7 @@ fn hash_set_clone_preserves_value_semantics() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_set_generic_equality_ignores_insertion_order() {
+fn slow_hash_set_generic_equality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!(
             "fn same<T>(a: T, b: T) -> bool where nothing {{ a == b }}
@@ -3693,7 +3693,7 @@ fn hash_set_generic_equality_ignores_insertion_order() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_set_tuple_equality_ignores_insertion_order() {
+fn slow_hash_set_tuple_equality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!(
             "(1, set_of({ASCENDING})) == (1, set_of({DESCENDING}))"
@@ -3704,7 +3704,7 @@ fn hash_set_tuple_equality_ignores_insertion_order() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn hash_map_array_equality_ignores_insertion_order() {
+fn slow_hash_map_array_equality_ignores_insertion_order() {
     assert_val_eq!(
         run_hash_collection(format!("[map_of({ASCENDING})] == [map_of({DESCENDING})]")),
         bool(true)

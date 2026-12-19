@@ -5278,7 +5278,7 @@ fn assignment_selector_return_skips_accessor_opening() {
 /// argument on the way. What computes a value on the way runs where it is written.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_return_opens_only_what_computes_a_value() {
+fn slow_assignment_return_opens_only_what_computes_a_value() {
     let source = |statement: &str| {
         format!(
             r#"

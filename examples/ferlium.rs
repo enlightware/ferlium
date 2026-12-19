@@ -422,7 +422,7 @@ fn print_std_optimization_report() {
 
 fn main() {
     // Compiling source at the nesting limit needs more stack in a debug build than a main thread
-    // has; the test `nesting_at_the_limit_compiles` measures it.
+    // has; the test `slow_nesting_at_the_limit_compiles` measures it.
     let cli = std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(run_cli)

@@ -1,0 +1,4 @@
+[[profile.default.overrides]]
+# Start slow tests early to minimize idle workers at the end of the run.
+filter = 'test(/(^|::)slow_/)'
+priority = 100

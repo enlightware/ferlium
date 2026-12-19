@@ -44,7 +44,7 @@ fn assert_too_deep(error: CompilationError) -> usize {
 /// `f` and the innermost `b` or `int` count, and an `if` or a `for` is a level and its block one.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn nesting_at_the_limit_compiles() {
+fn slow_nesting_at_the_limit_compiles() {
     type Source = fn(usize) -> String;
     let shapes: [(usize, Source, isize); 4] = [
         (

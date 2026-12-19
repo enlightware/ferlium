@@ -3545,7 +3545,7 @@ fn discarded_record_construction_lowers_into_throwaway_temp() {
 /// would exceed the normalization's cap on pass runs, which leaves values behind.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn an_unread_chain_of_nested_values_is_removed_at_once() {
+fn slow_an_unread_chain_of_nested_values_is_removed_at_once() {
     let n = 40;
     let enums = (1..n)
         .map(|i| format!("enum D{i} {{ A(D{}), N }}\n", i - 1))

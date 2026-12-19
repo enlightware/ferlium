@@ -2030,7 +2030,7 @@ fn an_input_that_an_output_gives_holds_the_effects_that_all_give() {
 /// other waiting.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_prerequisite_that_waits_for_a_reader_gives_nothing_before_it() {
+fn slow_a_prerequisite_that_waits_for_a_reader_gives_nothing_before_it() {
     let header = indoc! { r#"
         struct W<A, F>(A, F)
         trait One<Self |-> Out> { fn one(x: Self) -> Out; }
@@ -2474,7 +2474,7 @@ fn a_generic_made_the_same_as_another_is_the_output() {
 /// compiler, reported as one.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_search_without_end_is_a_limit_of_the_compiler() {
+fn slow_a_search_without_end_is_a_limit_of_the_compiler() {
     let growing = indoc! { r#"
         struct P<A, B>(A, B)
         trait Bar<Self> { fn bar(x: Self) -> int; }

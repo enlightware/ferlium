@@ -2979,7 +2979,7 @@ mod tests {
 
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-    fn physical_generic_bodies_execute_without_specialization() {
+    fn slow_physical_generic_bodies_execute_without_specialization() {
         use crate::{
             ExecutionTarget, MirOptimization,
             mir::physical::lower_physical_mir,
