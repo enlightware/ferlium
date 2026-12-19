@@ -244,7 +244,7 @@ fn improvement_head_filter_never_discards_a_successful_same_type_match() {
     use crate::{
         module::LocalTypeDefId,
         std::{array_type::array_type, logic::bool_type},
-        types::r#type::{FnArgType, SubscriptMemberType, SubscriptResultConvention, store_types},
+        types::r#type::{FnArgType, SubscriptMemberConvention, SubscriptMemberType, store_types},
     };
     let span = Location::new_synthesized();
     let var = Type::variable_id;
@@ -265,7 +265,7 @@ fn improvement_head_filter_never_discards_a_successful_same_type_match() {
         var(1),
         Some(SubscriptMemberType::new(
             EffType::empty(),
-            SubscriptResultConvention::AddressorPlace,
+            SubscriptMemberConvention::AddressorPlace,
         )),
         None,
     ));

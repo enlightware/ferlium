@@ -53,9 +53,8 @@ use crate::{
         LocalFunctionId, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody, PendingLocalClone,
         PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex,
         ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMemberKind,
-        TraitId, TypeDefId, TypeDefLookupResult, YieldProvenance,
+        TraitId, TypeDefId, TypeDefLookupResult,
         id::{Id, IdVec},
-        subscript_result_convention,
     },
     parser::location::Location,
     std::{
@@ -75,7 +74,7 @@ use crate::{
         trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{
             ArgumentId, CallImplType, CallResultConvention, FnArgType, FnType, NativeType,
-            SubscriptArgType, SubscriptMemberType, SubscriptResultConvention, SubscriptType,
+            SubscriptArgType, SubscriptMemberConvention, SubscriptMemberType, SubscriptType,
             TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar,
         },
         type_like::TypeLike,
@@ -650,7 +649,7 @@ type SubscriptAccessBuilder<'a> = Box<
 struct SubscriptAccessCallType {
     fn_ty: FnType,
     result_convention: CallResultConvention,
-    provenance: YieldProvenance,
+    provenance: SubscriptMemberConvention,
     /// Whether what runs after the member yielded may fail, as far as is known here.
     slide_failure: SlideFailure,
 }
@@ -671,7 +670,7 @@ struct NamedSubscriptCall {
     node: NodeId,
     ty: Type,
     effects: EffType,
-    provenance: YieldProvenance,
+    provenance: SubscriptMemberConvention,
     /// Whether what runs after the accessor yielded may fail, as far as is known here: whether
     /// its member may. What the accessor evaluates before calling it does not count. Nothing is
     /// known here for an access through a field of a type not known yet: whether it takes a
@@ -2018,11 +2017,15 @@ impl TypeInference {
                 let ty = env.ir_arena[node_id].ty;
                 if env.return_requires_place() {
                     if ty != Type::never() {
-                        self.add_same_type_with_sub_effects_constraint(
+                        let mutable = env
+                            .subscript_member
+                            .is_some_and(|member| member.requires_mutable_place);
+                        self.add_given_place_constraint(
                             ty,
                             sp(*expr),
                             outer_ty,
                             outer_span,
+                            mutable,
                         );
                     }
                 } else {
@@ -2087,11 +2090,12 @@ impl TypeInference {
                     }));
                 }
                 if ty != Type::never() {
-                    self.add_same_type_with_sub_effects_constraint(
+                    self.add_given_place_constraint(
                         ty,
                         operand_span,
                         expected_ty,
                         expected_span,
+                        requires_mutable_place,
                     );
                 }
                 if requires_mutable_place {
@@ -2844,7 +2848,10 @@ impl TypeInference {
         if ty == Type::never() {
             return Ok(node_id);
         }
-        self.add_same_type_with_sub_effects_constraint(ty, expr_span, expected_ty, expected_span);
+        let mutable = env
+            .subscript_member
+            .is_some_and(|member| member.requires_mutable_place);
+        self.add_given_place_constraint(ty, expr_span, expected_ty, expected_span, mutable);
         // Whether a field is a place is only known once it is resolved: elaboration checks it
         // again.
         if !node_may_be_place_reference(env.ir_arena, node_id) {
@@ -2994,7 +3001,7 @@ impl TypeInference {
         let (callee, call_ty, inst_data) =
             self.subscript_member_call_type(env, subscript_id, &definition, mode, name, 2)?;
         debug_assert!(callee.members.iter().flatten().all(|member| {
-            member.result_convention == SubscriptResultConvention::AddressorPlace
+            member.result_convention == SubscriptMemberConvention::AddressorPlace
         }));
         self.add_same_type_with_sub_effects_constraint(
             call_ty.fn_ty.ret,
@@ -3350,7 +3357,7 @@ impl TypeInference {
                 .member(kind)
                 .map(|member| SubscriptMemberFunction {
                     function: FunctionId::new(subscript_id.module, member.function),
-                    result_convention: subscript_result_convention(member.provenance),
+                    result_convention: member.provenance,
                 })
         });
         let callee = SubscriptMemberCallee {
@@ -3534,8 +3541,8 @@ impl TypeInference {
                     subscript.ret,
                     member.effects.clone(),
                 ),
-                result_convention: CallResultConvention::Subscript(convention),
-                provenance: YieldProvenance::from(convention),
+                result_convention: CallResultConvention::Subscript(convention.call_convention()),
+                provenance: convention,
                 slide_failure: SlideFailure::uniform(SlideFailure::member_may_fail(member)),
             });
         }
@@ -3578,14 +3585,8 @@ impl TypeInference {
                     .flatten();
                 let convention = members
                     .map(|member| member.result_convention)
-                    .reduce(|first, second| {
-                        if first == second {
-                            first
-                        } else {
-                            SubscriptResultConvention::YieldedOnce
-                        }
-                    })
-                    .unwrap_or(SubscriptResultConvention::YieldedOnce);
+                    .reduce(SubscriptMemberConvention::join)
+                    .unwrap_or(SubscriptMemberConvention::YieldedOnce);
                 let failure = SlideFailure::of_members(&subscript);
                 (subscript_args, subscript.ret, convention, Some(failure))
             }
@@ -3601,7 +3602,7 @@ impl TypeInference {
                 (
                     subscript_args,
                     self.fresh_type_var_ty(),
-                    SubscriptResultConvention::YieldedOnce,
+                    SubscriptMemberConvention::YieldedOnce,
                     None,
                 )
             }
@@ -3648,8 +3649,8 @@ impl TypeInference {
             members_failure.unwrap_or_else(|| SlideFailure::uniform(!member_effects.cannot_fail()));
         Ok(SubscriptAccessCallType {
             fn_ty: FnType::new(params, ret, member_effects),
-            result_convention: CallResultConvention::Subscript(convention),
-            provenance: YieldProvenance::from(convention),
+            result_convention: CallResultConvention::Subscript(convention.call_convention()),
+            provenance: convention,
             slide_failure,
         })
     }
@@ -3802,7 +3803,7 @@ impl TypeInference {
         mode: MutType,
         combined_effects: EffType,
         expr_span: Location,
-        provenance: YieldProvenance,
+        provenance: SubscriptMemberConvention,
         slide_failure: SlideFailure,
     ) -> NamedSubscriptCall {
         let ret_ty = inst_fn_ty.ret;
@@ -3926,7 +3927,7 @@ impl TypeInference {
             &mut args_node_ids,
             &inst_fn_ty.args,
             &inst_fn_ty.args,
-            CallResultConvention::Subscript(member_ty.result_convention),
+            CallResultConvention::Subscript(member_ty.result_convention.call_convention()),
             expr_span,
             None,
         );
@@ -3940,7 +3941,7 @@ impl TypeInference {
             argument_name_hint_policy: UnnamedArg::None,
             ty: CallImplType::new(
                 inst_fn_ty,
-                CallResultConvention::Subscript(member_ty.result_convention),
+                CallResultConvention::Subscript(member_ty.result_convention.call_convention()),
             ),
             inst_data,
         }));
@@ -4147,7 +4148,7 @@ impl TypeInference {
         expr_span: Location,
         build_body: WithYieldedBodyBuilder<'_>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        if accessor.provenance == YieldProvenance::AddressorPlace {
+        if accessor.provenance.returns_caller_rooted_place() {
             let (env_size, binding) = self.push_yielded_binding(env, accessor.ty, expr_span);
             let place = self.binding_load(env, binding, accessor.ty, expr_span);
             let previous = env.place_aliases.insert(binding, accessor.node);
@@ -4379,10 +4380,9 @@ impl TypeInference {
         let takes = if uses_projection_evidence {
             let member_effects = self.fresh_effect_var_ty();
             projection_effects = Some(member_effects.clone());
-            let member = SubscriptMemberType::new(
-                member_effects.clone(),
-                SubscriptResultConvention::YieldedOnce,
-            );
+            // A field reads like a stored one: its `ref` member does nothing observable once the
+            // reader is done with the place. Its `mut` member may write back after its `yield`.
+            let member = |convention| SubscriptMemberType::new(member_effects.clone(), convention);
             let requirement = |ref_member, mut_member| {
                 PubTypeConstraint::new_projection_subscript_is(
                     ProjectionRequirementKind::All,
@@ -4399,8 +4399,11 @@ impl TypeInference {
             };
             FieldAccessTakes::Answer(self.add_pub_constraint_by_mode(
                 mode,
-                requirement(Some(member.clone()), None),
-                requirement(None, Some(member)),
+                requirement(
+                    Some(member(SubscriptMemberConvention::YieldedQuietly)),
+                    None,
+                ),
+                requirement(None, Some(member(SubscriptMemberConvention::YieldedOnce))),
             ))
         } else {
             self.add_pub_constraint(PubTypeConstraint::new_structural_projection_subscript_is(
@@ -4747,7 +4750,7 @@ impl TypeInference {
                                 node: next_node,
                                 ty: next_ty,
                                 effects: env.ir_arena[next_node].effects.clone(),
-                                provenance: YieldProvenance::YieldedOnce,
+                                provenance: SubscriptMemberConvention::YieldedOnce,
                                 slide_failure,
                             },
                             mode,
@@ -8234,6 +8237,31 @@ impl TypeInference {
     #[allow(dead_code)]
     fn log_debug_effect_constraints(&mut self) {
         self.effects.log_debug_constraints();
+    }
+
+    /// Constrains the type `ty` of the place that a subscript member gives, by `yield` or by
+    /// returning it, to the member's result type `expected`. Through a `mutable` place, the
+    /// caller may replace the stored value, so its type must be exactly the result type, the
+    /// conventions and effects of nested subscripts and callables included; a read-only place
+    /// may only differ in the effects of the callables it holds, which may be fewer.
+    fn add_given_place_constraint(
+        &mut self,
+        ty: Type,
+        span: Location,
+        expected: Type,
+        expected_span: Location,
+        mutable: bool,
+    ) {
+        if !mutable {
+            self.add_same_type_with_sub_effects_constraint(ty, span, expected, expected_span);
+        } else if ty != expected {
+            self.ty_constraints.push(TypeConstraint::SameType {
+                current: ty,
+                current_span: span,
+                expected,
+                expected_span,
+            });
+        }
     }
 
     pub(crate) fn add_same_type_with_sub_effects_constraint(

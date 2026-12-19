@@ -7,8 +7,9 @@ use super::DiagnosticSeverity;
 use crate::{
     CompilationError, Location, SubOrSameType,
     compiler::error::{
-        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, INVALID_FORMAT_BRACES,
-        ImportKind, InfiniteTypeKind, InvalidRecordFieldContext, MUTABILITY_BY_DEFAULT_HINT,
+        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT,
+        FieldAccessSite, INVALID_FORMAT_BRACES, ImportKind, InfiniteTypeKind,
+        InvalidRecordFieldContext, InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT,
         MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT,
         UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
         WhichProductTypeIsNot, applying_impl_unknown_message, effect_arguments_message,
@@ -871,7 +872,14 @@ impl CompilationError {
                 subject,
                 kind,
                 span,
-            } => error(span, kind.message(*subject)),
+            } => {
+                let diagnostic = error(span, kind.message(*subject));
+                if *kind == InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield {
+                    diagnostic.with_help(FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT)
+                } else {
+                    diagnostic
+                }
+            }
             InvalidSubscriptUse { name, kind, span } => error(span, kind.message(*name)),
             InvalidYield { kind, span } => error(span, kind.message().to_string()),
             UnsupportedSubscriptFeature { kind, span } => error(span, kind.message().to_string()),

@@ -12,8 +12,8 @@ use crate::{
         Value,
         physical::{PhysicalSubscriptDefinition, program::ResolvedPhysicalProgram},
     },
-    module::{FunctionId, ModuleEnv, YieldProvenance, id::Id},
-    types::r#type::Type,
+    module::{FunctionId, ModuleEnv, id::Id},
+    types::r#type::{SubscriptResultConvention, Type},
     wasm::{
         abi::{CallAbi, Parameter as ParameterTransport, WasmFunctionId, WasmLocalId, WasmTypeId},
         callable_environment::Environment,
@@ -166,13 +166,13 @@ pub(super) fn member_adapter(
             .modules()
             .env_for(session.expect_fresh_module(target.module)),
     )?;
-    match member.provenance() {
-        YieldProvenance::YieldedOnce => {
+    match member.provenance().call_convention() {
+        SubscriptResultConvention::YieldedOnce => {
             debug_assert!(direct.fallible && direct.output());
             code.instruction(&I::I32Const(0)); // Yielded bodies do not use their MIR @ret slot.
             code.instruction(&I::Call(target_index.as_u32()));
         }
-        YieldProvenance::AddressorPlace => {
+        SubscriptResultConvention::AddressorPlace => {
             if direct.fallible {
                 enter_frame(&mut code, fail, frame, 8);
                 code.instruction(&I::LocalGet(frame.as_u32()));

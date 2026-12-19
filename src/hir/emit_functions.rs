@@ -33,13 +33,14 @@ use crate::{
         elaboration::elaborate_generated_functions,
         emit_hir::{
             ImplStubData, ModuleEmission, PendingModuleFunctions, PubTypeConstraintPtr,
-            add_pending_function_anonymous, borrow_check_and_elaborate_dict, constraint_ptr,
-            default_body_only_effects_in_function_descr, default_output_effects_in_functions,
-            default_unconstrained_types_to_never, first_unbound_type_in_constraints,
-            function_and_associated_lambdas, insert_inst_data_for_function_and_lambdas,
-            instantiate_function_descr_in_place, is_compiler_provided_value_constraint,
-            log_dropped_constraints_module, output_only_effects_to_pure, record_field_uses,
-            refresh_debug_info_for_functions, set_pending_function,
+            add_pending_function_anonymous, borrow_check_and_elaborate_dict, code_after_yield,
+            constraint_ptr, default_body_only_effects_in_function_descr,
+            default_output_effects_in_functions, default_unconstrained_types_to_never,
+            first_unbound_type_in_constraints, function_and_associated_lambdas,
+            insert_inst_data_for_function_and_lambdas, instantiate_function_descr_in_place,
+            is_compiler_provided_value_constraint, log_dropped_constraints_module,
+            output_only_effects_to_pure, record_field_uses, refresh_debug_info_for_functions,
+            set_pending_function, subscript_member_body_contains_yield,
             substitute_and_canonicalize_functions,
         },
         emit_value_impl::value_layout_getters_requirements,
@@ -53,7 +54,7 @@ use crate::{
         ModuleCheckpoint, ModuleEnv, ModuleFunction, ModuleFunctionSpans, PendingFunctionBody,
         PendingModuleFunction, ProjectionKey, QualifiedNameEnv, SubscriptId,
         SubscriptMemberFunctionKind, SubscriptMemberKind, SubscriptSignature, TraitId, Visibility,
-        WrittenWhereClause, YieldProvenance,
+        WrittenWhereClause,
         id::{Id, IdVec},
     },
     std::core_traits_names::VALUE_TRAIT_NAME,
@@ -67,8 +68,8 @@ use crate::{
             alpha_canonicalize_constraint, trait_solver_from_module,
         },
         r#type::{
-            CallResultConvention, FnArgType, FnType, SubscriptArgType, Type, TypeDisplayEnv,
-            TypeInstSubst, TypeVar,
+            CallResultConvention, FnArgType, FnType, SubscriptArgType, SubscriptMemberConvention,
+            Type, TypeDisplayEnv, TypeInstSubst, TypeVar,
         },
         type_constraints::named_type_constraints_in_types,
         type_inference::{
@@ -139,7 +140,7 @@ pub(super) enum EmitFunctionKind {
         subscript_name: Ustr,
         projection_key: Option<ProjectionKey>,
         member_function_kind: SubscriptMemberFunctionKind,
-        provenance: YieldProvenance,
+        provenance: SubscriptMemberConvention,
         requires_mutable_yield: bool,
     },
 }
@@ -148,7 +149,7 @@ pub(super) enum EmitFunctionKind {
 pub(super) struct SubscriptMemberAttachment {
     pub(super) subscript_id: LocalSubscriptId,
     pub(super) is_mut_member: bool,
-    pub(super) provenance: YieldProvenance,
+    pub(super) provenance: SubscriptMemberConvention,
     pub(super) span: Location,
 }
 
@@ -202,28 +203,20 @@ impl EmitFunctionKind {
     fn return_convention(self) -> CallResultConvention {
         match self {
             EmitFunctionKind::Normal => CallResultConvention::Value,
-            EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::YieldedOnce,
-                ..
-            } => CallResultConvention::YIELDED_ONCE,
-            EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::AddressorPlace,
-                ..
-            } => CallResultConvention::ADDRESSOR_PLACE,
+            EmitFunctionKind::SubscriptMember { provenance, .. } => {
+                CallResultConvention::Subscript(provenance.call_convention())
+            }
         }
     }
 
     fn body_expected_ty(self, default: Type) -> Type {
         match self {
-            EmitFunctionKind::Normal => default,
-            EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::YieldedOnce,
-                ..
-            } => Type::unit(),
-            EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::AddressorPlace,
-                ..
-            } => default,
+            EmitFunctionKind::SubscriptMember { provenance, .. }
+                if provenance.requires_yield_driver() =>
+            {
+                Type::unit()
+            }
+            EmitFunctionKind::Normal | EmitFunctionKind::SubscriptMember { .. } => default,
         }
     }
 
@@ -235,14 +228,10 @@ impl EmitFunctionKind {
         match self {
             EmitFunctionKind::Normal => false,
             EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::YieldedOnce,
+                provenance,
                 requires_mutable_yield,
                 ..
-            } => requires_mutable_yield,
-            EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::AddressorPlace,
-                ..
-            } => false,
+            } => provenance.requires_yield_driver() && requires_mutable_yield,
         }
     }
 
@@ -3805,7 +3794,7 @@ where
         } else if matches!(
             kind,
             EmitFunctionKind::SubscriptMember {
-                provenance: YieldProvenance::AddressorPlace,
+                provenance: SubscriptMemberConvention::AddressorPlace,
                 ..
             }
         ) {
@@ -3825,6 +3814,21 @@ where
             )?
         };
         report_needless_returns_in_tail(ty_env.ast_arena, function.body, ty_env.warnings);
+        // A field reads like a stored one: the `ref` member of a field projection must not act
+        // after its `yield`, as every read of the field would then run that code. Refused once
+        // the body is known to yield once in block-structured code.
+        let field_read_acts_after_yield = match kind {
+            EmitFunctionKind::SubscriptMember {
+                subscript_name,
+                projection_key: Some(_),
+                member_function_kind:
+                    SubscriptMemberFunctionKind::Ref | SubscriptMemberFunctionKind::RefMut,
+                ..
+            } if subscript_member_body_contains_yield(function.body, ty_env.ast_arena) => {
+                code_after_yield(function.body, ty_env.ast_arena).map(|span| (subscript_name, span))
+            }
+            _ => None,
+        };
         let held_values = mem::take(&mut ty_env.held_values);
         let yield_node_id =
             ty_env
@@ -3854,6 +3858,13 @@ where
             return Err(internal_compilation_error!(UnsupportedSubscriptFeature {
                 kind: UnsupportedSubscriptFeatureKind::YieldInNonBlockStructuredControlFlow,
                 span: fn_arena[yield_node_id].span,
+            }));
+        }
+        if let Some((subscript_name, span)) = field_read_acts_after_yield {
+            return Err(internal_compilation_error!(InvalidSubscriptDefinition {
+                subject: SubscriptDefinitionSubject::FieldProjection(subscript_name),
+                kind: InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield,
+                span,
             }));
         }
         lambda_functions.drain(..).for_each(|function| {

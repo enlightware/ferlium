@@ -25,7 +25,7 @@ use crate::{
     },
     module::{
         FunctionId, LocalDeclId, LocalDecls, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
-        SubscriptMemberKind, TraitId, id::Id, subscript_result_convention,
+        SubscriptMemberKind, TraitId, id::Id,
     },
     parser::location::Location,
     std::{
@@ -590,7 +590,7 @@ impl UnifiedTypeInference {
                 Some(match &*subscript_ty.data() {
                     TypeKind::Subscript(subscript) => subscript
                         .member(member)
-                        .map(|member| member.result_convention),
+                        .map(|member| member.result_convention.call_convention()),
                     TypeKind::Variable(_) => return Ok(binds_values),
                     _ => None,
                 })
@@ -603,7 +603,11 @@ impl UnifiedTypeInference {
                 let Some(member) = SubscriptMemberKind::for_access(access) else {
                     return Ok(binds_values);
                 };
-                Some(callee.member(member).map(|member| member.result_convention))
+                Some(
+                    callee
+                        .member(member)
+                        .map(|member| member.result_convention.call_convention()),
+                )
             }
             _ => None,
         };
@@ -1837,8 +1841,7 @@ fn declared_field_call(
         required.ret,
         required_member.effects.clone(),
     );
-    let result_convention =
-        CallResultConvention::Subscript(subscript_result_convention(function.provenance));
+    let result_convention = CallResultConvention::Subscript(function.provenance.call_convention());
     let passing = arg_convention(0, fn_ty.args[0].mut_ty.is_mutable(), result_convention);
     // A use of a subscript of the group gets the instance of the member that it calls, as a
     // use by name does.

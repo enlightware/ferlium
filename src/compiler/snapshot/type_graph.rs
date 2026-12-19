@@ -11,7 +11,7 @@ use crate::{
         mutability::MutType,
         r#type::{
             BareNativeTypeB, FnArgType, FnType, NamedType, NativeType, SubscriptArgType,
-            SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type, TypeKind, TypeVar,
+            SubscriptMemberConvention, SubscriptMemberType, SubscriptType, Type, TypeKind, TypeVar,
             store_types,
         },
     },
@@ -66,7 +66,7 @@ pub(crate) struct SnapshotFnType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshotSubscriptMemberType {
     pub(crate) effects: Vec<Effect>,
-    pub(crate) result_convention: SubscriptResultConvention,
+    pub(crate) result_convention: SubscriptMemberConvention,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

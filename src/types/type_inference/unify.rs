@@ -60,7 +60,7 @@ use crate::{
             alpha_canonicalize_types_with_counts, output_effect_fits,
         },
         r#type::{
-            ArgumentId, FnType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
+            ArgumentId, FnType, SubscriptArgType, SubscriptMemberConvention, SubscriptMemberType,
             SubscriptType, TyVarKey, Type, TypeInstSubst, TypeKind, TypeVar, store_type,
         },
         type_inference::substitution::InstSubst,
@@ -2972,7 +2972,7 @@ impl UnifiedTypeInference {
             }
         };
         let member =
-            SubscriptMemberType::new(no_effects(), SubscriptResultConvention::AddressorPlace);
+            SubscriptMemberType::new(no_effects(), SubscriptMemberConvention::AddressorPlace);
         Ok(Some(SubscriptType::new(
             vec![SubscriptArgType::access(receiver_ty)],
             field_ty,
@@ -6194,7 +6194,9 @@ fn merge_subscript_member_requirement(
         (_, None) => {}
         (slot @ None, Some(incoming)) => *slot = Some(incoming),
         (Some(existing), Some(incoming)) => {
-            existing.result_convention = existing.result_convention.max(incoming.result_convention);
+            // Both requirements hold: the member must satisfy the stronger convention.
+            existing.result_convention =
+                existing.result_convention.meet(incoming.result_convention);
         }
     }
 }
@@ -6441,7 +6443,7 @@ mod callable_subtyping_tests {
                 Type::unit(),
                 Some(SubscriptMemberType::new(
                     effects,
-                    SubscriptResultConvention::AddressorPlace,
+                    SubscriptMemberConvention::AddressorPlace,
                 )),
                 None,
             ))
@@ -6592,8 +6594,8 @@ mod callable_subtyping_tests {
         let wide = Type::nullary_function_by_val(int_type());
         let fallible = Type::function_by_val_with_effects([], int_type(), effect(Fallible));
         for convention in [
-            SubscriptResultConvention::AddressorPlace,
-            SubscriptResultConvention::YieldedOnce,
+            SubscriptMemberConvention::AddressorPlace,
+            SubscriptMemberConvention::YieldedOnce,
         ] {
             let member = SubscriptMemberType::new(no_effects(), convention);
             let accessor = |ret, writable: bool| {

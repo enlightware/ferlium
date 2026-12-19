@@ -565,6 +565,7 @@ pub(crate) fn effect_arguments_message(
 }
 
 /// How to satisfy the orphan rule.
+pub(crate) const FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT: &str = "A field read must not act after handing out its value: do the work before the `yield`, write separate `ref` and `mut` members, or use a named subscript";
 pub(crate) const ORPHAN_RULE_HINT: &str = "An implementation of a trait of another module needs an input whose outermost type is defined in this module, with no bare type parameter in the inputs before it; wrap a generic input in a type of this module, or declare the trait's parameters in another order";
 
 /// Why a public contract cannot name a private trait or type.
@@ -922,6 +923,9 @@ pub enum InvalidSubscriptDefinitionKind {
     ProjectionConflictsWithStructuralField,
     DuplicateAttachedMember,
     ScopedMemberMustYieldExactlyOnce,
+    /// The `ref` member of a field projection runs code after its `yield`, which every read of
+    /// the field would run once the reader is done with it.
+    FieldProjectionActsAfterYield,
     AddressorMustReturnExplicitly,
     AddressorReturnMustBePlace,
     AddressorReturnMustBeCallerRooted,
@@ -932,6 +936,7 @@ pub enum InvalidSubscriptDefinitionKind {
 pub enum SubscriptDefinitionSubject {
     Subscript(Ustr),
     SubscriptMember(Ustr),
+    FieldProjection(Ustr),
     AddressorFunction(Option<Ustr>),
 }
 
@@ -940,6 +945,7 @@ impl SubscriptDefinitionSubject {
         match self {
             Self::Subscript(name) => format!("Subscript `{name}`"),
             Self::SubscriptMember(name) => format!("Subscript `{name}` member"),
+            Self::FieldProjection(name) => format!("Field projection `{name}`"),
             Self::AddressorFunction(Some(name)) => format!("Addressor function `{name}`"),
             Self::AddressorFunction(None) => "This addressor function".into(),
         }
@@ -997,6 +1003,9 @@ impl InvalidSubscriptDefinitionKind {
             }
             Self::ScopedMemberMustYieldExactlyOnce => {
                 format!("{subject} must contain exactly one `yield`")
+            }
+            Self::FieldProjectionActsAfterYield => {
+                format!("{subject} acts after its `yield` when read")
             }
             Self::AddressorMustReturnExplicitly => {
                 format!("{subject} must return explicitly")

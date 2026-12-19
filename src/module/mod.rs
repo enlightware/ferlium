@@ -71,7 +71,7 @@ use crate::{
         trait_solver::application_key,
         r#type::{
             ArgumentId, BareNativeType, CallResultConvention, FnArgType, LocalTypeAliasId,
-            NativeType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
+            NativeType, SubscriptArgType, SubscriptMemberConvention, SubscriptMemberType,
             SubscriptType, Type, TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeKind,
             TypeVar,
         },
@@ -168,22 +168,12 @@ pub struct SubscriptId {
     pub subscript: LocalSubscriptId,
 }
 
-/// Provenance class for a subscript member's place-producing function.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum YieldProvenance {
-    /// The member yields a caller-scoped place through a yielded-once accessor body.
-    YieldedOnce,
-    /// The member returns a place rooted in one of its caller-provided arguments.
-    AddressorPlace,
-}
-
 /// Callable implementation and metadata for one access mode of a subscript.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptMember {
     pub function: LocalFunctionId,
-    pub provenance: YieldProvenance,
+    pub provenance: SubscriptMemberConvention,
 }
 
 /// Selected member slot of a subscript bundle.
@@ -430,7 +420,7 @@ impl SubscriptDefinition {
             let member = member?;
             Some(SubscriptMemberType::new(
                 member_effects(member.function),
-                subscript_result_convention(member.provenance),
+                member.provenance,
             ))
         };
         let ty = SubscriptType::new(
@@ -510,26 +500,8 @@ fn subscript_member_type(
         .expect("subscript member function should exist");
     Some(SubscriptMemberType::new(
         function.definition.ty_scheme.ty.effects.clone(),
-        subscript_result_convention(member.provenance),
+        member.provenance,
     ))
-}
-
-impl From<SubscriptResultConvention> for YieldProvenance {
-    fn from(convention: SubscriptResultConvention) -> Self {
-        match convention {
-            SubscriptResultConvention::YieldedOnce => Self::YieldedOnce,
-            SubscriptResultConvention::AddressorPlace => Self::AddressorPlace,
-        }
-    }
-}
-
-pub(crate) fn subscript_result_convention(
-    provenance: YieldProvenance,
-) -> SubscriptResultConvention {
-    match provenance {
-        YieldProvenance::YieldedOnce => SubscriptResultConvention::YieldedOnce,
-        YieldProvenance::AddressorPlace => SubscriptResultConvention::AddressorPlace,
-    }
 }
 
 /// A reference to a definition, consisting of the module ID and the definition index within that module.
@@ -1051,7 +1023,7 @@ impl Module {
                 self.name_function_with_visibility(function, name.into(), Visibility::Module);
                 let member = Some(SubscriptMember {
                     function,
-                    provenance: YieldProvenance::AddressorPlace,
+                    provenance: SubscriptMemberConvention::AddressorPlace,
                 });
                 if mutable {
                     subscript.mut_member = member;
@@ -1085,7 +1057,7 @@ impl Module {
             function.definition.ty_scheme.ty.ret,
             function.definition.ty_scheme.ty.effects,
             function.definition.result_convention,
-            YieldProvenance::AddressorPlace,
+            SubscriptMemberConvention::AddressorPlace,
         );
         let function_name = disambiguated_subscript_member_function_name(
             name.as_str(),
@@ -1096,7 +1068,7 @@ impl Module {
         self.name_function_with_visibility(function, function_name.into(), Visibility::Module);
         let member = SubscriptMember {
             function,
-            provenance: YieldProvenance::AddressorPlace,
+            provenance: SubscriptMemberConvention::AddressorPlace,
         };
         let mut subscript = SubscriptDefinition::resolved(signature);
         subscript.ref_member = Some(member.clone());

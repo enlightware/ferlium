@@ -2410,7 +2410,8 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             )
         });
         let inst_fn_args = subscript_ty.member_args(access_mode);
-        let result_convention = CallResultConvention::Subscript(member_ty.result_convention);
+        let result_convention =
+            CallResultConvention::Subscript(member_ty.result_convention.call_convention());
         let passing = arg_convention(0, inst_fn_args[0].mut_ty.is_mutable(), result_convention);
         SubscriptApply(b(hir::SubscriptApplication {
             subscript,

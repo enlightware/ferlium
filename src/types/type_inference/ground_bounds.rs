@@ -19,8 +19,8 @@ use crate::{
         effects::EffType,
         mutability::MutType,
         r#type::{
-            FnArgType, SubscriptArgType, SubscriptMemberType, SubscriptResultConvention,
-            SubscriptType, Type, TypeKind, TypeLimitExceeded, store_types,
+            FnArgType, SubscriptArgType, SubscriptMemberType, SubscriptType, Type, TypeKind,
+            TypeLimitExceeded, store_types,
         },
         type_like::TypeLike,
     },
@@ -833,23 +833,12 @@ fn member_bound(
     operation: BoundOperation,
 ) -> Option<SubscriptMemberType> {
     use BoundOperation::*;
-    use SubscriptResultConvention::*;
     match (left, right) {
         (Some(left), Some(right)) => Some(SubscriptMemberType {
             effects: operation.effects(&left.effects, &right.effects),
             result_convention: match operation {
-                Join if left.result_convention == AddressorPlace
-                    && right.result_convention == AddressorPlace =>
-                {
-                    AddressorPlace
-                }
-                Join => YieldedOnce,
-                Meet if left.result_convention == YieldedOnce
-                    && right.result_convention == YieldedOnce =>
-                {
-                    YieldedOnce
-                }
-                Meet => AddressorPlace,
+                Join => left.result_convention.join(right.result_convention),
+                Meet => left.result_convention.meet(right.result_convention),
             },
         }),
         (left, right) => match operation {
@@ -867,7 +856,7 @@ mod tests {
         std::{logic::bool_type, math::int_type},
         types::{
             effects::{EffectVar, PrimitiveEffect, effect, no_effects},
-            r#type::{FnType, SubscriptType, TypeVar},
+            r#type::{FnType, SubscriptMemberConvention, SubscriptType, TypeVar},
         },
     };
     use ustr::ustr;
@@ -1250,7 +1239,7 @@ mod tests {
 
     #[test]
     fn ground_bounds_subscripts_match_independent_read_write_model() {
-        use SubscriptResultConvention::*;
+        use SubscriptMemberConvention::*;
         // The same independent value/behavior sets as the callable model. A
         // result contract allows reads from this set; a mutable member also
         // allows writing every member of the set, requiring reverse inclusion.
@@ -1262,28 +1251,27 @@ mod tests {
             (Type::nullary_function_by_val(int_type()), 12),
             (Type::nullary_function_by_val(bool_type()), 20),
         ];
-        // Member contracts independently record effect bits and whether the
-        // result remains valid beyond a scoped yield (caller-rooted addressor).
+        // Member contracts independently record effect bits and how strong their
+        // convention is: a caller-rooted addressor (0), a quiet yield (1) or a
+        // yield (2). A stronger one satisfies a weaker one.
         let members = [
             None,
-            Some((0_u8, false)),
-            Some((0, true)),
-            Some((1, false)),
-            Some((1, true)),
+            Some((0_u8, 0_u8)),
+            Some((0, 1)),
+            Some((0, 2)),
+            Some((1, 0)),
+            Some((1, 1)),
+            Some((1, 2)),
         ];
-        let to_member = |member: Option<(u8, bool)>| {
-            member.map(|(effects, addressor)| {
+        let to_member = |member: Option<(u8, u8)>| {
+            member.map(|(effects, convention)| {
                 SubscriptMemberType::new(
                     if effects == 0 {
                         no_effects()
                     } else {
                         effect(PrimitiveEffect::Fallible)
                     },
-                    if addressor {
-                        AddressorPlace
-                    } else {
-                        YieldedOnce
-                    },
+                    [AddressorPlace, YieldedQuietly, YieldedOnce][usize::from(convention)],
                 )
             })
         };
@@ -1302,10 +1290,10 @@ mod tests {
             }
         }
         let permits =
-            |actual: Option<(u8, bool)>, expected: Option<(u8, bool)>| match (actual, expected) {
+            |actual: Option<(u8, u8)>, expected: Option<(u8, u8)>| match (actual, expected) {
                 (_, None) => true,
                 (None, _) => false,
-                (Some((ae, aa)), Some((ee, ea))) => ae & ee == ae && (!ea || aa),
+                (Some((ae, ac)), Some((ee, ec))) => ae & ee == ae && ac <= ec,
             };
         let relation: Vec<Vec<_>> = universe
             .iter()
@@ -1385,7 +1373,7 @@ mod tests {
             (Type::nullary_function_by_val(int_type()), 12),
             (Type::nullary_function_by_val(bool_type()), 20),
         ];
-        let member = SubscriptMemberType::new(no_effects(), SubscriptResultConvention::YieldedOnce);
+        let member = SubscriptMemberType::new(no_effects(), SubscriptMemberConvention::YieldedOnce);
         let flags = [[false, false], [false, true], [true, false], [true, true]];
         let mut universe = vec![(Type::never(), None)];
         for (arg, read) in arguments {

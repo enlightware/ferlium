@@ -5,10 +5,8 @@
 
 use crate::{
     hir::dictionary::DictionaryReq,
-    module::{
-        FunctionId, Module, ModuleEnv, ModuleId, SubscriptId, SubscriptMember, YieldProvenance,
-        id::Id,
-    },
+    module::{FunctionId, Module, ModuleEnv, ModuleId, SubscriptId, SubscriptMember, id::Id},
+    types::r#type::SubscriptMemberConvention,
 };
 
 use super::EvidenceEnvironmentLayout;
@@ -18,7 +16,7 @@ use super::evidence::PhysicalEvidenceReferences;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalSubscriptMember {
     function: FunctionId,
-    provenance: YieldProvenance,
+    provenance: SubscriptMemberConvention,
 }
 
 impl PhysicalSubscriptMember {
@@ -26,7 +24,7 @@ impl PhysicalSubscriptMember {
         self.function
     }
 
-    pub(crate) fn provenance(self) -> YieldProvenance {
+    pub(crate) fn provenance(self) -> SubscriptMemberConvention {
         self.provenance
     }
 }

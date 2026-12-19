@@ -3674,7 +3674,7 @@ mod tests {
         hir::native_functions::NativeOptionalFnN,
         module::{
             Module, ModuleEnv, Path, SubscriptDefinition, SubscriptMember, SubscriptSignature,
-            TraitDictionaryEntry, Visibility, YieldProvenance, id::IdVec,
+            TraitDictionaryEntry, Visibility, id::IdVec,
         },
         std::{
             STD_MODULE_ID, buffer::expected_primitives, math::int_type, option::option_type,
@@ -3682,7 +3682,7 @@ mod tests {
         },
         types::effects::no_effects,
         types::{
-            r#type::{ArgumentId, SubscriptType},
+            r#type::{ArgumentId, SubscriptMemberConvention, SubscriptType},
             type_like::TypeLike,
         },
     };
@@ -4350,7 +4350,7 @@ mod tests {
         let mut subscript = SubscriptDefinition::resolved(signature);
         subscript.ref_member = Some(SubscriptMember {
             function,
-            provenance: YieldProvenance::YieldedOnce,
+            provenance: SubscriptMemberConvention::YieldedOnce,
         });
         module.add_subscript(ustr("optional_subscript"), subscript, Visibility::Module);
         assert_eq!(session.register_module(path, module), module_id);

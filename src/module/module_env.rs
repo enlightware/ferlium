@@ -17,7 +17,7 @@ use crate::{
         FunctionId, GenericScope, Module, ModuleFunction, ModuleId, Modules, ProjectionEntry,
         ProjectionKey, ProjectionOrigin, ProjectionReceiverKey, SubscriptId,
         SubscriptMemberFunctionKind, TraitId, Traits, TypeDefId, TypeDefSlots, Visibility,
-        YieldProvenance, disambiguated_subscript_member_function_name, id::Id, path::Path,
+        disambiguated_subscript_member_function_name, id::Id, path::Path,
         stable_generated_name_hash, type_alias_name::find_generic_alias_name_with,
     },
     std::{STD_MODULE_ID, core_traits_names::TRIVIAL_COPY_TRAIT_NAME},
@@ -25,8 +25,8 @@ use crate::{
         effects::{EffType, EffectVar},
         r#trait::{Trait, TraitAssociatedConstIndex, TraitMethodIndex},
         r#type::{
-            BareNativeTypeB, FnArgType, NativeType, Type, TypeAliasEntry, TypeAliases, TypeDef,
-            TypeDefSlot, TypeVar,
+            BareNativeTypeB, FnArgType, NativeType, SubscriptMemberConvention, Type,
+            TypeAliasEntry, TypeAliases, TypeDef, TypeDefSlot, TypeVar,
         },
         type_properties::{TypeDefEnv, TypePropertyEnv, trivial_copy_impl_key},
         type_scheme::PubTypeConstraint,
@@ -169,6 +169,9 @@ pub(crate) struct QualifiedNameEnv<'m> {
     /// The names of the type and effect variables that a readable name writes, if a source names
     /// them; a variable without a name is written by its position, as an identity writes them all.
     var_names: Option<VarNames<'m>>,
+    /// Whether this writes an identity, which tells apart types that a readable name does not:
+    /// a subscript member that yields quietly from one that yields.
+    pub(crate) writes_identity: bool,
 }
 
 type VarNames<'m> = (&'m FxHashMap<TypeVar, Ustr>, &'m FxHashMap<EffectVar, Ustr>);
@@ -179,6 +182,7 @@ impl<'m> QualifiedNameEnv<'m> {
             current,
             modules,
             var_names: None,
+            writes_identity: false,
         }
     }
 
@@ -191,6 +195,7 @@ impl<'m> QualifiedNameEnv<'m> {
             current: self.current,
             modules: self.modules,
             var_names: Some((scope.ty_var_names(), scope.eff_var_names())),
+            writes_identity: false,
         }
     }
 
@@ -199,6 +204,7 @@ impl<'m> QualifiedNameEnv<'m> {
     fn positional(self) -> Self {
         Self {
             var_names: None,
+            writes_identity: true,
             ..self
         }
     }
@@ -632,7 +638,7 @@ impl<'m> QualifiedNameEnv<'m> {
         readable_subscript_name: &str,
         member_kind: SubscriptMemberFunctionKind,
         definition: &CallableDefinition,
-        provenance: YieldProvenance,
+        provenance: SubscriptMemberConvention,
     ) -> String {
         let ty_scheme = &definition.ty_scheme;
         let fn_ty = &ty_scheme.ty;

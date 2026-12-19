@@ -62,7 +62,7 @@ use crate::{
         never::Never,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
         r#type::{
-            ArgumentId, CallImplType, FnArgType, SubscriptResultConvention, Type, TypeDisplayEnv,
+            ArgumentId, CallImplType, FnArgType, SubscriptMemberConvention, Type, TypeDisplayEnv,
             TypeVar,
         },
         type_like::{
@@ -981,7 +981,7 @@ impl SubscriptMemberCallee {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubscriptMemberFunction {
     pub function: FunctionId,
-    pub result_convention: SubscriptResultConvention,
+    pub result_convention: SubscriptMemberConvention,
 }
 
 /// Call a statically known function.

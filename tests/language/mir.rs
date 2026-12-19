@@ -4034,21 +4034,21 @@ fn failing_slide_after_an_owned_read_propagates() {
 fn transfers_out_of_a_failing_projection_propagate() {
     let mut session = TestSession::new();
     session.allow_experimental();
-    // `p.y` stays open while the later argument transfers out; its slide then fails, and the
+    // `p->[y]` stays open while the later argument transfers out; its slide then fails, and the
     // transferred value must be dropped.
     let head = "struct P { a: [int], d: int, e: int }\n\
-        subscript P.y(self) -> [int] { ref { let local = self.a; yield local; idiv(1, self.d); () } }\n\
-        subscript P.z(self) -> [int] { ref { let local = self.a; yield local; idiv(1, self.e); () } }\n\
+        subscript y(p: P) -> [int] { ref { let local = p.a; yield local; idiv(1, p.d); () } }\n\
+        subscript z(p: P) -> [int] { ref { let local = p.a; yield local; idiv(1, p.e); () } }\n\
         fn combine(a: [int], b: [int]) -> [int] { a }\n";
     for body in [
-        "fn read(p: P) -> [int] { combine(p.y, return [3]) }",
-        "fn read(p: P) -> [int] { loop { combine(p.y, break [p.d]) } }",
-        "fn read(p: P) -> Option<[int]> { combine(p.y, return Some([p.d])); None }",
-        "fn read(p: P) -> [int] { loop { combine(p.y, if p.d == 0 { break [1] } else { return [2] }) } }",
+        "fn read(p: P) -> [int] { combine(p->[y], return [3]) }",
+        "fn read(p: P) -> [int] { loop { combine(p->[y], break [p.d]) } }",
+        "fn read(p: P) -> Option<[int]> { combine(p->[y], return Some([p.d])); None }",
+        "fn read(p: P) -> [int] { loop { combine(p->[y], if p.d == 0 { break [1] } else { return [2] }) } }",
         // Nested projections, the inner one succeeding: a transfer leaves through the outermost
         // projection it crosses.
-        "fn read(p: P) -> [int] { combine(p.y, combine(p.z, return [3])) }",
-        "fn read(p: P) -> [int] { combine(p.y, loop { combine(p.z, break [p.d]) }) }",
+        "fn read(p: P) -> [int] { combine(p->[y], combine(p->[z], return [3])) }",
+        "fn read(p: P) -> [int] { combine(p->[y], loop { combine(p->[z], break [p.d]) }) }",
     ] {
         let src = format!("{head}{body}\nread(P {{ a: [1], d: 0, e: 1 }})");
         assert_eq!(
@@ -4059,21 +4059,21 @@ fn transfers_out_of_a_failing_projection_propagate() {
     }
     // When the slides succeed, the transfers complete.
     for (body, expected) in [
-        ("fn read(p: P) -> [int] { combine(p.y, return [3]) }", 3),
+        ("fn read(p: P) -> [int] { combine(p->[y], return [3]) }", 3),
         (
-            "fn read(p: P) -> [int] { loop { combine(p.y, break [p.d + 1]) } }",
+            "fn read(p: P) -> [int] { loop { combine(p->[y], break [p.d + 1]) } }",
             2,
         ),
         (
-            "fn read(p: P) -> [int] { loop { combine(p.y, if p.d == 0 { break [1] } else { return [4] }) } }",
+            "fn read(p: P) -> [int] { loop { combine(p->[y], if p.d == 0 { break [1] } else { return [4] }) } }",
             4,
         ),
         (
-            "fn read(p: P) -> [int] { combine(p.y, combine(p.z, return [3])) }",
+            "fn read(p: P) -> [int] { combine(p->[y], combine(p->[z], return [3])) }",
             3,
         ),
         (
-            "fn read(p: P) -> [int] { combine(p.z, loop { combine(p.y, break [p.d]) }) }",
+            "fn read(p: P) -> [int] { combine(p->[z], loop { combine(p->[y], break [p.d]) }) }",
             5,
         ),
     ] {
@@ -4084,7 +4084,7 @@ fn transfers_out_of_a_failing_projection_propagate() {
     let src = format!(
         "{head}trait Comb<T> {{ fn comb(a: T, b: T) -> T; }}\n\
         impl Comb for [int] {{ fn comb(a: [int], b: [int]) -> [int] {{ a }} }}\n\
-        fn read(r, f) {{ comb(r.y, return f()) }}\n\
+        fn read(r, f) {{ comb(r->[y], return f()) }}\n\
         read(P {{ a: [1], d: 0, e: 1 }}, || [5])"
     );
     assert_eq!(session.fail_run(&src), SourceFailureKind::DivisionByZero);
@@ -4114,9 +4114,9 @@ fn values_transferred_out_of_a_failing_projection_are_destroyed() {
                 fn drop(a: &mut Probe) {{ loop {{}} }}\n\
             }}\n\
             struct P {{ a: [int], d: int }}\n\
-            subscript P.y(self) -> [int] {{ ref {{ let local = self.a; yield local; idiv(1, self.d); () }} }}\n\
+            subscript y(p: P) -> [int] {{ ref {{ let local = p.a; yield local; idiv(1, p.d); () }} }}\n\
             fn combine(a: [int], b: [int]) -> [int] {{ a }}\n\
-            fn read(p: P) -> Probe {{ combine(p.y, return {value}); {value} }}\n\
+            fn read(p: P) -> Probe {{ combine(p->[y], return {value}); {value} }}\n\
             read(P {{ a: [1], d: 0 }})"
         );
         let output = session.compile(&src);
@@ -4141,14 +4141,17 @@ fn values_transferred_out_of_a_failing_projection_are_destroyed() {
 fn failing_projection_slide_after_a_generic_result_propagates() {
     let mut session = TestSession::new();
     session.allow_experimental();
-    // `s` is generic over the field type and needs only `Comb` for it: dropping its result when
-    // `y`'s slide fails requires `Value` too.
+    // `s` is generic over the field type and needs only `Grab` for it: dropping its result when
+    // the slide of `y`'s `mut` member fails requires `Value` too. A field's `ref` member cannot
+    // fail after its `yield`: it may not act there.
     let src = "struct P { a: [int], d: int }\n\
-        subscript P.x(self) -> [int] { ref { let local = self.a; yield local; () } }\n\
-        subscript P.y(self) -> [int] { ref { let local = self.a; yield local; idiv(1, self.d); () } }\n\
-        trait Comb<T> { fn comb(a: T, b: T) -> T; }\n\
-        impl Comb for [int] { fn comb(a: [int], b: [int]) -> [int] { a } }\n\
-        fn s(r) { comb(r.x, r.y) }\n\
+        subscript P.y(self) -> [int] {\n\
+            ref { let local = self.a; yield local }\n\
+            mut { let mut local = self.a; yield local; idiv(1, self.d); self.a = local }\n\
+        }\n\
+        trait Grab<T> { fn grab(a: &mut T) -> T; }\n\
+        impl Grab for [int] { fn grab(a: &mut [int]) -> [int] { a } }\n\
+        fn s(mut r) { grab(r.y) }\n\
         s(P { a: [1], d: 0 })";
     assert_eq!(session.fail_run(src), SourceFailureKind::DivisionByZero);
 }

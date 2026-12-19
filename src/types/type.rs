@@ -578,6 +578,64 @@ impl SubscriptResultConvention {
     }
 }
 
+/// How a subscript member gives its place, and whether anything observable may run once its
+/// caller is done with it: the convention of a member's type.
+///
+/// From strongest to weakest: a member that returns a place has no slide; one that yields
+/// quietly runs nothing after its `yield` but leaving its scopes (dropping its locals); one that
+/// yields may run any code after its `yield`. A stronger member satisfies a weaker expectation.
+/// Whether a slide is quiet is a fact of the member's type, not of how it is called: calls know
+/// only [`SubscriptResultConvention`], which [`Self::call_convention`] gives.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SubscriptMemberConvention {
+    /// Returns a caller-rooted place: nothing runs once the caller is done with it.
+    AddressorPlace,
+    /// Yields a place, and after its `yield` only leaves its scopes.
+    YieldedQuietly,
+    /// Yields a place, and may run any code after its `yield`.
+    YieldedOnce,
+}
+
+impl SubscriptMemberConvention {
+    /// How a call to a member of this convention gives its result.
+    pub fn call_convention(self) -> SubscriptResultConvention {
+        match self {
+            Self::AddressorPlace => SubscriptResultConvention::AddressorPlace,
+            Self::YieldedQuietly | Self::YieldedOnce => SubscriptResultConvention::YieldedOnce,
+        }
+    }
+
+    pub fn requires_yield_driver(self) -> bool {
+        self.call_convention().requires_yield_driver()
+    }
+
+    pub fn returns_caller_rooted_place(self) -> bool {
+        self.call_convention().returns_caller_rooted_place()
+    }
+
+    /// Whether nothing observable runs once the caller is done with the place: the member
+    /// returns it, or its slide only leaves its scopes.
+    pub fn slide_is_quiet(self) -> bool {
+        self != Self::YieldedOnce
+    }
+
+    /// Whether a member of this convention can be used where `expected` is asked.
+    pub fn can_satisfy(self, expected: Self) -> bool {
+        self <= expected
+    }
+
+    /// The strongest convention that both satisfy.
+    pub fn join(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    /// The weakest convention that satisfies both.
+    pub fn meet(self, other: Self) -> Self {
+        self.min(other)
+    }
+}
+
 /// How a selected callable implementation yields its result.
 ///
 /// Borrow-returning conventions are call-result conventions, not first-class
@@ -741,7 +799,7 @@ impl CallImplType {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, new)]
 pub struct SubscriptMemberType {
     pub effects: EffType,
-    pub result_convention: SubscriptResultConvention,
+    pub result_convention: SubscriptMemberConvention,
 }
 
 impl SubscriptMemberType {
@@ -1190,7 +1248,7 @@ where
         |arg, f| arg.fmt_with(f, env),
         |ty, f| ty.fmt_with(f, env),
     )?;
-    fmt_subscript_type_members(subscript, f, |effects, explicit, f| {
+    fmt_subscript_type_members(subscript, f, false, |effects, explicit, f| {
         let effects = env.displayed_effects(effects);
         if explicit && effects.is_empty() {
             write!(f, " ! ()")
@@ -1211,7 +1269,7 @@ fn fmt_subscript_type_with_qualified_name_env(
         |arg, f| arg.fmt_with(f, env),
         |ty, f| ty.fmt_with(f, env),
     )?;
-    fmt_subscript_type_members(subscript, f, |effects, explicit, f| {
+    fmt_subscript_type_members(subscript, f, env.writes_identity, |effects, explicit, f| {
         if effects.is_empty() {
             if explicit {
                 write!(f, " ! ()")?;
@@ -1279,18 +1337,34 @@ fn fmt_subscript_type_signature(
 fn fmt_subscript_type_members(
     subscript: &SubscriptType,
     f: &mut fmt::Formatter,
+    writes_identity: bool,
     mut fmt_effects: impl FnMut(&EffType, bool, &mut fmt::Formatter) -> fmt::Result,
 ) -> fmt::Result {
-    let mut fmt_member =
-        |name: &str, member: &SubscriptMemberType, explicit: bool, f: &mut fmt::Formatter| {
-            write!(f, " {name}")?;
-            if member.result_convention == SubscriptResultConvention::AddressorPlace {
-                write!(f, " place")?;
-            }
-            fmt_effects(&member.effects, explicit, f)
-        };
+    let mut fmt_member = |name: &str,
+                          member: &SubscriptMemberType,
+                          explicit: bool,
+                          f: &mut fmt::Formatter| {
+        write!(f, " {name}")?;
+        match member.result_convention {
+            SubscriptMemberConvention::AddressorPlace => write!(f, " place")?,
+            SubscriptMemberConvention::YieldedQuietly if writes_identity => write!(f, " quiet")?,
+            SubscriptMemberConvention::YieldedQuietly | SubscriptMemberConvention::YieldedOnce => {}
+        }
+        fmt_effects(&member.effects, explicit, f)
+    };
+    // A readable type does not write quietness: a field's `ref` member is always quiet, a written
+    // type never is. An identity does.
+    let written_alike = |left: &SubscriptMemberType, right: &SubscriptMemberType| {
+        if writes_identity {
+            left == right
+        } else {
+            left.effects == right.effects
+                && left.result_convention.call_convention()
+                    == right.result_convention.call_convention()
+        }
+    };
     match (&subscript.ref_member, &subscript.mut_member) {
-        (Some(ref_member), Some(mut_member)) if ref_member == mut_member => {
+        (Some(ref_member), Some(mut_member)) if written_alike(ref_member, mut_member) => {
             fmt_member("ref mut", ref_member, false, f)
         }
         (ref_member, mut_member) => {
@@ -4202,7 +4276,7 @@ mod tests {
         );
     }
 
-    fn test_subscript_member(result_convention: SubscriptResultConvention) -> SubscriptMemberType {
+    fn test_subscript_member(result_convention: SubscriptMemberConvention) -> SubscriptMemberType {
         SubscriptMemberType::new(EffType::empty(), result_convention)
     }
 
@@ -4211,7 +4285,7 @@ mod tests {
             vec![FnArgType::new_by_val(arg).into()],
             ret,
             Some(test_subscript_member(
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             None,
         )
@@ -4222,10 +4296,10 @@ mod tests {
             vec![FnArgType::new_by_val(arg).into()],
             ret,
             Some(test_subscript_member(
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             Some(test_subscript_member(
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
         )
     }
@@ -4280,7 +4354,7 @@ mod tests {
             } else {
                 &mut expected.mut_member
             };
-            member.as_mut().unwrap().result_convention = SubscriptResultConvention::YieldedOnce;
+            member.as_mut().unwrap().result_convention = SubscriptMemberConvention::YieldedOnce;
             UnifiedTypeInference::default()
                 .unify_sub_type(
                     Type::subscript_type(actual.clone()),
@@ -4388,7 +4462,7 @@ mod tests {
             bool_type(),
             None,
             Some(test_subscript_member(
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
         ));
 
@@ -4409,11 +4483,11 @@ mod tests {
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_variable(effect_var),
-                SubscriptResultConvention::YieldedOnce,
+                SubscriptMemberConvention::YieldedOnce,
             )),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Write),
-                SubscriptResultConvention::YieldedOnce,
+                SubscriptMemberConvention::YieldedOnce,
             )),
         ));
 
@@ -4428,11 +4502,11 @@ mod tests {
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Read),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Write),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
         ));
         let ref_only_expected = Type::subscript_type(SubscriptType::new(
@@ -4440,7 +4514,7 @@ mod tests {
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Read),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             None,
         ));
@@ -4459,11 +4533,11 @@ mod tests {
             bool_type(),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Write),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             Some(SubscriptMemberType::new(
                 EffType::single_primitive(PrimitiveEffect::Write),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
         ));
         let result = UnifiedTypeInference::default().unify_sub_type(
@@ -4485,7 +4559,7 @@ mod tests {
             Type::variable(ret_var),
             Some(SubscriptMemberType::new(
                 EffType::single_variable(effect_var),
-                SubscriptResultConvention::YieldedOnce,
+                SubscriptMemberConvention::YieldedOnce,
             )),
             None,
         ));
@@ -5170,9 +5244,9 @@ mod tests {
             function(MutType::constant(), pure.clone()),
             function(MutType::mutable(), pure.clone()),
             function(MutType::constant(), fallible.clone()),
-            subscript(pure.clone(), SubscriptResultConvention::AddressorPlace),
-            subscript(fallible, SubscriptResultConvention::AddressorPlace),
-            subscript(pure, SubscriptResultConvention::YieldedOnce),
+            subscript(pure.clone(), SubscriptMemberConvention::AddressorPlace),
+            subscript(fallible, SubscriptMemberConvention::AddressorPlace),
+            subscript(pure, SubscriptMemberConvention::YieldedOnce),
             TypeKind::Record(vec![(ustr("a"), root)]),
             TypeKind::Record(vec![(ustr("b"), root)]),
             TypeKind::Variant(vec![(ustr("a"), root)]),

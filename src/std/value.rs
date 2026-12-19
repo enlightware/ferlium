@@ -4209,7 +4209,7 @@ mod tests {
     fn functions_and_subscripts_use_the_callable_layout() {
         let session = CompilerSession::new();
         let env = session.module_env();
-        use crate::types::r#type::{SubscriptMemberType, SubscriptResultConvention, SubscriptType};
+        use crate::types::r#type::{SubscriptMemberConvention, SubscriptMemberType, SubscriptType};
 
         let word_size = u32::try_from(mem::size_of::<usize>()).unwrap();
         let word_align = u32::try_from(mem::align_of::<usize>()).unwrap();
@@ -4225,7 +4225,7 @@ mod tests {
             Type::variable_id(1),
             Some(SubscriptMemberType::new(
                 EffType::empty(),
-                SubscriptResultConvention::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )),
             None,
         ));

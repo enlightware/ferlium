@@ -14,12 +14,12 @@ use ferlium::{
     },
     format::FormatWith,
     hir::{ENodeArena, ENodeId, NodeKind},
-    module::{ShowModuleWithOptions, YieldProvenance, id::Id},
+    module::{ShowModuleWithOptions, id::Id},
     parse_module_and_expr,
     std::{array::int_array_type, math::int_type},
     types::{
         effects::{PrimitiveEffect, effect, no_effects},
-        r#type::TypeKind,
+        r#type::{SubscriptMemberConvention, TypeKind},
     },
 };
 use indoc::{formatdoc, indoc};
@@ -414,8 +414,14 @@ fn subscript_member_without_yield_is_addressor_place() {
     let ref_member = subscript.ref_member.as_ref().unwrap();
     let mut_member = subscript.mut_member.as_ref().unwrap();
     assert_eq!(ref_member.function, mut_member.function);
-    assert_eq!(ref_member.provenance, YieldProvenance::AddressorPlace);
-    assert_eq!(mut_member.provenance, YieldProvenance::AddressorPlace);
+    assert_eq!(
+        ref_member.provenance,
+        SubscriptMemberConvention::AddressorPlace
+    );
+    assert_eq!(
+        mut_member.provenance,
+        SubscriptMemberConvention::AddressorPlace
+    );
     let function = module
         .get_function_by_id(ref_member.function)
         .expect("subscript member function should exist");
@@ -2750,15 +2756,14 @@ fn each_field_known_once_types_are_solved_takes_the_instance_of_its_own_requirem
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_field_known_once_types_are_solved_holds_what_leaves_as_one_known_at_once() {
+    // Only the `mut` member of a field may act after its `yield`.
     let subscript = |after_yield: &str| {
         formatdoc! { "
             struct S(int)
             subscript S.a(self) -> int {{
                 ref {{
                     let n = self.0;
-                    yield n;
-                    {after_yield}
-                    ()
+                    yield n
                 }}
                 mut {{
                     let mut n = self.0;
@@ -2769,8 +2774,9 @@ fn a_field_known_once_types_are_solved_holds_what_leaves_as_one_known_at_once() 
             }}
         " }
     };
-    // The subscript fails after yielding if the field is then zero: the initial value of the
-    // field for an access that adds one to it, and for one that reads it.
+    // The `mut` member fails after yielding if the field is then zero: the initial value of the
+    // field for an access that adds one to it, and for one that reads it, which takes the `ref`
+    // member and so cannot fail.
     let stored = ("struct S { a: int }".to_string(), ["S { a: 3 }"; 2], false);
     let pure = (subscript(""), ["S(3)"; 2], false);
     let failing = (subscript("let k = idiv(1, n);"), ["S(-1)", "S(0)"], true);
@@ -2831,6 +2837,7 @@ fn a_field_known_once_types_are_solved_holds_what_leaves_as_one_known_at_once() 
                         {body}
                     }}
                 " };
+                let needs_value = needs_value && adds;
                 let published = signature(&mut experimental_session(), &src, "go");
                 assert_eq!(
                     published.contains("where R: Value"),
@@ -2881,6 +2888,156 @@ fn assert_invalid_record_field(src: &str, expected_ctx: InvalidRecordFieldContex
     match experimental_session().fail_compilation(src).into_inner() {
         CompilationErrorImpl::InvalidRecordField { ctx, .. } if ctx == expected_ctx => {}
         other => panic!("expected invalid record field error, got {other:?}"),
+    }
+}
+
+/// A field reads like a stored one: the `ref` member of a field projection does nothing after
+/// its `yield` but leave its blocks, which may drop a temporary that it yields into. Effects
+/// before the `yield` are allowed, and so is a `mut` member that writes back after it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_projection_reads_like_a_stored_field() {
+    for (members, expected) in [
+        // Returns a place: no slide.
+        ("ref { self.c[0] } mut { self.c[0] }", 9),
+        // Yields a temporary, with or without a trailing `;` or `()`.
+        (
+            "ref { let n = self.c[0] + 1; yield n } mut { self.c[0] }",
+            10,
+        ),
+        (
+            "ref { let n = self.c[0] + 1; yield n; } mut { self.c[0] }",
+            10,
+        ),
+        (
+            "ref { let n = self.c[0] + 1; yield n; () } mut { self.c[0] }",
+            10,
+        ),
+        // Acts before its `yield`, and nested blocks that end with it.
+        (
+            "ref { let n = idiv(self.c[0], 1); { yield n } } mut { self.c[0] }",
+            9,
+        ),
+        // The `mut` member writes back after its `yield`.
+        (
+            "ref { let n = self.c[0]; yield n } mut { let mut n = self.c[0]; yield n; self.c[0] = n }",
+            9,
+        ),
+    ] {
+        let src = formatdoc! { "
+            struct P {{ c: [int] }}
+            subscript P.x(self) -> int {{ {members} }}
+            fn get(p) {{ p.x }}
+            let mut p = P {{ c: [1] }};
+            p.x = 9;
+            get(p)
+        " };
+        assert_val_eq!(experimental_session().run(&src), int(expected), "{members}");
+    }
+}
+
+/// The `ref` member of a field projection that acts after its `yield` is refused where it is
+/// declared, at what follows the `yield`; a named subscript may.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_projection_that_acts_after_its_yield_when_read_is_refused() {
+    for (members, after) in [
+        (
+            "ref { let n = self.a; yield n; panic(\"x\") }",
+            "panic(\"x\")",
+        ),
+        ("ref { let n = self.a; yield n; idiv(n, 1) }", "idiv(n, 1)"),
+        (
+            "ref { let n = self.a; yield n; let k = n + 1; }",
+            "let k = n + 1;",
+        ),
+        ("ref { let n = self.a; yield n; loop {} }", "loop {}"),
+        (
+            "ref { let n = self.a; yield n; let k = self.a; }",
+            "let k = self.a;",
+        ),
+        ("ref { let n = self.a; { yield n; 1 }; }", "1"),
+        // A shared body also serves reads.
+        ("ref mut { yield self.a; self.a = 2 }", "self.a = 2"),
+        // What follows the `yield` in its own block runs first.
+        (
+            "ref { let n = self.a; { yield n; idiv(n, 1) }; idiv(n, 2) }",
+            "idiv(n, 1)",
+        ),
+    ] {
+        let src = formatdoc! { "
+            struct S {{ a: int }}
+            subscript S.x(self) -> int {{ {members} }}
+            0
+        " };
+        match experimental_session().fail_compilation(&src).into_inner() {
+            CompilationErrorImpl::InvalidSubscriptDefinition {
+                subject,
+                kind,
+                span,
+            } => {
+                assert_eq!(
+                    subject,
+                    SubscriptDefinitionSubject::FieldProjection(ustr("x"))
+                );
+                assert_eq!(
+                    kind,
+                    InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield
+                );
+                assert_eq!(
+                    &src[span.start_usize()..span.end_usize()],
+                    after,
+                    "{members}"
+                );
+            }
+            other => panic!("expected a refused field projection for {members}, got {other:?}"),
+        }
+    }
+    // A named subscript is not restricted.
+    let src = indoc! { r#"
+        struct S { a: int }
+        subscript x(s: S) -> int { ref { let n = s.a; yield n; let k = n + 1; } }
+        S { a: 4 }->[x]
+    "# };
+    assert_val_eq!(experimental_session().run(src), int(4));
+}
+
+/// A mutable member lets its caller replace the stored value, so the place that it gives has
+/// exactly its result type: storage of a subscript that returns a place, or that yields quietly,
+/// cannot be given as one that a caller may replace by a subscript that yields.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mutable_member_gives_a_place_of_exactly_its_result_type() {
+    for (stored, member) in [
+        ("quiet", "ref { let n = p.a; yield n }"),
+        ("addr", "ref { p.a }"),
+    ] {
+        let src = formatdoc! { "
+            struct Box<T>(T)
+            struct P {{ a: int }}
+            type Reader = subscript(&mut P) -> int ref ! ();
+            subscript {stored}(p: &mut P) -> int {{ {member} }}
+            subscript noisy(p: &mut P) -> int {{ ref {{ let n = p.a; yield n; p.a = 7 }} }}
+            fn make() {{ Box({stored}) }}
+            subscript replace(p: &mut P) -> Reader {{
+                mut {{
+                    let mut b = make();
+                    yield b.0;
+                    let s = b.0;
+                    let n = p->[s];
+                }}
+            }}
+            let mut p = P {{ a: 1 }};
+            p->[replace] = noisy;
+            p.a
+        " };
+        assert!(
+            matches!(
+                experimental_session().fail_compilation(&src).into_inner(),
+                CompilationErrorImpl::TypeMismatch { .. }
+            ),
+            "{stored}"
+        );
     }
 }
 
@@ -9312,8 +9469,7 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
         subscript S.val(self) -> int {
             ref {
                 let n = self.a;
-                yield n;
-                panic("ref")
+                yield n
             }
             mut {
                 let mut n = self.a;
@@ -9322,6 +9478,7 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
             }
         }
     "# };
+    // A field's `ref` member does not act after its `yield`, so a read of `s.val` holds nothing.
     for access in ["x->[cell]", "s.val"] {
         for (lambda, held) in [
             ("let w = |v| { v += 1; make() };", ""),
@@ -9332,6 +9489,7 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
                 " where R: Value",
             ),
         ] {
+            let held = if access == "s.val" { "" } else { held };
             let fails = if held.is_empty() { "" } else { "fallible, " };
             let src = formatdoc! { r#"
                 {subscripts}

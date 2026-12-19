@@ -134,6 +134,32 @@ That place must belong to a local that the member owns and that lives until the 
 A `mut` member must yield a mutable place.
 For now, the `yield` path must be block-structured: the `yield` may be nested in blocks, but not inside conditionals, matches, or loops.
 
+A custom projection reads like a stored field, so its `ref` member has no epilogue: nothing may follow its `yield`.
+It can still compute a temporary before the `yield` and yield it:
+
+```ferlium,experimental
+struct Celsius { kelvin: float }
+
+subscript Celsius.degrees(self) -> float {
+    ref {
+        let degrees = self.kelvin - 273.15;
+        yield degrees
+    }
+    mut {
+        let mut degrees = self.kelvin - 273.15;
+        yield degrees;
+        self.kelvin = degrees + 273.15
+    }
+}
+
+let mut t = Celsius { kelvin: 300.0 };
+t.degrees = 20.0;
+t.degrees
+```
+
+Its `mut` member may write back after its `yield`, as above.
+A projection whose reads must act after the access, for example to record it, must be a named subscript instead.
+
 ## First-class subscripts
 
 Subscripts can be stored in variables and passed around as values.

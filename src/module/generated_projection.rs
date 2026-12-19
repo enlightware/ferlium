@@ -9,8 +9,7 @@ use crate::{
     module::{
         LocalSubscriptId, Module, ModuleEnv, ModuleFunction, ModuleId, ProjectionIndex,
         ProjectionOrigin, QualifiedNameEnv, SubscriptDefinition, SubscriptId, SubscriptMember,
-        SubscriptMemberFunctionKind, SubscriptSignature, TraitId, TypeDefId, Visibility,
-        YieldProvenance, id::Id,
+        SubscriptMemberFunctionKind, SubscriptSignature, TraitId, TypeDefId, Visibility, id::Id,
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -18,7 +17,9 @@ use crate::{
     },
     types::{
         effects::EffType,
-        r#type::{CallResultConvention, FnArgType, FnType, Type, TypeKind},
+        r#type::{
+            CallResultConvention, FnArgType, FnType, SubscriptMemberConvention, Type, TypeKind,
+        },
         type_scheme::PubTypeConstraint,
     },
 };
@@ -219,7 +220,7 @@ impl Module {
                 &readable_subscript_name,
                 SubscriptMemberFunctionKind::RefMut,
                 &definition,
-                YieldProvenance::AddressorPlace,
+                SubscriptMemberConvention::AddressorPlace,
             )
         };
         let function = self.add_function_anonymous(ModuleFunction::new_structural_field_addressor(
@@ -230,7 +231,7 @@ impl Module {
         self.name_function_with_visibility(function, function_name.into(), Visibility::Module);
         let member = SubscriptMember {
             function,
-            provenance: YieldProvenance::AddressorPlace,
+            provenance: SubscriptMemberConvention::AddressorPlace,
         };
         let mut subscript = SubscriptDefinition::resolved(signature);
         subscript.ref_member = Some(member.clone());

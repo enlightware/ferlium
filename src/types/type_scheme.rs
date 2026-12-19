@@ -35,7 +35,7 @@ use crate::{
         r#trait::Trait,
         trait_solver::TraitSolver,
         r#type::{
-            SubscriptArgType, SubscriptMemberType, SubscriptResultConvention, SubscriptType, Type,
+            SubscriptArgType, SubscriptMemberConvention, SubscriptMemberType, SubscriptType, Type,
             TypeDisplayEnv, TypeInstSubst, TypeVar,
         },
         type_inference::{
@@ -297,7 +297,7 @@ impl PubTypeConstraint {
         ret_ty: Type,
     ) -> Self {
         let member =
-            SubscriptMemberType::new(no_effects(), SubscriptResultConvention::AddressorPlace);
+            SubscriptMemberType::new(no_effects(), SubscriptMemberConvention::AddressorPlace);
         Self::ProjectionSubscriptIs {
             origin: ConstraintOrigin::default(),
             requirement: ProjectionRequirementKind::Structural,

@@ -18,7 +18,7 @@ use ferlium::{
     hir::{ENodeArena, ENodeId, NodeKind},
     module::{
         ConcreteTraitImplKey, Module, ShowModuleWithOptions, SubscriptMemberKind,
-        TraitDictionaryEntry, YieldProvenance,
+        TraitDictionaryEntry,
     },
     std::{core_traits_names::VALUE_TRAIT_NAME, std_module},
     types::effects::{EffType, PrimitiveEffect, effect, effects, no_effects},
@@ -30,7 +30,7 @@ use ferlium::std::logic::bool_type;
 use ferlium::std::math::{Int, float_type, int_type};
 use ferlium::std::string::string_type;
 use ferlium::types::r#trait::Trait;
-use ferlium::types::r#type::{Type, tuple_type};
+use ferlium::types::r#type::{SubscriptMemberConvention, Type, tuple_type};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::*;
@@ -739,7 +739,7 @@ fn array_index_is_registered_as_source_addressor_subscript() {
         (SubscriptMemberKind::Mut, &subscript.mut_member, "mut"),
     ] {
         let member = member.as_ref().unwrap();
-        assert_eq!(member.provenance, YieldProvenance::AddressorPlace);
+        assert_eq!(member.provenance, SubscriptMemberConvention::AddressorPlace);
         let function = module
             .get_function_by_id(member.function)
             .expect("std array_index subscript member function id should be valid");
@@ -775,8 +775,14 @@ fn buffer_slot_is_registered_as_native_addressor_subscript() {
     let ref_member = subscript.ref_member.as_ref().unwrap();
     let mut_member = subscript.mut_member.as_ref().unwrap();
     assert_eq!(ref_member.function, mut_member.function);
-    assert_eq!(ref_member.provenance, YieldProvenance::AddressorPlace);
-    assert_eq!(mut_member.provenance, YieldProvenance::AddressorPlace);
+    assert_eq!(
+        ref_member.provenance,
+        SubscriptMemberConvention::AddressorPlace
+    );
+    assert_eq!(
+        mut_member.provenance,
+        SubscriptMemberConvention::AddressorPlace
+    );
 
     let buffer_slot = module
         .get_function_by_id(ref_member.function)

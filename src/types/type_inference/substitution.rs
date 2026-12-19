@@ -665,7 +665,7 @@ fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
             };
             let convention = SubscriptMemberKind::for_access(app.mut_member)
                 .and_then(|member| subscript.member(member))
-                .map(|member| member.result_convention);
+                .map(|member| member.result_convention.call_convention());
             (convention, app.ty.result_convention)
         }
         hir::NodeKind::StaticApply(app) => {
@@ -674,7 +674,7 @@ fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
             };
             let convention = SubscriptMemberKind::for_access(callee.access)
                 .and_then(|member| callee.member(member))
-                .map(|member| member.result_convention);
+                .map(|member| member.result_convention.call_convention());
             (convention, app.ty.result_convention)
         }
         _ => return false,

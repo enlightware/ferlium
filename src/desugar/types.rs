@@ -13,9 +13,9 @@ use crate::module::{TypeItem, WrittenType, id::Id};
 use crate::std::{array::array_type_def, value::NO_DERIVE_VALUE_ATTRIBUTE};
 use crate::types::never::reject_reserved_name;
 use crate::types::r#type::{
-    BareNativeTypeB, NamedType, PRIVATE_REPR_ATTRIBUTE, SubscriptArgType, SubscriptMemberType,
-    SubscriptResultConvention, SubscriptType, TypeAliasEntry, TypeDef as HirTypeDef, TypeKind,
-    store_types,
+    BareNativeTypeB, NamedType, PRIVATE_REPR_ATTRIBUTE, SubscriptArgType,
+    SubscriptMemberConvention, SubscriptMemberType, SubscriptType, TypeAliasEntry,
+    TypeDef as HirTypeDef, TypeKind, store_types,
 };
 use crate::types::type_substitution::{instantiate_type, instantiate_type_in_graph};
 
@@ -924,7 +924,7 @@ fn desugar_subscript_members(
 ) -> Result<SubscriptType, InternalCompilationError> {
     let mut effects = |effects| holes.effects(effects, generic_eff_params);
     let member =
-        |effects| SubscriptMemberType::new(effects, SubscriptResultConvention::YieldedOnce);
+        |effects| SubscriptMemberType::new(effects, SubscriptMemberConvention::YieldedOnce);
     let (ref_member, mut_member) = match &subscript_type.members {
         // Written once, the effects are one for both members.
         ast::PSubscriptTypeMembers::Shared(mode, shared) => {

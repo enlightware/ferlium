@@ -77,7 +77,7 @@ use crate::{
         LocalImplId, LocalSubscriptId, Module, ModuleEnv, ModuleFunction, ModuleId,
         Path as ModulePath, PendingGeneratedStructuralProjectionSubscripts, PendingModuleFunction,
         ProjectionKey, QualifiedNameEnv, SubscriptMemberFunctionKind, TraitImpl, UModuleFunction,
-        Visibility, YieldProvenance, build_capturing_dictionary_value, build_dictionary_value,
+        Visibility, build_capturing_dictionary_value, build_dictionary_value,
         check_public_signatures, dictionary_capture_plan, id::Id,
     },
     std::{
@@ -92,7 +92,7 @@ use crate::{
         coherence::{check_module_coherence, check_trait_impl},
         effects::{EffType, EffectVar, EffectsInstSubst},
         trait_solver::{TraitSolver, trait_solver_from_module},
-        r#type::{FnType, Type, TypeKind, TypeVar},
+        r#type::{FnType, SubscriptMemberConvention, Type, TypeKind, TypeVar},
         type_inference::unify::UnifiedTypeInference,
         type_like::TypeLike,
         type_mapper::{BitmapInstantiationMapper, EffectErasingMapper, TypeMapper},
@@ -738,7 +738,7 @@ impl<'a> ModuleImplementationEmission<'a> {
 fn subscript_member_attachments(
     subscript_id: LocalSubscriptId,
     kind: SubscriptMemberFunctionKind,
-    provenance: YieldProvenance,
+    provenance: SubscriptMemberConvention,
     span: Location,
 ) -> Vec<SubscriptMemberAttachment> {
     let members = match kind {
@@ -757,18 +757,58 @@ fn subscript_member_attachments(
         .collect()
 }
 
+/// The convention of a subscript member, from its body: without `yield`, it returns a place;
+/// with one that nothing but leaving its blocks follows, it yields quietly; otherwise it yields.
 fn subscript_member_provenance(
     member: &ast::SubscriptMember<ast::Desugared>,
     arena: &ast::DExprArena,
-) -> YieldProvenance {
-    if subscript_member_body_contains_yield(member.body, arena) {
-        YieldProvenance::YieldedOnce
+) -> SubscriptMemberConvention {
+    if !subscript_member_body_contains_yield(member.body, arena) {
+        SubscriptMemberConvention::AddressorPlace
+    } else if code_after_yield(member.body, arena).is_none() {
+        SubscriptMemberConvention::YieldedQuietly
     } else {
-        YieldProvenance::AddressorPlace
+        SubscriptMemberConvention::YieldedOnce
     }
 }
 
-fn subscript_member_body_contains_yield(expr: ast::DExprId, arena: &ast::DExprArena) -> bool {
+/// Where code that runs after the `yield` in `expr`, which contains it, starts, if any: the
+/// first statement that follows it in the innermost block on its way that has one, or the
+/// expression it is under if that is not a block. A unit literal and a block of such do nothing, such as the unit that a block
+/// whose last statement ends with `;` ends with.
+pub(super) fn code_after_yield(expr: ast::DExprId, arena: &ast::DExprArena) -> Option<Location> {
+    fn does_nothing(expr: ast::DExprId, arena: &ast::DExprArena) -> bool {
+        match &arena[expr].kind {
+            ast::ExprKind::Literal(_, ty) => *ty == Type::unit(),
+            ast::ExprKind::Block(exprs) => exprs.iter().all(|expr| does_nothing(*expr, arena)),
+            _ => false,
+        }
+    }
+    match &arena[expr].kind {
+        ast::ExprKind::Yield(_) => None,
+        ast::ExprKind::Block(exprs) => {
+            let Some(index) = exprs
+                .iter()
+                .position(|expr| subscript_member_body_contains_yield(*expr, arena))
+            else {
+                unreachable!("a block on the way to a `yield` contains it");
+            };
+            // What follows the `yield` within the statement that holds it runs first.
+            code_after_yield(exprs[index], arena).or_else(|| {
+                exprs[index + 1..]
+                    .iter()
+                    .find(|expr| !does_nothing(**expr, arena))
+                    .map(|next| arena[*next].span)
+            })
+        }
+        _ => Some(arena[expr].span),
+    }
+}
+
+pub(super) fn subscript_member_body_contains_yield(
+    expr: ast::DExprId,
+    arena: &ast::DExprArena,
+) -> bool {
     use ast::ExprKind::*;
 
     match &arena[expr].kind {

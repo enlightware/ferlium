@@ -11,9 +11,9 @@ use crate::{
     module::{
         LocalFunctionId, LocalSubscriptId, Module, ModuleEnv, ProjectionKey, ProjectionOrigin,
         SubscriptDefinition as ModuleSubscriptDefinition, SubscriptMember as ModuleSubscriptMember,
-        SubscriptMemberFunctionKind, SubscriptMemberKind, TypeDefId, Visibility, YieldProvenance,
+        SubscriptMemberFunctionKind, SubscriptMemberKind, TypeDefId, Visibility,
     },
-    types::r#type::{SubscriptArgType, Type, TypeKind},
+    types::r#type::{SubscriptArgType, SubscriptMemberConvention, Type, TypeKind},
 };
 
 pub(super) fn predeclare_subscripts(
@@ -315,7 +315,7 @@ pub(super) fn attach_subscript_member(
     subscript_id: LocalSubscriptId,
     function: LocalFunctionId,
     is_mut_member: bool,
-    provenance: YieldProvenance,
+    provenance: SubscriptMemberConvention,
     span: Location,
 ) -> Result<(), InternalCompilationError> {
     let member = ModuleSubscriptMember {
