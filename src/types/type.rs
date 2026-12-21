@@ -548,44 +548,14 @@ where
     arg.ty.fmt_with(f, env)
 }
 
-/// How a subscript member exposes its projected place.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SubscriptResultConvention {
-    /// A scoped, callee-rooted yielded place. It must be consumed through a
-    /// `WithYielded` driver and cannot escape as caller-rooted storage.
-    YieldedOnce,
-    /// A caller-rooted place, used by selected native or source subscript
-    /// member implementations. This is the strongest subscript result
-    /// convention because it can also satisfy scoped-yield consumers.
-    AddressorPlace,
-}
-
-impl SubscriptResultConvention {
-    pub fn returns_caller_rooted_place(self) -> bool {
-        matches!(self, Self::AddressorPlace)
-    }
-
-    pub fn requires_yield_driver(self) -> bool {
-        matches!(self, Self::YieldedOnce)
-    }
-
-    pub fn can_satisfy(self, expected: Self) -> bool {
-        match expected {
-            Self::YieldedOnce => matches!(self, Self::YieldedOnce | Self::AddressorPlace),
-            Self::AddressorPlace => matches!(self, Self::AddressorPlace),
-        }
-    }
-}
-
 /// How a subscript member gives its place, and whether anything observable may run once its
-/// caller is done with it: the convention of a member's type.
+/// caller is done with it: the convention of a member's type, and of a call of that member.
 ///
 /// From strongest to weakest: a member that returns a place has no slide; one that yields
 /// quietly runs nothing after its `yield` but leaving its scopes (dropping its locals); one that
 /// yields may run any code after its `yield`. A stronger member satisfies a weaker expectation.
-/// Whether a slide is quiet is a fact of the member's type, not of how it is called: calls know
-/// only [`SubscriptResultConvention`], which [`Self::call_convention`] gives.
+/// A place that is yielded, quietly or not, is callee-rooted: it must be consumed through a
+/// `WithYielded` driver and cannot escape as caller-rooted storage.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SubscriptMemberConvention {
@@ -598,20 +568,12 @@ pub enum SubscriptMemberConvention {
 }
 
 impl SubscriptMemberConvention {
-    /// How a call to a member of this convention gives its result.
-    pub fn call_convention(self) -> SubscriptResultConvention {
-        match self {
-            Self::AddressorPlace => SubscriptResultConvention::AddressorPlace,
-            Self::YieldedQuietly | Self::YieldedOnce => SubscriptResultConvention::YieldedOnce,
-        }
-    }
-
     pub fn requires_yield_driver(self) -> bool {
-        self.call_convention().requires_yield_driver()
+        matches!(self, Self::YieldedQuietly | Self::YieldedOnce)
     }
 
     pub fn returns_caller_rooted_place(self) -> bool {
-        self.call_convention().returns_caller_rooted_place()
+        matches!(self, Self::AddressorPlace)
     }
 
     /// Whether nothing observable runs once the caller is done with the place: the member
@@ -650,12 +612,13 @@ pub enum CallResultConvention {
     Value,
     /// Statically zero-sized result, with no caller-provided result storage.
     NoValue,
-    Subscript(SubscriptResultConvention),
+    Subscript(SubscriptMemberConvention),
 }
 
 impl CallResultConvention {
-    pub const YIELDED_ONCE: Self = Self::Subscript(SubscriptResultConvention::YieldedOnce);
-    pub const ADDRESSOR_PLACE: Self = Self::Subscript(SubscriptResultConvention::AddressorPlace);
+    pub const YIELDED_ONCE: Self = Self::Subscript(SubscriptMemberConvention::YieldedOnce);
+    pub const YIELDED_QUIETLY: Self = Self::Subscript(SubscriptMemberConvention::YieldedQuietly);
+    pub const ADDRESSOR_PLACE: Self = Self::Subscript(SubscriptMemberConvention::AddressorPlace);
 
     pub fn returns_borrow(self) -> bool {
         matches!(self, Self::Subscript(_))
@@ -682,7 +645,7 @@ impl CallResultConvention {
     pub fn can_satisfy(self, expected: Self) -> bool {
         match (self, expected) {
             (Self::Value, Self::Value) | (Self::NoValue, Self::NoValue) => true,
-            (Self::Subscript(SubscriptResultConvention::AddressorPlace), Self::Value) => true,
+            (Self::Subscript(SubscriptMemberConvention::AddressorPlace), Self::Value) => true,
             (Self::Subscript(current), Self::Subscript(expected)) => current.can_satisfy(expected),
             _ => false,
         }
@@ -792,6 +755,14 @@ impl CallImplType {
 
     pub fn effects(&self) -> &EffType {
         &self.fn_ty.effects
+    }
+
+    /// Whether the slide of a call of this type may fail: what runs once the caller is done
+    /// with the place that the call yields. A quiet slide only leaves scopes, and a call that
+    /// does not yield has none; what can fail in these runs before the place is given.
+    pub fn slide_may_fail(&self) -> bool {
+        self.result_convention == CallResultConvention::YIELDED_ONCE
+            && !self.effects().cannot_fail()
     }
 }
 
@@ -1359,8 +1330,8 @@ fn fmt_subscript_type_members(
             left == right
         } else {
             left.effects == right.effects
-                && left.result_convention.call_convention()
-                    == right.result_convention.call_convention()
+                && left.result_convention.returns_caller_rooted_place()
+                    == right.result_convention.returns_caller_rooted_place()
         }
     };
     match (&subscript.ref_member, &subscript.mut_member) {

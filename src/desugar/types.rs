@@ -913,8 +913,8 @@ fn desugar_subscript_arg(ty: Type, mut_ty: Option<ast::PMutType>) -> SubscriptAr
 }
 
 /// The subscript type of the desugared signature `args` and `ret`, with the members written in
-/// `subscript_type`. A written member is a yielded one, which every member of its kind
-/// satisfies.
+/// `subscript_type`. A written member is one that yields, which every member of its kind
+/// satisfies: quietly for `ref`, as no `ref` member acts after its `yield`.
 fn desugar_subscript_members(
     subscript_type: &ast::PSubscriptType,
     args: Vec<SubscriptArgType>,
@@ -923,23 +923,25 @@ fn desugar_subscript_members(
     holes: &mut Holes,
 ) -> Result<SubscriptType, InternalCompilationError> {
     let mut effects = |effects| holes.effects(effects, generic_eff_params);
-    let member =
+    let reads =
+        |effects| SubscriptMemberType::new(effects, SubscriptMemberConvention::YieldedQuietly);
+    let writes =
         |effects| SubscriptMemberType::new(effects, SubscriptMemberConvention::YieldedOnce);
     let (ref_member, mut_member) = match &subscript_type.members {
         // Written once, the effects are one for both members.
         ast::PSubscriptTypeMembers::Shared(mode, shared) => {
             let shared = effects(shared)?;
             (
-                mode.ref_member.then(|| member(shared.clone())),
-                mode.mut_member.then(|| member(shared)),
+                mode.ref_member.then(|| reads(shared.clone())),
+                mode.mut_member.then(|| writes(shared)),
             )
         }
         ast::PSubscriptTypeMembers::Separate {
             ref_member,
             mut_member,
         } => (
-            Some(member(effects(ref_member)?)),
-            Some(member(effects(mut_member)?)),
+            Some(reads(effects(ref_member)?)),
+            Some(writes(effects(mut_member)?)),
         ),
     };
     Ok(SubscriptType::new(args, ret, ref_member, mut_member))

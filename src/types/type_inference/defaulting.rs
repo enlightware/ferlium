@@ -18,13 +18,10 @@ use crate::{
     containers::b,
     hir::{
         self, FieldAccessTakes, FnInstData, NodeArena, NodeId, NodeKind, StaticCallee,
-        borrow_checker::{
-            BorrowContext, argument_snapshots, bound_place_needs_snapshot, call_arguments,
-        },
-        function::arg_convention,
+        borrow_checker::call_arguments, function::arg_convention,
     },
     module::{
-        FunctionId, LocalDeclId, LocalDecls, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
+        FunctionId, LocalDecls, ModuleEnv, PendingTakeLocalValueMode, ProjectionIndex,
         SubscriptMemberKind, TraitId, id::Id,
     },
     parser::location::Location,
@@ -38,7 +35,7 @@ use crate::{
     types::{
         mutability::MutType,
         trait_solver::{DeclaredFieldUse, TraitSolver, TraitSolverProbe},
-        r#type::{ArgumentId, CallImplType, CallResultConvention, FnType, Type, TypeKind, TypeVar},
+        r#type::{CallImplType, CallResultConvention, FnType, Type, TypeKind, TypeVar},
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
         type_scheme::PubTypeConstraint,
@@ -252,11 +249,6 @@ struct DefaultingProgressKey {
     retained_bound_count: usize,
 }
 
-/// The type variables of `constraint` that determine its other ones. A record's type determines
-/// its fields' but not conversely, so `B: { mass: A }` does not tie `B` to a signature that holds
-/// only `A`, and `A` is not free to default while `B` is unknown. The same holds for a tuple and
-/// its elements and for a trait's inputs and outputs. All the variables of a variant constraint
-/// determine each other, as variants have their own defaulting.
 /// Whether how the call `kind` passes its arguments is decided once types are solved: a call
 /// through a value, or of the member of a subscript that an access takes.
 fn passing_waits_for_types(kind: &NodeKind) -> bool {
@@ -267,6 +259,11 @@ fn passing_waits_for_types(kind: &NodeKind) -> bool {
     }
 }
 
+/// The type variables of `constraint` that determine its other ones. A record's type determines
+/// its fields' but not conversely, so `B: { mass: A }` does not tie `B` to a signature that holds
+/// only `A`, and `A` is not free to default while `B` is unknown. The same holds for a tuple and
+/// its elements and for a trait's inputs and outputs. All the variables of a variant constraint
+/// determine each other, as variants have their own defaulting.
 fn determining_ty_vars(constraint: &PubTypeConstraint) -> Vec<TypeVar> {
     match constraint {
         PubTypeConstraint::TupleAtIndexIs { tuple_ty, .. } => tuple_ty.inner_ty_vars(),
@@ -426,11 +423,11 @@ impl UnifiedTypeInference {
     /// Resolves what the body under `root` leaves open until types are known, and activates
     /// the `Value` constraints that are still needed.
     ///
-    /// Where modes are known, the pending arguments are placed, and the calls through values
-    /// take their member and pass their arguments as their callee takes them: what follows sees
-    /// them as elaboration will. The values of `held_values` whose slides are known to may fail
-    /// get their `Value`. Modes are all known once types are published, at `stage`; before,
-    /// what waits for one is left to the next call.
+    /// Where modes are known, the calls through values take their member and pass their
+    /// arguments as their callee takes them: what follows sees them as elaboration will. The
+    /// values of `held_values` whose slides are known to may fail get their `Value`. Modes are
+    /// all known once types are published, at `stage`: how each binding of a place holds it
+    /// is decided then, once. Before, what waits for a mode is left to the next call.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_body_and_activate_value_constraints(
         &mut self,
@@ -444,15 +441,20 @@ impl UnifiedTypeInference {
     ) -> Result<(), InternalCompilationError> {
         self.activate_compiler_derived_value_constraint_leaves(value_trait_id, env)?;
         self.substitute_in_local_decls_in_place(locals.as_mut_slice())?;
-        let mut needs_value = Vec::new();
-        hir::argument::place_arguments(arena, root, locals, &mut needs_value);
-        for node in needs_value {
-            let node = &arena[node];
-            self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
-        }
         self.settle_held_values(arena, held_values, stage, value_trait_id, env)?;
         let mut calls = Vec::new();
-        let binds_values = self.set_value_call_passing(arena, root, locals, &mut calls, env)?;
+        self.set_value_call_passing(arena, root, &mut calls, env)?;
+        if stage == SettlementStage::Published {
+            // Modes, members and field answers are known, and calls pass their arguments as
+            // elaboration will see them: how each binding of a place holds it is decided
+            // here, once.
+            let mut copied = Vec::new();
+            hir::argument::settle_place_bindings(arena, root, locals, env.modules, &mut copied)?;
+            for (binding, source) in copied {
+                let (ty, span) = (locals[binding].ty, arena[source].span);
+                self.add_copied_value_constraint(value_trait_id, ty, span, env)?;
+            }
+        }
         for local in &mut *locals {
             // A local demands the `Value` witness for either of two independent reasons, and both
             // must be asked for here: it needs the *ownership* methods when a deferred storage
@@ -471,62 +473,27 @@ impl UnifiedTypeInference {
             }
         }
         self.activate_take_local_value_constraints(arena, root, locals, value_trait_id, env)?;
-        self.activate_assignment_value_constraints(arena, root, locals, value_trait_id, env)?;
         self.activate_product_layout_constraints(arena, root, value_trait_id, env)?;
-        self.activate_call_argument_value_constraints(
-            arena,
-            root,
-            locals,
-            calls,
-            binds_values,
-            value_trait_id,
-            env,
-        )?;
-        Ok(())
-    }
-
-    /// Asks for the `Value` that the snapshots and temporaries of the arguments of `calls`
-    /// need, those through values whose passing was just set, as elaboration will plan them.
-    /// What one argument writes while it is evaluated depends on the calls within it, so their
-    /// passing is set first, for all. `binds_values` tells that a place is bound for a body
-    /// that only reads it.
-    #[allow(clippy::too_many_arguments)]
-    fn activate_call_argument_value_constraints(
-        &mut self,
-        arena: &NodeArena,
-        root: NodeId,
-        locals: &LocalDecls,
-        calls: Vec<NodeId>,
-        binds_values: bool,
-        value_trait_id: TraitId,
-        env: ModuleEnv<'_>,
-    ) -> Result<(), InternalCompilationError> {
-        if calls.is_empty() && !binds_values {
-            return Ok(());
+        // Copy requirements came from settlement. Only ABI temporaries depend
+        // on the final calling convention itself.
+        for call in calls {
+            let node = &arena[call];
+            for argument in call_arguments(&node.kind).expect("a resolved call") {
+                if argument.needs_temporary(arena) {
+                    self.add_copied_value_constraint(
+                        value_trait_id,
+                        arena[argument.value].ty,
+                        node.span,
+                        env,
+                    )?;
+                }
+            }
         }
-        let calls = calls.into_iter().collect::<FxHashSet<_>>();
-        let mut aliases = FxHashMap::default();
-        self.add_call_argument_value_constraints(
-            arena,
-            root,
-            locals,
-            &calls,
-            &mut aliases,
-            value_trait_id,
-            env,
-        )?;
         Ok(())
     }
 
     /// Sets how the calls through a value under `node` whose modes are all known pass their
-    /// arguments, and collects these calls. Returns whether a place is bound under `node` for
-    /// a body that only reads it.
-    ///
-    /// An access through a subscript value takes its member, which tells how it gives its
-    /// result: such an access also waits for what tells the member, the access asked and the
-    /// type of the value. Its receiver, where it is bound before the access, is bound as that member
-    /// takes it: as the storage that it names if the member returns a place, which is then
-    /// within it, and else as the subscript takes its receiver.
+    /// arguments, and collects these calls.
     ///
     /// A field access takes the form of the answer to its requirement once it has one, as an
     /// access to a field of a type known where it is written is built: a projection of the
@@ -538,16 +505,17 @@ impl UnifiedTypeInference {
         &mut self,
         arena: &mut NodeArena,
         node: NodeId,
-        locals: &mut LocalDecls,
         calls: &mut Vec<NodeId>,
         env: ModuleEnv<'_>,
-    ) -> Result<bool, InternalCompilationError> {
-        let mut binds_values = false;
+    ) -> Result<(), InternalCompilationError> {
         for child in arena[node].kind.child_node_ids() {
-            binds_values |= self.set_value_call_passing(arena, child, locals, calls, env)?;
+            self.set_value_call_passing(arena, child, calls, env)?;
         }
         if let Some(kind) = self.answered_field_access(arena, node, env)? {
             arena[node].kind = kind;
+        }
+        if let NodeKind::SubscriptApply(app) = &mut arena[node].kind {
+            app.mut_member = self.substitute_in_mut_type(app.mut_member);
         }
         if let NodeKind::WithYielded(with) = &arena[node].kind
             && !matches!(arena[with.accessor].kind, NodeKind::FieldAccess(_))
@@ -565,10 +533,7 @@ impl UnifiedTypeInference {
             NodeKind::FunctionApply(app) => &app.ty,
             NodeKind::SubscriptApply(app) => &app.ty,
             NodeKind::StaticApply(app) if passing_waits_for_types(&arena[node].kind) => &app.ty,
-            NodeKind::WithPlace(with) => {
-                return Ok(binds_values || locals[with.binding].mut_ty == MutType::constant());
-            }
-            _ => return Ok(binds_values),
+            _ => return Ok(()),
         };
         let modes = ty
             .fn_ty
@@ -577,7 +542,7 @@ impl UnifiedTypeInference {
             .map(|arg| self.substitute_in_mut_type(arg.mut_ty))
             .collect::<Vec<_>>();
         if modes.iter().any(|mode| mode.is_variable()) {
-            return Ok(binds_values);
+            return Ok(());
         }
         // An access takes the member that it asks, which tells how the call gives its result.
         let member_convention = match &arena[node].kind {
@@ -585,13 +550,13 @@ impl UnifiedTypeInference {
                 let subscript_ty = self.substitute_in_type(arena[app.subscript].ty)?;
                 let access = self.substitute_in_mut_type(app.mut_member);
                 let Some(member) = SubscriptMemberKind::for_access(access) else {
-                    return Ok(binds_values);
+                    return Ok(());
                 };
                 Some(match &*subscript_ty.data() {
                     TypeKind::Subscript(subscript) => subscript
                         .member(member)
-                        .map(|member| member.result_convention.call_convention()),
-                    TypeKind::Variable(_) => return Ok(binds_values),
+                        .map(|member| member.result_convention),
+                    TypeKind::Variable(_) => return Ok(()),
                     _ => None,
                 })
             }
@@ -601,20 +566,13 @@ impl UnifiedTypeInference {
                 };
                 let access = self.substitute_in_mut_type(callee.access);
                 let Some(member) = SubscriptMemberKind::for_access(access) else {
-                    return Ok(binds_values);
+                    return Ok(());
                 };
-                Some(
-                    callee
-                        .member(member)
-                        .map(|member| member.result_convention.call_convention()),
-                )
+                Some(callee.member(member).map(|member| member.result_convention))
             }
             _ => None,
         };
         if let Some(convention) = member_convention {
-            let receiver = call_arguments(&arena[node].kind)
-                .and_then(|arguments| arguments.first())
-                .map(|argument| argument.value);
             let ty = match &mut arena[node].kind {
                 NodeKind::SubscriptApply(app) => &mut app.ty,
                 NodeKind::StaticApply(app) => &mut app.ty,
@@ -622,22 +580,6 @@ impl UnifiedTypeInference {
             };
             if let Some(convention) = convention {
                 ty.result_convention = CallResultConvention::Subscript(convention);
-            }
-            let returns_place = ty.returns_place();
-            if let Some(receiver) = receiver
-                && let NodeKind::LoadLocal(load) = &arena[receiver].kind
-            {
-                let local = &mut locals[load.id];
-                if local
-                    .driven_argument
-                    .is_some_and(|argument| argument.index == ArgumentId::RECEIVER)
-                {
-                    local.mut_ty = if returns_place {
-                        MutType::mutable()
-                    } else {
-                        modes[0]
-                    };
-                }
             }
         }
         let (arguments, result_convention) = match &mut arena[node].kind {
@@ -650,7 +592,7 @@ impl UnifiedTypeInference {
             argument.passing = arg_convention(offset, mode.is_mutable(), result_convention);
         }
         calls.push(node);
-        Ok(binds_values)
+        Ok(())
     }
 
     /// Asks for the `Value` of the values of `held_values` that are held while a slide that
@@ -688,39 +630,35 @@ impl UnifiedTypeInference {
     }
 
     /// Whether `fact` holds, if it is known. A field access whose requirement is still not
-    /// answered once types are published goes through evidence, whose slide may fail.
+    /// answered once types are published goes through evidence, whose slide may fail where
+    /// the access writes.
     fn late_fact(
         &mut self,
         fact: LateFact,
         stage: SettlementStage,
         env: ModuleEnv<'_>,
     ) -> Result<Option<bool>, InternalCompilationError> {
+        let by_value = matches!(fact, LateFact::FieldSlideMayFail { access_mode, .. }
+            if self.substitute_in_mut_type(access_mode) == MutType::constant());
         Ok(match fact {
             LateFact::Mutable(mode) => {
                 let mode = self.substitute_in_mut_type(mode);
                 (!mode.is_variable()).then(|| mode.is_mutable())
             }
-            LateFact::ByValue(mode) => {
-                let mode = self.substitute_in_mut_type(mode);
-                (!mode.is_variable()).then(|| !mode.is_mutable())
-            }
-            LateFact::FieldSlideMayFail {
-                requirement,
-                access_mode,
-            } => match self.field_answer(requirement) {
+            LateFact::FieldSlideMayFail { requirement, .. } => match self.field_answer(requirement)
+            {
+                // A field is read through a member that yields quietly, whatever answers.
+                _ if by_value => Some(false),
                 None => (stage == SettlementStage::Published).then_some(true),
                 Some(FieldAnswer::Stored) => Some(false),
+                // The access takes the `mut` member, as it is not by value.
                 Some(FieldAnswer::Declared(field_use)) => {
                     let subscript = field_use.subscript;
-                    // The requirement waited for the mode of the access, which tells the member.
-                    let member =
-                        SubscriptMemberKind::for_access(self.substitute_in_mut_type(access_mode))
-                            .expect("an access whose requirement is answered knows its mode");
                     let owner = env.subscript_owner_module(subscript);
                     let definition = owner
                         .get_subscript_by_id(subscript.subscript)
                         .expect("a declared field is used through a subscript");
-                    Some(SlideFailure::of_declared(owner, definition).of(member))
+                    Some(SlideFailure::of_declared(owner, definition).mutable)
                 }
             },
         })
@@ -765,84 +703,6 @@ impl UnifiedTypeInference {
                 Some(declared_field_call(field, &field_use, member, env))
             }
         })
-    }
-
-    /// Asks for the `Value` of the arguments under `node` that need a snapshot or a temporary,
-    /// and returns whether `node` holds one of `calls`, whose passing was just decided.
-    ///
-    /// Such a call gets all its requirements here, and a call through a value that is not
-    /// decided yet gets none: a requirement is not taken back. A call of another kind had its
-    /// own at the walk, but for the snapshots that a call within an argument now makes needed.
-    #[allow(clippy::too_many_arguments)]
-    fn add_call_argument_value_constraints(
-        &mut self,
-        arena: &NodeArena,
-        node: NodeId,
-        locals: &LocalDecls,
-        calls: &FxHashSet<NodeId>,
-        aliases: &mut FxHashMap<LocalDeclId, NodeId>,
-        value_trait_id: TraitId,
-        env: ModuleEnv<'_>,
-    ) -> Result<bool, InternalCompilationError> {
-        // A binding of an accessor stands for the place that the accessor gives, within its body.
-        let mut binding = match &arena[node].kind {
-            NodeKind::WithYielded(with) => Some((with.binding, with.accessor, with.body)),
-            NodeKind::WithPlace(with) => Some((with.binding, with.place, with.body)),
-            _ => None,
-        };
-        if let NodeKind::WithPlace(with) = &arena[node].kind
-            && bound_place_needs_snapshot(
-                arena,
-                with,
-                locals[with.binding].mut_ty,
-                &BorrowContext::new(env.modules, aliases),
-            )
-        {
-            let ty = arena[with.place].ty;
-            self.add_copied_value_constraint(value_trait_id, ty, arena[node].span, env)?;
-            binding = None;
-        }
-        let mut holds_call = false;
-        for child in arena[node].kind.child_node_ids() {
-            let scoped = binding.filter(|(_, _, body)| *body == child);
-            let previous = scoped.map(|(binding, source, _)| aliases.insert(binding, source));
-            holds_call |= self.add_call_argument_value_constraints(
-                arena,
-                child,
-                locals,
-                calls,
-                aliases,
-                value_trait_id,
-                env,
-            )?;
-            if let Some((binding, _, _)) = scoped {
-                match previous.flatten() {
-                    Some(previous) => aliases.insert(binding, previous),
-                    None => aliases.remove(&binding),
-                };
-            }
-        }
-        let decided = calls.contains(&node);
-        let Some(arguments) = call_arguments(&arena[node].kind) else {
-            return Ok(holds_call);
-        };
-        if !decided && (passing_waits_for_types(&arena[node].kind) || !holds_call) {
-            return Ok(holds_call);
-        }
-        let snapshots = argument_snapshots(
-            arena,
-            arguments,
-            hir::node_is_place_reference(arena, node),
-            &BorrowContext::new(env.modules, aliases),
-        );
-        let span = arena[node].span;
-        for (argument, snapshot) in arguments.iter().zip(snapshots.needed) {
-            if snapshot || decided && argument.needs_temporary(arena) {
-                let ty = arena[argument.value].ty;
-                self.add_copied_value_constraint(value_trait_id, ty, span, env)?;
-            }
-        }
-        Ok(true)
     }
 
     /// Replace the public prerequisite of a compiler-derived `Value<X>` application with the
@@ -948,38 +808,6 @@ impl UnifiedTypeInference {
         }
         for child in node.kind.child_node_ids() {
             self.activate_product_layout_constraints(arena, child, value_trait_id, env)?;
-        }
-        Ok(())
-    }
-
-    fn activate_assignment_value_constraints(
-        &mut self,
-        arena: &NodeArena,
-        node: NodeId,
-        locals: &LocalDecls,
-        value_trait_id: TraitId,
-        env: ModuleEnv<'_>,
-    ) -> Result<(), InternalCompilationError> {
-        if let NodeKind::PendingAssignment(plan) = &arena[node].kind {
-            let captures = hir::assignment::captured_inputs(
-                arena,
-                plan,
-                &mut |ty| self.substitute_in_mut_type(ty),
-                locals,
-            );
-            for capture in captures {
-                let node = &arena[capture];
-                let ty = self.substitute_in_type(node.ty)?;
-                if !hir::assignment::capture_needs_storage(node, ty, |id| {
-                    self.substitute_in_mut_type(locals[id].mut_ty)
-                }) {
-                    continue;
-                }
-                self.add_activated_value_constraint(value_trait_id, node.ty, node.span, env)?;
-            }
-        }
-        for child in arena[node].kind.child_node_ids() {
-            self.activate_assignment_value_constraints(arena, child, locals, value_trait_id, env)?;
         }
         Ok(())
     }
@@ -1841,7 +1669,7 @@ fn declared_field_call(
         required.ret,
         required_member.effects.clone(),
     );
-    let result_convention = CallResultConvention::Subscript(function.provenance.call_convention());
+    let result_convention = CallResultConvention::Subscript(function.provenance);
     let passing = arg_convention(0, fn_ty.args[0].mut_ty.is_mutable(), result_convention);
     // A use of a subscript of the group gets the instance of the member that it calls, as a
     // use by name does.

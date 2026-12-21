@@ -191,14 +191,13 @@ pub struct LocalDecl<P: HirPhase = Unelaborated> {
     /// Clone dispatch used when initializing owned mutable-binding storage.
     #[new(default)]
     pub clone: Option<P::LocalClone>,
-    /// For the binding of a place that an argument opens, the argument: its call is built
-    /// within the binding.
-    #[new(default)]
-    pub driven_argument: P::DrivenArgument,
     /// For a local holding a value under another view of its type, such as a match's condition
     /// under the cases of its enum, the node of that value: the local has its representation.
     #[new(default)]
     pub viewed_value: P::ViewedValue,
+    /// For a binding of a place, how it holds that place.
+    #[new(default)]
+    pub holding: P::PlaceHolding,
 }
 
 /// A local declaration before local ownership/value elaboration.
@@ -282,10 +281,28 @@ impl LocalDecl<Unelaborated> {
             slot: self.slot,
             assignment_mode: self.assignment_mode,
             clone: self.clone.map(PendingLocalClone::into_elaborated),
-            driven_argument: (),
             viewed_value: (),
+            holding: (),
         }
     }
+}
+
+/// How a binding of a place holds it.
+///
+/// A binding that is only read stands for the value that its place has where the binding is
+/// written. Inference decides once, when types are published and all that tells it is known,
+/// whether the binding can be the place itself or must be a copy, which needs the `Value` of
+/// what is copied. Elaboration follows the decision and takes none of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaceHolding {
+    /// Not decided: types are not published yet, or the local does not bind a place.
+    #[default]
+    Undecided,
+    /// The binding is the place: what opened on the way to it stays open while it is used.
+    InPlace,
+    /// The binding owns a copy of the value that the place had where the binding is written,
+    /// and what opened on the way to the place ended there.
+    Copied,
 }
 
 /// Whether a local aliases existing storage, owns storage, or must wait for final inference facts.
@@ -788,7 +805,12 @@ impl PendingModuleFunction {
             )?;
         }
         check_elaborated_literal_invariants(dst_arena, elaborated.root, ctx.trait_solver)?;
-        check_elaborated_borrows(dst_arena, elaborated.root, ctx.trait_solver.others)?;
+        check_elaborated_borrows(
+            dst_arena,
+            elaborated.root,
+            &elaborated.locals,
+            ctx.trait_solver.others,
+        )?;
         ctx.assert_evidence_bindings_valid();
         let mut function = ModuleFunction::new_elaborated(
             self.definition,

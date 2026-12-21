@@ -205,7 +205,7 @@ fn ordinary_assignment_drops_prepared_rhs_when_destination_fails() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_drops_captured_selector_values_when_rhs_exits() {
+fn assignment_skips_selector_values_when_rhs_exits() {
     for rhs in ["idiv(1, 0)", "{ return 7 }"] {
         let mut session = TestSession::new();
         session.allow_experimental();
@@ -224,7 +224,34 @@ fn assignment_drops_captured_selector_values_when_rhs_exits() {
             "#
         ));
         assert_eq!(result.is_err(), rhs == "idiv(1, 0)");
-        assert_val_eq!(session.run("testing::native_drop_count()"), int(1));
+        assert_val_eq!(session.run("testing::native_drop_count()"), int(0));
+        assert_val_eq!(session.run("testing::clone_tracked_clone_count()"), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn assignment_drops_the_owned_rhs_when_a_destination_input_exits() {
+    for input in ["idiv(1, 0)", "{ return 7 }"] {
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        session.without_optimized_mode();
+        let result = session.try_run(&format!(
+            r#"
+            subscript cell<T>(slot: &mut T, index: int) -> T {{ mut {{ slot }} }}
+            fn run() -> int {{
+                let mut slot = testing::make_clone_tracked();
+                slot->[cell]({input}) = testing::make_clone_tracked();
+                0
+            }}
+            testing::reset_native_drops();
+            testing::reset_clone_tracked_clones();
+            run()
+        "#
+        ));
+        assert_eq!(result.is_err(), input == "idiv(1, 0)");
+        // Both the initialized slot and its unused replacement are dropped.
+        assert_val_eq!(session.run("testing::native_drop_count()"), int(2));
         assert_val_eq!(session.run("testing::clone_tracked_clone_count()"), int(0));
     }
 }

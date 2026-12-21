@@ -1013,11 +1013,9 @@ impl<'a, 's> Body<'a, 's> {
                         Value::Function(target) => {
                             let target = self.program.direct_entry(*target);
                             if self.callees[&target].1.fallible
-                                && self
-                                    .program
-                                    .function(target)
-                                    .map(Function::result_convention)
-                                    != Some(CallResultConvention::YIELDED_ONCE)
+                                && !self.program.function(target).is_some_and(|function| {
+                                    function.result_convention().requires_yield_driver()
+                                })
                             {
                                 require(&[DynamicSize]);
                             }
@@ -1458,7 +1456,7 @@ impl<'a, 's> Body<'a, 's> {
             .program
             .function(target)
             .map(Function::result_convention);
-        if convention == Some(CallResultConvention::YIELDED_ONCE) {
+        if convention.is_some_and(CallResultConvention::requires_yield_driver) {
             self.i(I::I32Const(0));
             self.i(I::Call(index.as_u32()));
             self.finish_project(result, invoked);

@@ -20,7 +20,7 @@ pub subscript pixel(image: &mut Image, x: int, y: int) -> int {
 
 /// A level that is saturated into `lo..=hi` once the caller is done updating it.
 pub subscript clamped(level: &mut int, lo: int, hi: int) -> int {
-	ref mut {
+	mut {
 		let mut local = level;
 		yield local;
 		level = if local < lo { lo } else if local > hi { hi } else { local }

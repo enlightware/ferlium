@@ -78,7 +78,7 @@ use crate::{
     },
     std::value::{dynamic_product_member_layouts, type_has_static_layout},
     types::{
-        effects::{EffType, Effect, EffectVar, PrimitiveEffect},
+        effects::{EffType, EffectVar},
         mutability::MutType,
         r#type::{
             CallImplType, FnType, REPRESENTATION_HEIGHT_LIMIT, REPRESENTATION_SIZE_LIMIT, Type,
@@ -1711,12 +1711,7 @@ fn open_projection_fallibility(edit: &FunctionEdit) -> FxHashMap<ValueId, bool> 
         if let OperationKind::Project { ty, .. } = &operation.kind
             && let Some(result) = operation.result_id()
         {
-            fallibility.insert(
-                result,
-                ty.effects()
-                    .contains(Effect::Primitive(PrimitiveEffect::Fallible))
-                    || ty.effects().has_variables(),
-            );
+            fallibility.insert(result, ty.slide_may_fail());
         }
     };
     for block_id in edit.blocks() {
@@ -3254,7 +3249,7 @@ mod tests {
         module::{ModuleId, Path},
         std::math::Float,
         types::{
-            effects::{EffType, EffectVar},
+            effects::{EffType, EffectVar, PrimitiveEffect},
             mutability::MutType,
             r#type::{CallResultConvention, FnType, Type, TypeVar},
         },

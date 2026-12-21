@@ -417,7 +417,7 @@ fn value_for_a_snapshot_follows_the_modes_of_the_callee() {
 
 /// An assignment in a later argument writes what an earlier argument reads, so the earlier one is a
 /// snapshot that needs `Value`, whether the assignment writes the whole place, a part of it, or
-/// sits in another assignment's value, and before type inference has lowered the assignment.
+/// sits in another assignment's value.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn an_assignment_in_a_later_argument_asks_value_for_the_snapshot() {
@@ -449,9 +449,8 @@ fn an_assignment_in_a_later_argument_asks_value_for_the_snapshot() {
 /// An assignment in a later argument writes only its destination, read as lowering reads it, so an
 /// earlier argument that it does not reach needs no snapshot and no `Value`: through a member that
 /// yields, of a temporary receiver or a part of one, through a subscript whose argument modes are
-/// known late,
-/// through a destination that a block sets up, and when the destination diverges before the
-/// right-hand side writes.
+/// known late, through a destination that a block sets up, and when the right-hand side
+/// diverges before a destination input can write.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn an_assignment_in_a_later_argument_asks_no_value_elsewhere() {
@@ -501,7 +500,7 @@ fn an_assignment_in_a_later_argument_asks_no_value_elsewhere() {
         (
             "",
             "let mut a = [1];
-             g(x, if y.1 == 0 { a[{ return 3 }] = { x.1 = true; 0 } } else { 9 })",
+             g(x, if y.1 == 0 { a[{ x.1 = true; 0 }] = { return 3 } } else { 9 })",
             9,
         ),
     ] {
@@ -742,18 +741,14 @@ fn a_call_through_a_value_takes_a_yielded_place() {
         let source = format!("{prelude}\n{body}");
         assert_val_eq!(TestSession::new().run(&source), int(expected));
     }
-    // Only one accessor can stay suspended around a call that mutates through it, whether
-    // the modes are known where the call is written or not.
-    for body in [
-        "let mut q = Q { a: 1, b: 2 }; let mut r = Q { a: 1, b: 2 }; two(q.slot, r.slot)",
-        "let mut q = Q { a: 1, b: 2 }; let mut r = Q { a: 1, b: 2 };
-         let mut g = two; g(q.slot, r.slot)",
-    ] {
-        let source = format!("{prelude}\n{body}");
-        assert!(matches!(
-            TestSession::new().fail_compilation(&source).into_inner(),
-            CompilationErrorImpl::UnsupportedSubscriptFeature { .. }
-        ));
+    // Both argument modes can be learned through the function value. Each
+    // projected argument writes back to its own receiver.
+    for call in ["two(q.slot, r.slot)", "let mut g = two; g(q.slot, r.slot)"] {
+        let source = format!(
+            "{prelude}\nlet mut q = Q {{ a: 1, b: 2 }}; let mut r = Q {{ a: 1, b: 4 }};
+             {call}; q.b * 10 + r.b"
+        );
+        assert_val_eq!(TestSession::new().run(&source), int(35));
     }
     // A mutable argument does not need a mutable root: the member takes its receiver by
     // value and yields a place of its own.
@@ -913,12 +908,12 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
         ("let mut t = slot; x->[t](p.number) = 5;", 538),
         ("let mut t = slot; x->[t](p.slow) = 5;", 538),
         ("let mut t = slot; let y = show(x->[t](p.number));", 138),
-        // It takes a value: the `ref` member, read before the right-hand side runs.
+        // It takes a value: the `ref` member, read after the right-hand side runs.
         ("let mut t = copy_slot; x->[t](p.number) = 5;", 537),
         ("let mut t = copy_slot; x->[t](p.slow) += 1;", 437),
         (
             "let mut t = copy_slot; x->[t](p.number) += { p.a = 5; 1 };",
-            457,
+            657,
         ),
         ("let mut t = copy_slot; x = x->[t](p.number);", 437),
     ] {
@@ -943,7 +938,7 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
     }
 
     // In the destination of an assignment, an argument that the subscript takes by value is
-    // read before the right-hand side runs, whatever it goes through: a variable, or two
+    // read after the right-hand side runs, whatever it goes through: a variable, or two
     // accessors of which the second is within the first.
     let source = "struct P { a: int }
          struct O { p: P }
@@ -968,7 +963,7 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
         session.allow_experimental();
         assert_val_eq!(
             session.run(&source.replace("HOLDERS", holders)),
-            int(4933),
+            int(10953),
             "{holders}"
         );
     }
@@ -1002,9 +997,8 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
         );
     }
 
-    // The receiver comes first, then the subscript if it is a value, whatever the other
-    // arguments are: a receiver that the subscript takes by value is the value that it has
-    // there, and one that is not a place is evaluated there.
+    // Evaluate an expression root before the arguments. Observe a variable
+    // receiver when the member opens, after the arguments.
     let prelude = "struct P { b: int }
          subscript read(v: int, c: &mut int) -> int {
              ref { c += 1; let n = v; yield n }
@@ -1016,21 +1010,21 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
     for (body, expected) in [
         (
             "let n = x->[read](ps[{ x = 8; 0 }].b); n * 100 + x * 10 + ps[0].b",
-            486,
+            886,
         ),
         (
             "let t = read; let n = x->[t](ps[{ x = 8; 0 }].b); n * 100 + x * 10 + ps[0].b",
-            486,
+            886,
         ),
         (
             "let mut t = read; let n = x->[t](ps[{ x = 8; 0 }].b); n * 100 + x * 10 + ps[0].b",
-            486,
+            886,
         ),
         (
             "let n = ({ x = 7; 4 })->[read](ps[{ x = 8; 0 }].b); n * 100 + x * 10 + ps[0].b",
             486,
         ),
-        // The subscript is read after the receiver, with an argument that is a variable
+        // The subscript is read after the preceding index, with an argument that is a variable
         // and with one that is the field of an element.
         (
             "let mut t = one; let n = xs[{ t = two; 0 }]->[t](c); n * 10 + c",
@@ -1048,14 +1042,14 @@ fn an_argument_of_a_subscript_takes_the_member_that_the_subscript_asks_for() {
             "let mut t = one; xs[{ t = two; 0 }]->[t](ps[0].b) = 3; xs[0] * 10 + ps[0].b",
             37,
         ),
-        // And before the right-hand side.
+        // The right-hand side changes the subscript before preparation.
         (
             "let mut t = one; xs[0]->[t](c) = { t = two; 3 }; xs[0] * 10 + c",
-            31,
+            32,
         ),
         (
             "let mut t = one; xs[0]->[t](ps[0].b) = { t = two; 3 }; xs[0] * 10 + ps[0].b",
-            36,
+            37,
         ),
     ] {
         let source = format!("{prelude}\n{body}");
@@ -1143,7 +1137,7 @@ fn a_subscript_of_unknown_type_takes_its_receiver_according_to_the_access() {
 /// receiver that is not a place lives through an assignment to the access.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn the_receiver_of_a_subscript_value_is_bound_as_the_member_taken_takes_it() {
+fn a_subscript_value_observes_its_receiver_when_either_member_opens() {
     // The `ref` member returns a place within the receiver, the `mut` member yields.
     let source = "struct P { b: int }
          subscript both(v: (int, int), c: &mut int) -> int {
@@ -1158,10 +1152,10 @@ fn the_receiver_of_a_subscript_value_is_bound_as_the_member_taken_takes_it() {
          let n = g(x->[t](ps[{ x.0 = 8; 0 }].b));
          n * 100 + x.0 * 10 + ps[0].b";
     for (holders, expected) in [
-        // The member that yields takes the value that the receiver has where it is written.
-        ("let t = both; let g = wr;", 586),
-        ("let t = both; let mut g = wr;", 586),
-        ("let mut t = both; let mut g = wr;", 586),
+        // The member that yields reads 8, then wr increments the yielded value.
+        ("let t = both; let g = wr;", 986),
+        ("let t = both; let mut g = wr;", 986),
+        ("let mut t = both; let mut g = wr;", 986),
         // The place that the other returns is within the receiver, read when it is used.
         ("let t = both; let g = rd;", 885),
         ("let t = both; let mut g = rd;", 885),
@@ -1175,8 +1169,7 @@ fn the_receiver_of_a_subscript_value_is_bound_as_the_member_taken_takes_it() {
         );
     }
 
-    // A receiver that is a place is read when the access is made, after the right-hand side;
-    // one that is not is evaluated once, before it, and the write of the member is kept.
+    // Both a place and an expression root see the change made by the right-hand side.
     let source = "struct P { b: int }
          subscript save(v: int, c: &mut int) -> int { mut { let mut n = v; yield n; c = n } }
          let mut ps = [P { b: 0 }, P { b: 0 }, P { b: 0 }];
@@ -1195,7 +1188,7 @@ fn the_receiver_of_a_subscript_value_is_bound_as_the_member_taken_takes_it() {
         };
         let mut session = TestSession::new();
         session.allow_experimental();
-        assert_val_eq!(session.run(&source), int(1295), "{holder}");
+        assert_val_eq!(session.run(&source), int(1299), "{holder}");
     }
 }
 
@@ -1215,10 +1208,12 @@ fn an_argument_of_a_subscript_taken_by_value_is_read_before_the_access() {
     };
     let holders = ["", "let", "let mut"];
 
-    // The accessor of the argument ends, and here fails, before the access starts.
-    let source = "subscript leave(v: int) -> int { ref { let n = v; yield n; panic(\"inner\") } }
+    // The argument is evaluated, and here fails, before the access starts.
+    let source = "subscript leave(v: int) -> int {
+             ref { if v == 3 { panic(\"inner\") }; let n = v; yield n }
+         }
          subscript through(v: int, a: int) -> int {
-             ref { let n = v + a; yield n; panic(\"outer\") }
+             ref { if v == 0 { panic(\"outer\") }; let n = v + a; yield n }
          }
          let x = 3;
          HOLDERS
@@ -1234,8 +1229,7 @@ fn an_argument_of_a_subscript_taken_by_value_is_read_before_the_access() {
         );
     }
 
-    // In a destination the argument is read before the right-hand side, within what its own
-    // access binds.
+    // The destination reads y after the right-hand side has set it to 9.
     let source = "subscript put(v: &mut int, n: int) -> int { mut { v = n; v } }
          subscript get(v: int) -> int { ref { let n = v; yield n } }
          let mut x = 0;
@@ -1249,7 +1243,7 @@ fn an_argument_of_a_subscript_taken_by_value_is_read_before_the_access() {
         session.allow_experimental();
         assert_val_eq!(
             session.run(&source.replace("HOLDERS", "")),
-            int(5),
+            int(10),
             "{outer} / {inner}"
         );
     }
@@ -1283,7 +1277,8 @@ fn an_argument_of_a_subscript_taken_by_value_is_read_before_the_access() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn what_an_argument_keeps_open_follows_its_mode_when_known_late() {
-    // The argument is taken by value: its accessor has ended when `slot` gives its place.
+    // The argument is taken by value: `slot` reads it within its accessor, and the place that
+    // `slot` gives, which is within `v`, passes through that accessor.
     let source = "subscript part(v: int) -> int { ref { let n = v; yield n } }
          subscript slot(v: &mut int, a: int) -> int { ref { v } mut { v } }
          subscript wrap(v: &mut int, a: int) -> int {
@@ -1301,30 +1296,42 @@ fn what_an_argument_keeps_open_follows_its_mode_when_known_late() {
             "{holder}"
         );
     }
-    // It is taken as a mutable place through a member that yields: no place can be given.
-    let source = "subscript slow(v: &mut int) -> int {
+    // It is taken as a mutable place through a member that yields: that member writes back
+    // once `slot` has returned, and the place passes through if writing back cannot fail.
+    // If it can, no place is given.
+    let source = "subscript slow(v: &mut int, d: int) -> int {
              ref { let n = v; yield n }
-             mut { let mut n = v; yield n; v = n }
+             mut { let mut n = v; yield n; v = SLIDE }
          }
-         subscript slot(v: &mut int, a: &mut int) -> int { ref { v } mut { v } }
+         subscript slot(v: &mut int, a: &mut int) -> int { ref { v } mut { a = a + 1; v } }
          subscript wrap(v: &mut int, a: &mut int) -> int {
-             mut { HOLDER v->[t](a->[slow]) }
+             mut { HOLDER v->[t](a->[slow](1)) }
          }
-         0";
+         let mut v = 4;
+         let mut a = 1;
+         v->[wrap](a) = 9;
+         v * 1000 + a";
     for holder in ["let t = slot;", "let mut t = slot;"] {
         let mut session = TestSession::new();
         session.allow_experimental();
+        let source = source.replace("HOLDER", holder);
+        assert_val_eq!(
+            session.run(&source.replace("SLIDE", "n + 100")),
+            int(9102),
+            "{holder}"
+        );
         session
-            .fail_compilation(&source.replace("HOLDER", holder))
+            .fail_compilation(&source.replace("SLIDE", "idiv(n, d)"))
             .into_inner()
             .into_invalid_subscript_definition()
             .unwrap_or_else(|_| panic!("{holder}"));
     }
 
-    // Leaving `part` can fail. Where the argument is taken by value, `part` has ended
-    // before the value of `make` leaves: that value is not held, and needs no `Value`.
+    // Leaving the `mut` member of `part` can fail. Where the argument is taken by value, its
+    // `ref` member is taken, which does nothing after its `yield`: the value of `make` is
+    // not held, and needs no `Value`.
     let source = "subscript part(v: int) -> int {
-             ref { let n = v; yield n; if v == 0 { panic(\"inner\") } }
+             ref { let n = v; yield n }
              mut { let mut n = v; yield n; if n == 0 { panic(\"inner\") } }
          }
          subscript reads(v: int, a: int, b: int) -> int { ref { let n = v + a + b; yield n } }
@@ -1416,7 +1423,7 @@ fn what_an_argument_keeps_open_follows_its_mode_when_known_late() {
     // An argument within the access chain of another: the value of `make` is held while
     // `part` ends only if both chains stay open around it.
     let source = "subscript part(v: int) -> int {
-             ref { let n = v; yield n; if v == 0 { panic(\"inner\") } }
+             ref { let n = v; yield n }
              mut { let mut n = v; yield n; if n == 0 { panic(\"inner\") } }
          }
          subscript place(v: &mut int, a: &mut int) -> int { ref { v } mut { v } }
@@ -1448,19 +1455,16 @@ fn what_an_argument_keeps_open_follows_its_mode_when_known_late() {
     }
 }
 
-/// Whether the receiver of an access needs a snapshot depends on the member that the access
-/// takes: the snapshot asks for its `Value` only once that member is known, however late.
+/// Both members read the receiver after `touch` has finished, even with a late mode.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_receiver_is_snapshotted_as_the_member_known_late_asks() {
+fn a_receiver_read_after_its_arguments_needs_no_snapshot() {
     let source = "subscript at<T>(v: [T], i: int) -> T { ref { MEMBER } }
          pub fn go<T>(READER, p: &mut [T], touch: (&mut [T]) -> int) -> int {
              HOLDER
              reader(p->[t](touch(p)))
          }";
-    // A place within the receiver needs its storage; a yielded value needs the array that the
-    // receiver was when it was evaluated, as `touch` may write it.
-    for (member, snapshot) in [("v[i]", false), ("let n = v[i]; yield n", true)] {
+    for member in ["v[i]", "let n = v[i]; yield n"] {
         for reader in ["reader", "reader: (T) -> int"] {
             for holder in ["let t = at;", "let mut t = at;"] {
                 let mut session = TestSession::new();
@@ -1470,9 +1474,8 @@ fn a_receiver_is_snapshotted_as_the_member_known_late_asks() {
                     .replace("READER", reader)
                     .replace("HOLDER", holder);
                 let signature = signature(&mut session, &source, "go");
-                assert_eq!(
-                    signature.contains("[T]: Value"),
-                    snapshot,
+                assert!(
+                    !signature.contains("[T]: Value"),
                     "{member} / {reader} / {holder}: {signature}"
                 );
             }
@@ -1521,11 +1524,11 @@ fn a_call_copies_a_trivially_copied_type_without_its_value() {
         // The receiver of an access, and an argument read before it.
         (
             "(x: &mut Hidden, k: () -> int) -> int { let t = part; x->[t](touch(x)) }",
-            4,
+            8,
         ),
         (
             "(x: &mut Hidden, k: () -> int) -> int { let mut t = part; x->[t](touch(x)) }",
-            4,
+            8,
         ),
         (
             "(x: &mut Hidden, k: () -> int) -> int { let mut t = two; 7->[t](x->[whole](0)) }",
@@ -1539,24 +1542,27 @@ fn a_call_copies_a_trivially_copied_type_without_its_value() {
         assert_val_eq!(session.run(&source), int(result), "{demo}");
     }
 
-    // The base of a returned place is never copied: its overlap is what is reported.
+    // The argument writes the original array. The returned place is in the
+    // receiver copy, whose storage must last until it has been read.
     let mut session = TestSession::new();
     session.allow_unsafe();
     session.allow_experimental();
-    session
-        .fail_compilation(&format!(
-            "{prelude}
-            subscript at(v: [int], n: &mut int, a: Hidden, b: &mut Hidden, i: int) -> int {{
-                ref {{ v[i] }}
-            }}
-            fn demo(v: &mut [int], h: &mut Hidden, k: () -> int) -> int {{
-                v->[at](v[0], h, h, k())
-            }}"
-        ))
-        .expect_mutable_paths_overlap();
+    let source = format!(
+        "{prelude}
+         subscript at(v: [int], n: &mut int, a: Hidden, b: &mut Hidden, i: int) -> int {{
+             ref {{ n = 9; b.0 = 8; v[i] }}
+         }}
+         fn demo(v: &mut [int], h: &mut Hidden, k: () -> int) -> int {{
+             v->[at](v[0], h, h, k())
+         }}
+         let mut v = [4];
+         let mut h = Hidden(3);
+         (demo(v, h, || 0), v[0], h.0)"
+    );
+    assert_val_eq!(session.run(&source), int_tuple!(4, 9, 8));
 }
 
-/// A write through a subscript evaluates its receiver once, before the right-hand side, also when
+/// A write through a subscript evaluates its receiver once, after the right-hand side, also when
 /// the receiver is a value computed from a member of a type.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -1582,8 +1588,8 @@ fn a_write_computes_its_receiver_from_a_member() {
         ("(wr(q.item))->[save](a) += 5", (12, 2, 7)),
         ("(wr(q.slow))->[save](a) += 5", (12, 2, 7)),
         ("(two(q.item, o.p.a))->[save](a) += 5", (18, 2, 7)),
-        // The right-hand side runs after the receiver, which keeps the value it had.
-        ("(rd(q.item))->[save](a) += { q.a = 9; 5 }", (7, 9, 6)),
+        // The receiver reads the value written by the right-hand side.
+        ("(rd(q.item))->[save](a) += { q.a = 9; 5 }", (14, 9, 6)),
         // The member is closed once the receiver is computed: the rest may use it again.
         ("(wr(q.slow))->[save](a) += wr(q.slow)", (15, 2, 8)),
         ("(wr(q.slow))->[save](q.item) += 5", (3, 2, 12)),
@@ -2015,12 +2021,17 @@ fn a_non_place_mutable_argument_does_not_panic() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn an_immutable_argument_to_a_function_value_is_reported_at_the_argument() {
     let mut session = TestSession::new();
-    for call in ["f(a)", "a |> f()"] {
-        let source = format!("let f = |x| (x[0] = 1); let a = [1]; {call}");
+    for (definition, call, argument) in [
+        ("let f = |x| (x[0] = 1); let a = [1];", "f(a)", "a"),
+        ("let f = |x| (x[0] = 1); let a = [1];", "a |> f()", "a"),
+        ("let f = |x| (x += 1); let a = [1];", "f(a[0])", "a[0]"),
+        ("let f = |x| (x += 1); let a = (1, 2);", "f(a.1)", "a.1"),
+    ] {
+        let source = format!("{definition} {call}");
         let error = session.fail_compilation(&source);
         let (source_span, reason_span, what, ..) = error.as_mutability_must_be().unwrap();
         assert_eq!(*what, MutabilityMustBeWhat::Mutable);
-        assert_eq!(&source[source_span.as_range()], "a");
+        assert_eq!(&source[source_span.as_range()], argument);
         assert_eq!(&source[reason_span.as_range()], "f");
     }
 }

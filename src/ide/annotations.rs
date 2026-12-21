@@ -870,7 +870,7 @@ fn node_variable_type_annotations<Env>(
     use NodeKind::*;
     match &node.kind {
         Immediate(_) | Uninit => {}
-        PendingAssignment(never) | PendingArgument(never) => match *never {},
+        WithChain(never) => match *never {},
         BuildClosure(build_closure) => {
             variable_type_annotations(arena, build_closure.function, result, scope);
             // We do not look into captures as they are generated code.

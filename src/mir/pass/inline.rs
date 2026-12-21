@@ -1485,7 +1485,7 @@ mod tests {
     fn a_scoped_accessor_is_not_inlined() {
         let module = optimized_experimental(
             "subscript cell(slot: &mut int) -> int \
-             { ref mut { let mut local = slot; yield local; slot = local } }\n\
+             { mut { let mut local = slot; yield local; slot = local } }\n\
              fn use_it(s: &mut int) { s->[cell] = 5 }",
         );
         let caller = body_of(&module, "use_it");

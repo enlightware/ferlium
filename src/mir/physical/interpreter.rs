@@ -895,7 +895,7 @@ impl<'a, 'p> Interpreter<'a, 'p> {
             self.memory.restore(base);
             return result.map(Binding::Place);
         }
-        if body.result_convention() != CallResultConvention::YIELDED_ONCE {
+        if !body.result_convention().requires_yield_driver() {
             return Err(invalid("project requires a place-returning entry"));
         }
         self.read_value_parameters(body, &mut args)?;

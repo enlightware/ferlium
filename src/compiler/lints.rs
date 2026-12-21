@@ -96,7 +96,6 @@ fn may_mutate_or_change_control_flow(arena: &UNodeArena, id: UNodeId) -> bool {
     let kind = &arena[id].kind;
     let call = match kind {
         NodeKind::Assign(_)
-        | NodeKind::PendingAssignment(_)
         | NodeKind::Return(_)
         | NodeKind::Break(_)
         | NodeKind::Continue(_)

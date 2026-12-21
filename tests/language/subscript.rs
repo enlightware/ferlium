@@ -10,7 +10,7 @@ use ferlium::{
     compiler::error::{
         CompilationError, CompilationErrorImpl, FieldAccessSite, InvalidRecordFieldContext,
         InvalidSubscriptDefinitionKind, InvalidYieldKind, MutabilityMustBeWhat, RuntimeErrorKind,
-        SourceFailureKind, SubscriptDefinitionSubject, UnsupportedSubscriptFeatureKind,
+        SourceFailureKind, SubscriptDefinitionSubject,
     },
     format::FormatWith,
     hir::{ENodeArena, ENodeId, NodeKind},
@@ -722,7 +722,11 @@ fn yield_of_a_nested_field() {
             struct Inner {{ b: int }}
             struct Item {{ inner: Inner }}
             subscript cell(slot: &mut int) -> int {{
-                ref mut {{
+                ref {{
+                    let local = Item {{ inner: Inner {{ b: slot }} }};
+                    yield {operand}
+                }}
+                mut {{
                     let mut local = Item {{ inner: Inner {{ b: slot }} }};
                     yield {operand};
                     slot = local.inner.b + 1
@@ -736,7 +740,7 @@ fn yield_of_a_nested_field() {
             }}
             main()
         "# };
-        // Reading through the mutable member runs its epilogue too: `v` is 2, then 6.
+        // The read leaves `v` at 1; the write then makes it 6.
         assert_val_eq!(experimental_session().run(&source), int(16), "{operand}");
     }
     assert_invalid_yield(
@@ -766,7 +770,7 @@ fn yield_of_a_nested_field() {
             &formatdoc! { r#"
                 struct Item {{ b: int }}
                 subscript cell(slot: &mut int) -> int {{
-                    ref mut {{ yield {operand}; slot = 0 }}
+                    mut {{ yield {operand}; slot = 0 }}
                 }}
             "# },
             InvalidYieldKind::RootDeclaredInOperand,
@@ -1812,22 +1816,25 @@ fn explicit_projection_write_requires_mutable_receiver() {
         .expect_mutability_must_be(MutabilityMustBeWhat::Mutable);
 }
 
-/// An argument whose mode is known late holds what crosses the slides of its chain only if the
-/// member that each step takes may fail: a step before a subscript that takes its receiver by
-/// value takes the `ref` member, whatever the mode of the argument.
+/// A step before a subscript that takes its receiver by value takes the `ref` member, whatever
+/// the mode of the argument, when that mode is known late: the effect of that member shows.
+/// What it yields is only read, so it has ended when a later argument leaves: nothing is held.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_late_argument_holds_across_the_member_that_its_steps_take() {
-    for (failing, held) in [("ref", true), ("mut", false)] {
-        let (ref_end, mut_end) = if failing == "ref" {
-            (r#"; panic("ref")"#, "")
+fn a_late_argument_takes_the_member_that_its_steps_take() {
+    for (failing, fails) in [("ref", true), ("mut", false)] {
+        let (ref_start, mut_end) = if failing == "ref" {
+            (
+                r#"if x == 9 {{ panic("ref") }}; "#.replace("{{", "{").replace("}}", "}"),
+                "",
+            )
         } else {
-            ("", r#"; panic("mut")"#)
+            (String::new(), r#"; panic("mut")"#)
         };
         for binding in ["let", "let mut"] {
             let src = formatdoc! { r#"
                 subscript cell(x: &access int) -> int {{
-                    ref {{ let n = x; yield n{ref_end} }}
+                    ref {{ {ref_start}let n = x; yield n }}
                     mut {{ let mut n = x; yield n; x = n{mut_end} }}
                 }}
                 subscript local(x: int) -> int {{
@@ -1843,8 +1850,8 @@ fn a_late_argument_holds_across_the_member_that_its_steps_take() {
                     make()
                 }}
             "# };
-            let expected = if held {
-                "fn go<R ! e₀>(make: () -> R ! e₀, b: bool) -> R ! (fallible, e₀) where R: Value"
+            let expected = if fails {
+                "fn go<R ! e₀>(make: () -> R ! e₀, b: bool) -> R ! (fallible, e₀)"
             } else {
                 "fn go<R ! e₀>(make: () -> R ! e₀, b: bool) -> R ! e₀"
             };
@@ -2936,11 +2943,11 @@ fn a_field_projection_reads_like_a_stored_field() {
     }
 }
 
-/// The `ref` member of a field projection that acts after its `yield` is refused where it is
-/// declared, at what follows the `yield`; a named subscript may.
+/// A member that serves reads and acts after its `yield` is refused where it is declared, at
+/// what follows the `yield`: that of a field projection, and that of a named subscript.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_field_projection_that_acts_after_its_yield_when_read_is_refused() {
+fn a_member_that_acts_after_its_yield_when_read_is_refused() {
     for (members, after) in [
         (
             "ref { let n = self.a; yield n; panic(\"x\") }",
@@ -2980,10 +2987,7 @@ fn a_field_projection_that_acts_after_its_yield_when_read_is_refused() {
                     subject,
                     SubscriptDefinitionSubject::FieldProjection(ustr("x"))
                 );
-                assert_eq!(
-                    kind,
-                    InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield
-                );
+                assert_eq!(kind, InvalidSubscriptDefinitionKind::ReadActsAfterYield);
                 assert_eq!(
                     &src[span.start_usize()..span.end_usize()],
                     after,
@@ -2993,52 +2997,47 @@ fn a_field_projection_that_acts_after_its_yield_when_read_is_refused() {
             other => panic!("expected a refused field projection for {members}, got {other:?}"),
         }
     }
-    // A named subscript is not restricted.
-    let src = indoc! { r#"
-        struct S { a: int }
-        subscript x(s: S) -> int { ref { let n = s.a; yield n; let k = n + 1; } }
-        S { a: 4 }->[x]
-    "# };
-    assert_val_eq!(experimental_session().run(src), int(4));
+    // So is a named subscript.
+    assert_invalid_subscript_definition(
+        indoc! { r#"
+            struct S { a: int }
+            subscript x(s: S) -> int { ref { let n = s.a; yield n; let k = n + 1; } }
+            0
+        "# },
+        SubscriptDefinitionSubject::SubscriptMember(ustr("x")),
+        InvalidSubscriptDefinitionKind::ReadActsAfterYield,
+    );
 }
 
 /// A mutable member lets its caller replace the stored value, so the place that it gives has
-/// exactly its result type: storage of a subscript that returns a place, or that yields quietly,
-/// cannot be given as one that a caller may replace by a subscript that yields.
+/// exactly its result type: storage of a subscript that returns a place cannot be given as one
+/// that a caller may replace by a subscript that yields.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_mutable_member_gives_a_place_of_exactly_its_result_type() {
-    for (stored, member) in [
-        ("quiet", "ref { let n = p.a; yield n }"),
-        ("addr", "ref { p.a }"),
-    ] {
-        let src = formatdoc! { "
-            struct Box<T>(T)
-            struct P {{ a: int }}
-            type Reader = subscript(&mut P) -> int ref ! ();
-            subscript {stored}(p: &mut P) -> int {{ {member} }}
-            subscript noisy(p: &mut P) -> int {{ ref {{ let n = p.a; yield n; p.a = 7 }} }}
-            fn make() {{ Box({stored}) }}
-            subscript replace(p: &mut P) -> Reader {{
-                mut {{
-                    let mut b = make();
-                    yield b.0;
-                    let s = b.0;
-                    let n = p->[s];
-                }}
-            }}
-            let mut p = P {{ a: 1 }};
-            p->[replace] = noisy;
-            p.a
-        " };
-        assert!(
-            matches!(
-                experimental_session().fail_compilation(&src).into_inner(),
-                CompilationErrorImpl::TypeMismatch { .. }
-            ),
-            "{stored}"
-        );
-    }
+    let src = indoc! { "
+        struct Box<T>(T)
+        struct P { a: int }
+        type Reader = subscript(&mut P) -> int ref ! ();
+        subscript addr(p: &mut P) -> int { ref { p.a } }
+        subscript yields(p: &mut P) -> int { ref { let n = p.a; yield n } }
+        fn make() { Box(addr) }
+        subscript replace(p: &mut P) -> Reader {
+            mut {
+                let mut b = make();
+                yield b.0;
+                let s = b.0;
+                let n = p->[s];
+            }
+        }
+        let mut p = P { a: 1 };
+        p->[replace] = yields;
+        p.a
+    " };
+    assert!(matches!(
+        experimental_session().fail_compilation(src).into_inner(),
+        CompilationErrorImpl::TypeMismatch { .. }
+    ));
 }
 
 fn assert_invalid_subscript_definition(
@@ -3064,15 +3063,6 @@ fn assert_invalid_yield(src: &str, expected_kind: InvalidYieldKind) {
     }
 }
 
-fn assert_unsupported_subscript_feature(src: &str, expected_kind: UnsupportedSubscriptFeatureKind) {
-    match experimental_session().fail_compilation(src).into_inner() {
-        CompilationErrorImpl::UnsupportedSubscriptFeature { kind, .. } => {
-            assert_eq!(kind, expected_kind);
-        }
-        other => panic!("expected unsupported subscript feature error, got {other:?}"),
-    }
-}
-
 fn run_experimental_subscript_source(src: &str) -> ferlium::hir::value::Value {
     let mut session = experimental_session();
     session.run(src)
@@ -3085,10 +3075,10 @@ fn scoped_subscript_scalar_arguments_reach_the_accessor() {
     // and a generic argument that specialization makes an `int`.
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript at(slot: &mut [int], k: int) -> int {
-            ref mut { let mut local = slot[k] + k; yield local; slot[k] = local - k }
+            mut { let mut local = slot[k] + k; yield local; slot[k] = local - k }
         }
         subscript tagged<A, B>(slot: &mut [A], k: B) -> A {
-            ref mut { let i = if k == k { 1 } else { 0 }; let mut local = slot[i]; yield local; slot[i] = local }
+            mut { let i = if k == k { 1 } else { 0 }; let mut local = slot[i]; yield local; slot[i] = local }
         }
         fn bump(a: &mut [int], k: int) { a->[at](k) += 10; a->[at](k + 1) += 100; a->[at](0) += 1000 }
         fn swap_second<A, B>(a: &mut [A], k: B, v: A) { a->[tagged](k) = v }
@@ -4353,16 +4343,22 @@ fn a_subscript_in_a_mutable_local_is_used_as_what_its_writes_make_it() {
         )),
         tuple!(int(206), int(12))
     );
-    // And it is neither a place to return, nor two arguments of a call.
+    // An accessor that may yield cannot return a place out of its frame.
     fails(indoc! { r#"
         subscript outer(v: &mut int, c: bool) -> int {
             mut { let mut t = cell; if c { t = slow; }; v->[t] }
         }
         1
     "# });
-    fails(&format!(
-        "fn f(c: bool) -> (int, int) {{ {mixed} inc(a->[t], b->[t]); (a, b) }} f(true)"
-    ));
+    // Two arguments can use the same indirect member with distinct receivers.
+    for (c, expected) in [("true", [102, 112]), ("false", [2, 12])] {
+        assert_val_eq!(
+            run(&format!(
+                "fn f(c: bool) -> (int, int) {{ {mixed} inc(a->[t], b->[t]); (a, b) }} f({c})"
+            )),
+            expected_tuple(expected.map(int))
+        );
+    }
     // An argument that the subscript takes by value is read, whatever it could also give.
     assert_val_eq!(
         run(indoc! { r#"
@@ -4756,13 +4752,13 @@ fn addressor_named_subscript_assignment_writes_direct_place() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn ordinary_assignment_captures_array_index_before_rhs() {
+fn ordinary_assignment_evaluates_array_index_after_rhs() {
     assert_val_eq!(
         run_experimental_subscript_source(
             "let mut values = [1, 2]; let mut index = 0; \
              values[index] = { index = 1; 9 }; values",
         ),
-        expected_array_infer([int(9), int(2)])
+        expected_array_infer([int(1), int(9)])
     );
 }
 
@@ -4908,7 +4904,7 @@ fn compound_assignment_freezes_array_destination_once() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn compound_and_expanded_assignment_capture_selectors_in_the_same_order() {
+fn compound_and_expanded_assignment_select_after_the_rhs() {
     let source = r#"
         let mut compound = [1, 2];
         let mut expanded = [1, 2];
@@ -4924,8 +4920,8 @@ fn compound_and_expanded_assignment_capture_selectors_in_the_same_order() {
     assert_val_eq!(
         run_experimental_subscript_source(source),
         expected_tuple([
-            expected_array_infer([int(2), int(2)]),
-            expected_array_infer([int(2), int(2)]),
+            expected_array_infer([int(1), int(3)]),
+            expected_array_infer([int(1), int(2)]),
             int(1),
             int(1),
         ])
@@ -5001,7 +4997,7 @@ fn compound_assignment_captures_dynamic_rhs_access() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_prepares_mutable_argument_places_but_captures_value_arguments() {
+fn assignment_prepares_both_argument_modes_after_the_rhs() {
     for operator in ["=", "+="] {
         let source = format!(
             r#"
@@ -5023,7 +5019,7 @@ fn assignment_prepares_mutable_argument_places_but_captures_value_arguments() {
         );
         assert_val_eq!(
             run_experimental_subscript_source(&source),
-            expected_tuple([int(5), expected_array_infer([int(12), int(9)])])
+            expected_tuple([int(5), expected_array_infer([int(1), int(97)])])
         );
     }
 }
@@ -5069,7 +5065,7 @@ fn assignment_prepares_late_inferred_indexed_mutable_arguments() {
                 }};
                 slot
             }}
-            // The captured index is only valid after the RHS replaces the array.
+            // The RHS supplies both the array and its index.
             let mut logs = [];
             let mut index = 0;
             let result = update(cell, logs, index);
@@ -5078,14 +5074,14 @@ fn assignment_prepares_late_inferred_indexed_mutable_arguments() {
         );
         assert_val_eq!(
             run_experimental_subscript_source(&source),
-            expected_tuple([int(5), expected_array_infer([int(11), int(20)]), int(1),])
+            expected_tuple([int(5), expected_array_infer([int(10), int(21)]), int(1),])
         );
     }
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_captures_generic_value_arguments_before_rhs() {
+fn assignment_reads_generic_value_arguments_after_rhs() {
     let source = r#"
         subscript cell<T>(slot: &mut T, value: T, seen: &mut T) -> T {
             ref mut { seen = value; slot }
@@ -5101,14 +5097,14 @@ fn assignment_captures_generic_value_arguments_before_rhs() {
     "#;
     assert_val_eq!(
         run_experimental_subscript_source(source),
-        expected_tuple([string("after"), string("after"), string("before")])
+        expected_tuple([string("after"), string("after"), string("after")])
     );
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_capture_evidence_depends_on_argument_passing() {
-    for (passing, needs_value) in [("", true), ("&mut ", false)] {
+fn assignment_needs_no_evidence_for_an_unchanged_argument() {
+    for passing in ["", "&mut "] {
         let source = format!(
             r#"
             subscript cell<T>(slot: &mut int, unused: {passing}T) -> int {{
@@ -5120,7 +5116,7 @@ fn assignment_capture_evidence_depends_on_argument_passing() {
         "#
         );
         let definition = experimental_session().compile_and_get_fn_def(&source, "update");
-        assert_eq!(!definition.ty_scheme.constraints.is_empty(), needs_value);
+        assert!(definition.ty_scheme.constraints.is_empty());
     }
 }
 
@@ -5178,13 +5174,15 @@ fn assignment_cannot_reborrow_another_suspended_accessor_argument() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn read_cannot_reborrow_another_suspended_accessor_argument() {
+    // A receiver that the next access takes as a place keeps its accessor open around it, with
+    // what that accessor borrowed.
     experimental_session()
         .fail_compilation(
             r#"
         subscript outer(slot: &mut int, log: &mut int) -> int {
-            ref { let local = slot; yield local; log += 1 }
+            mut { let mut local = slot; yield local; log += 1 }
         }
-        subscript inner(slot: int, log: &mut int) -> int {
+        subscript inner(slot: &mut int, log: &mut int) -> int {
             ref { let local = slot; log += 1; yield local }
         }
         let mut slot = 7;
@@ -5193,6 +5191,25 @@ fn read_cannot_reborrow_another_suspended_accessor_argument() {
     "#,
         )
         .expect_exclusive_access_overlap();
+    // A receiver taken by value is read through a member that does nothing after its `yield`:
+    // it has given back what it borrowed when the next access starts.
+    assert_val_eq!(
+        run_experimental_subscript_source(
+            r#"
+        subscript outer(slot: &mut int, log: &mut int) -> int {
+            ref { let local = slot; log = log * 10 + 1; yield local }
+        }
+        subscript inner(slot: int, log: &mut int) -> int {
+            ref { let local = slot; log = log * 10 + 2; yield local }
+        }
+        let mut slot = 7;
+        let mut log = 0;
+        let read = slot->[outer](log)->[inner](log);
+        (read, log)
+    "#
+        ),
+        expected_tuple([int(7), int(12)])
+    );
 }
 
 #[test]
@@ -5212,13 +5229,13 @@ fn assignment_prepares_nested_selectors_before_any_accessor_opens() {
         (values[0][0], log)
     "#
         ),
-        expected_tuple([int(12), int(123)])
+        expected_tuple([int(12), int(213)])
     );
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_captures_first_class_accessor_before_rhs() {
+fn assignment_reads_first_class_accessor_after_rhs() {
     assert_val_eq!(
         run_experimental_subscript_source(
             r#"
@@ -5230,13 +5247,13 @@ fn assignment_captures_first_class_accessor_before_rhs() {
         values
     "#
         ),
-        expected_array_infer([int(9), int(4)])
+        expected_array_infer([int(3), int(9)])
     );
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn assignment_selector_failure_precedes_rhs_and_destination_access() {
+fn assignment_rhs_failure_precedes_selector_failure() {
     let error = experimental_session().fail_run(
         r#"
         subscript rows(values: &mut [[int]]) -> [int] { mut { panic("opened"); values[0] } }
@@ -5244,7 +5261,7 @@ fn assignment_selector_failure_precedes_rhs_and_destination_access() {
         values->[rows][idiv(1, 0)] = { panic("rhs"); 2 }
     "#,
     );
-    assert_eq!(error, SourceFailureKind::DivisionByZero);
+    assert_eq!(error, SourceFailureKind::Aborted(Some("rhs".into())));
 }
 
 #[test]
@@ -5278,7 +5295,7 @@ fn assignment_selector_return_skips_accessor_opening() {
 /// argument on the way. What computes a value on the way runs where it is written.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn slow_assignment_return_opens_only_what_computes_a_value() {
+fn slow_assignment_return_unwinds_prepared_operands_before_selection() {
     let source = |statement: &str| {
         format!(
             r#"
@@ -5344,32 +5361,29 @@ fn slow_assignment_return_opens_only_what_computes_a_value() {
         "add_mut(q.slow, xs->[cell]({ return 8 }))",
         "add(add(q.slow, 1), xs[{ return 8 }])",
         "q.slow + xs[{ return 8 }]",
-        "(ys->[rows][{ return 8 }], 1).0",
-        "{ let z = 1; ys->[rows][{ return 8 }] }",
     ] {
         for statement in hold("save", &format!("({value})->[HELD](out) = 5")) {
             assert_opens(&statement);
         }
     }
-    // An argument taken by value.
+    // A return in an input precedes all the steps of its chain, including
+    // bounds checks. Earlier operands of an enclosing call still run.
+    for value in [
+        "(ys->[rows][{ return 8 }], 1).0",
+        "{ let z = 1; ys->[rows][{ return 8 }] }",
+    ] {
+        for statement in hold("save", &format!("({value})->[HELD](out) = 5")) {
+            assert_returns(&statement);
+        }
+    }
     for argument in [
         "ys->[rows][{ return 8 }]",
         "ys->[rows]->[cell]({ return 8 })",
+        "ys[9]->[cell]({ return 8 })",
     ] {
         for statement in hold("cell", &format!("xs->[HELD]({argument}) = 5")) {
-            assert_opens(&statement);
+            assert_returns(&statement);
         }
-    }
-    // An argument taken by value checks the bounds on its path before it returns, also where how
-    // it is taken is known late.
-    for statement in hold("cell", "xs->[HELD](ys[9]->[cell]({ return 8 })) = 5") {
-        let mut session = TestSession::new();
-        session.allow_experimental();
-        let failure = session.fail_run(&source(&statement));
-        assert!(
-            matches!(&failure, SourceFailureKind::Aborted(Some(message)) if message.contains("out of bounds")),
-            "{statement}: {failure:?}"
-        );
     }
     // A mutable argument, and what the destination itself goes through.
     for argument in [
@@ -5497,7 +5511,7 @@ fn nested_array_index_compound_assignment_composes_addressor_places() {
 fn array_index_receiver_can_drive_yielded_subscript() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript probe(slot: &mut int, log: &mut int) -> int {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = slot;
                 yield local;
@@ -5520,7 +5534,7 @@ fn array_index_receiver_can_drive_yielded_subscript() {
 fn yielded_subscript_result_can_be_indexed_by_mutable_consumer() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript row(rows: &mut [[int]], index: int, log: &mut int) -> [int] {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = rows[index];
                 yield local;
@@ -5546,7 +5560,7 @@ fn yielded_subscript_result_can_be_indexed_by_mutable_consumer() {
 fn yielded_subscript_result_can_be_indexed_repeatedly_by_mutable_consumer() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript plane(cubes: &mut [[[int]]], index: int, log: &mut int) -> [[int]] {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = cubes[index];
                 yield local;
@@ -5595,7 +5609,7 @@ fn array_index_receiver_can_drive_addressor_subscript() {
 fn yielded_subscript_result_field_can_be_assigned_by_mutable_consumer() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript first(items: &mut [{other: int, value: int}], log: &mut int) -> {other: int, value: int} {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = items[0];
                 yield local;
@@ -5618,7 +5632,7 @@ fn yielded_subscript_result_field_can_be_assigned_by_mutable_consumer() {
 fn yielded_subscript_result_field_compound_assignment_uses_single_projection() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript first(items: &mut [{other: int, value: int}], log: &mut int) -> {other: int, value: int} {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = items[0];
                 yield local;
@@ -5641,7 +5655,7 @@ fn yielded_subscript_result_field_compound_assignment_uses_single_projection() {
 fn field_receiver_can_drive_yielded_subscript_and_index() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript row(rows: &mut [[int]], index: int, log: &mut int) -> [int] {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = rows[index];
                 yield local;
@@ -5742,7 +5756,7 @@ fn addressor_subscript_callee_remains_a_borrowed_place() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn yielded_subscript_callee_finishes_before_argument_evaluation() {
+fn yielded_subscript_callee_releases_its_arguments_before_the_call() {
     let value = run_experimental_subscript_source(indoc! { r#"
         struct Holder { mapper: (int) -> int }
 
@@ -5750,8 +5764,7 @@ fn yielded_subscript_callee_finishes_before_argument_evaluation() {
             ref {
                 log = log * 10 + 1;
                 let mapper = holder.mapper;
-                yield mapper;
-                log = log * 10 + 2
+                yield mapper
             }
         }
 
@@ -5760,14 +5773,16 @@ fn yielded_subscript_callee_finishes_before_argument_evaluation() {
             41
         }
 
-        let holder = Holder { mapper: |x| x + 1 };
+        let offset = 1;
+        let holder = Holder { mapper: |x| x + offset };
         let mut log = 0;
         let result = (holder->[callable](log))(argument(log));
         (result, log)
     "# });
 
-    // The accessor prologue (1), epilogue (2), then call argument (3) must run in that order.
-    assert_val_eq!(value, expected_tuple([int(42), int(123)]));
+    // The accessor has run to its `yield` (1), and holds `log` no longer when the argument of
+    // the call (3) takes it.
+    assert_val_eq!(value, expected_tuple([int(42), int(13)]));
 }
 
 #[test]
@@ -5813,7 +5828,7 @@ fn named_subscript_can_be_passed_as_mutable_function_argument() {
         }
 
         subscript cell(slot: &mut int) -> int {
-            ref mut {
+            mut {
                 let mut local = slot;
                 yield local;
                 slot = local
@@ -5837,7 +5852,7 @@ fn named_subscript_field_can_be_passed_as_mutable_function_argument() {
         }
 
         subscript cell(holder: &mut {other: int, slot: int}, log: &mut int) -> {other: int, slot: int} {
-            ref mut {
+            mut {
                 log = log + 1;
                 let mut local = holder;
                 yield local;
@@ -5857,36 +5872,32 @@ fn named_subscript_field_can_be_passed_as_mutable_function_argument() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn rejects_multiple_named_subscripts_as_mutable_function_arguments() {
-    assert_unsupported_subscript_feature(
-        indoc! { r#"
-            fn add_to_both(first: &mut int, second: &mut int) {
-                first = first + 1;
-                second = second + 1
-            }
+fn two_suspended_arguments_write_back_to_their_callers() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        fn add_to_both(first: &mut int, second: &mut int) {
+            first = first + 1;
+            second = second + 1
+        }
 
-            subscript cell(slot: &mut int) -> int {
-                ref mut {
-                    let mut local = slot;
-                    yield local;
-                    slot = local
-                }
+        subscript cell(slot: &mut int) -> int {
+            mut {
+                let mut local = slot;
+                yield local;
+                slot = local
             }
+        }
 
-            let mut first = 1;
-            let mut second = 2;
-            add_to_both(first->[cell], second->[cell])
-        "# },
-        UnsupportedSubscriptFeatureKind::MultipleMutableSubscriptArguments,
-    );
+        let mut first = 1;
+        let mut second = 2;
+        add_to_both(first->[cell], second->[cell]);
+        (first, second)
+    "# });
+    assert_val_eq!(value, expected_tuple([2, 3].map(int)));
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn multiple_mutable_addressor_projections_are_allowed_as_arguments() {
-    // Addressor-place projections lower to direct places, so several mutable ones can be driven
-    // around a single call. This used to be rejected by a pre-inference approximation that could
-    // not tell addressor projections from suspended ones.
     let value = run_experimental_subscript_source(indoc! { r#"
         fn add_to_both(first: &mut int, second: &mut int) {
             first = first + 1;
@@ -5913,11 +5924,11 @@ fn multiple_mutable_addressor_projections_are_allowed_as_arguments() {
     assert_val_eq!(value, expected_tuple([int(2), int(3)]));
 }
 
-/// A driven argument counts once as suspended around the call if one of its accessors yields
-/// there, whether that accessor is under an addressor and whether its receiver is a temporary.
+/// A quiet read may stay open beside a mutable argument, even under an addressor
+/// or with a temporary receiver.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn a_driven_argument_counts_once_if_one_of_its_accessors_yields_around_the_call() {
+fn a_by_value_argument_through_a_quiet_member_goes_with_a_mutable_one() {
     let declarations = indoc! { r#"
         struct B { t: (int, int) }
 
@@ -5948,7 +5959,7 @@ fn a_driven_argument_counts_once_if_one_of_its_accessors_yields_around_the_call(
         }
 
         subscript cell(slot: &mut int) -> int {
-            ref mut {
+            mut {
                 let mut local = slot;
                 yield local;
                 slot = local
@@ -5970,13 +5981,6 @@ fn a_driven_argument_counts_once_if_one_of_its_accessors_yields_around_the_call(
         "let b = make(); let mut dst = 0; set(b.view->[first], dst->[cell]); dst",
         "let mut dst = 0; set(make().addr->[first_y], dst->[cell]); dst",
         "let b = make(); let mut dst = 0; set(b.addr->[first_y], dst->[cell]); dst",
-    ] {
-        assert_unsupported_subscript_feature(
-            &format!("{declarations}{source}"),
-            UnsupportedSubscriptFeatureKind::MultipleMutableSubscriptArguments,
-        );
-    }
-    for source in [
         "let mut dst = 0; set(make().view->[first], dst); dst",
         "let mut p = (0, 1); assign(p.0, make().view->[first]); p.0",
         "let b = make(); let mut p = (0, 1); assign(p.0, b.view->[first]); p.0",
@@ -5986,9 +5990,8 @@ fn a_driven_argument_counts_once_if_one_of_its_accessors_yields_around_the_call(
     }
 }
 
-/// A field whose receiver's type is not yet known when the call is inferred is read through an
-/// accessor that may yield. Once it resolves to a plain field, it does not count as suspended
-/// around the call, under an addressor or not.
+/// A field on an unknown receiver can resolve to an ordinary field even under
+/// an addressor. It then needs no accessor frame.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_field_resolved_to_a_plain_one_is_not_suspended_around_the_call() {
@@ -6025,41 +6028,38 @@ fn a_field_resolved_to_a_plain_one_is_not_suspended_around_the_call() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn rejects_multiple_mutable_yielded_projections_as_arguments() {
-    // Suspended (yield-based) projection accessors keep a call frame parked at their `yield`, and
-    // only one such frame can be resumed per call, so two mutable ones must be rejected. This is
-    // now detected from real accessor provenance rather than predicted before inference.
-    assert_unsupported_subscript_feature(
-        indoc! { r#"
-            fn add_to_both(first: &mut int, second: &mut int) {
-                first = first + 1;
-                second = second + 1
-            }
+fn two_suspended_projections_write_back_to_their_callers() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        fn add_to_both(first: &mut int, second: &mut int) {
+            first = first + 1;
+            second = second + 1
+        }
 
-            #[private_repr]
-            struct Secret {
-                v: int,
-            }
+        #[private_repr]
+        struct Secret {
+            v: int,
+        }
 
-            subscript Secret.value(self) -> int {
-                mut {
-                    let mut local = self.v;
-                    yield local;
-                    self.v = local
-                }
+        subscript Secret.value(self) -> int {
+            ref { self.v }
+            mut {
+                let mut local = self.v;
+                yield local;
+                self.v = local
             }
+        }
 
-            let mut a = Secret { v: 1 };
-            let mut b = Secret { v: 2 };
-            add_to_both(a.value, b.value)
-        "# },
-        UnsupportedSubscriptFeatureKind::MultipleMutableSubscriptArguments,
-    );
+        let mut a = Secret { v: 1 };
+        let mut b = Secret { v: 2 };
+        add_to_both(a.value, b.value);
+        (a.value, b.value)
+    "# });
+    assert_val_eq!(value, expected_tuple([2, 3].map(int)));
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn materialized_yielded_projection_in_non_driven_argument_does_not_count_as_call_driver() {
+fn a_yielded_projection_can_supply_a_value_beside_a_mutable_projection() {
     let value = run_experimental_subscript_source(indoc! { r#"
         fn add(first: &mut int, second: int) {
             first = first + second
@@ -6093,10 +6093,7 @@ fn materialized_yielded_projection_in_non_driven_argument_does_not_count_as_call
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn materialized_yielded_projection_in_driver_accessor_argument_does_not_count_as_call_driver() {
-    // The single driven argument `holder->[cell](s.value)` keeps one suspended accessor around the
-    // call; the accessor's own argument `s.value` materializes a yielded projection that completes
-    // before the call and must not be counted as a second suspended accessor.
+fn a_yielded_projection_can_supply_an_argument_of_a_suspended_accessor() {
     let value = run_experimental_subscript_source(indoc! { r#"
         fn bump(slot: &mut int) {
             slot = slot + 1
@@ -6134,11 +6131,7 @@ fn materialized_yielded_projection_in_driver_accessor_argument_does_not_count_as
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn materialized_yielded_projection_in_driver_index_expression_does_not_count_as_call_driver() {
-    // Two mutable driven arguments: `s.value` is a suspended yielded projection (one frame parked
-    // around the call), while `values[idx.value]` is an addressor place that nests freely. The
-    // index expression `idx.value` materializes a yielded projection that completes before the
-    // call and must not be counted as a second suspended accessor.
+fn a_yielded_projection_can_index_an_array_beside_a_mutable_projection() {
     let value = run_experimental_subscript_source(indoc! { r#"
         fn add_to_both(first: &mut int, second: &mut int) {
             first = first + 1;
@@ -6313,10 +6306,21 @@ fn subscript_members_can_be_mutually_recursive_across_bundles() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn recursive_shared_ref_mut_subscript_member_attaches_for_reads_and_writes() {
+fn recursive_subscript_members_attach_for_reads_and_writes() {
+    // The member that writes reads through the one that reads, which reads through itself.
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript cell(slot: &mut int, depth: int, log: &mut int) -> int {
-            ref mut {
+            ref {
+                log = log + 1;
+                let local = if depth == 0 {
+                    slot
+                } else {
+                    slot->[cell](depth - 1, log)
+                };
+                yield local
+            }
+
+            mut {
                 log = log + 1;
                 let mut local = if depth == 0 {
                     slot
@@ -6335,19 +6339,18 @@ fn recursive_shared_ref_mut_subscript_member_attaches_for_reads_and_writes() {
         (slot, log)
     "# });
 
-    assert_val_eq!(value, expected_tuple([int(6), int(33)]));
+    assert_val_eq!(value, expected_tuple([int(6), int(13)]));
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn named_subscript_rvalue_uses_ref_member_and_runs_epilogue() {
+fn named_subscript_rvalue_uses_ref_member() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript probe(slot: &mut int, log: &mut int) -> int {
             ref {
                 log = log + 10;
                 let local = slot;
-                yield local;
-                log = log + 100
+                yield local
             }
 
             mut {
@@ -6365,7 +6368,7 @@ fn named_subscript_rvalue_uses_ref_member_and_runs_epilogue() {
         (value, slot, log)
     "# });
 
-    assert_val_eq!(value, expected_tuple([int(5), int(5), int(110)]));
+    assert_val_eq!(value, expected_tuple([int(5), int(5), int(10)]));
 }
 
 #[test]
@@ -6376,8 +6379,7 @@ fn named_subscript_assignment_uses_mut_member_and_commits() {
             ref {
                 log = log + 10;
                 let local = slot;
-                yield local;
-                log = log + 100
+                yield local
             }
 
             mut {
@@ -6406,8 +6408,7 @@ fn named_subscript_compound_assignment_uses_single_mut_projection() {
             ref {
                 log = log + 10;
                 let local = slot;
-                yield local;
-                log = log + 100
+                yield local
             }
 
             mut {
@@ -6581,28 +6582,26 @@ fn named_subscript_instantiates_member_effect_variables_at_use_site() {
     assert_eq!(effects, effect(PrimitiveEffect::Read));
 }
 
+/// A body that `ref` and `mut` share serves both a read and a write.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn shared_ref_mut_subscript_member_serves_reads_and_writes() {
     let value = run_experimental_subscript_source(indoc! { r#"
-        subscript cell(slot: &mut int, log: &mut int) -> int {
+        subscript cell(x: &mut int) -> int {
             ref mut {
-                log = log + 1;
-                let mut local = slot;
-                yield local;
-                slot = local;
-                log = log + 10
+                x += 1;
+                let mut n = x;
+                yield n
             }
         }
 
-        let mut slot = 5;
-        let mut log = 0;
-        let read = slot->[cell](log);
-        slot->[cell](log) = 7;
-        (read, slot, log)
+        let mut x = 5;
+        let read = x->[cell];
+        x->[cell] = 10;
+        (read, x)
     "# });
 
-    assert_val_eq!(value, expected_tuple([int(5), int(7), int(22)]));
+    assert_val_eq!(value, expected_tuple([int(6), int(7)]));
 }
 
 #[test]
@@ -7552,8 +7551,8 @@ fn subscript_result_widening_can_discard_mutable_access() {
         subscript cell(slot: &mut int) {
             ref mut {
                 let mut callback = diverge;
-                yield callback;
                 slot = 1;
+                yield callback
             }
         }
         fn read_with(accessor: subscript(&mut _) -> _ ref, slot: &mut int) -> () -> int {
@@ -7997,11 +7996,12 @@ fn named_subscript_prologue_error_unwinds_caller_owned_locals() {
 fn subscript_yield_inside_nested_block_keeps_outer_epilogue() {
     let value = run_experimental_subscript_source(indoc! { r#"
         subscript probe(slot: &mut int, log: &mut int) -> int {
-            ref {
+            mut {
                 log = log + 1;
                 {
-                    let local = slot;
-                    yield local
+                    let mut local = slot;
+                    yield local;
+                    slot = local
                 };
                 log = log + 10
             }
@@ -8009,11 +8009,11 @@ fn subscript_yield_inside_nested_block_keeps_outer_epilogue() {
 
         let mut slot = 5;
         let mut log = 0;
-        let value = slot->[probe](log);
-        (value, log)
+        slot->[probe](log) += 1;
+        (slot, log)
     "# });
 
-    assert_val_eq!(value, expected_tuple([int(5), int(11)]));
+    assert_val_eq!(value, expected_tuple([int(6), int(11)]));
 }
 
 #[test]
@@ -8966,14 +8966,24 @@ fn a_failure_before_an_accessor_yields_drops_what_its_call_was_given() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_failure_escaping_an_infallible_accessor_is_an_effect_violation() {
-    for member in [
-        "let local = effects_unsafe { idiv(1, slot) };\n        yield local",
-        "let local = slot;\n        yield local;\n        let ignored = effects_unsafe { idiv(1, slot) };",
+    // A member that serves reads does nothing after its `yield`, so the failure after it is that
+    // of a member that writes.
+    for (kind, member, access) in [
+        (
+            "ref",
+            "let local = effects_unsafe { idiv(1, slot) };\n        yield local",
+            "slot->[cell](Probe(7)) + fallible",
+        ),
+        (
+            "mut",
+            "let mut local = slot;\n        yield local;\n        let ignored = effects_unsafe { idiv(1, slot) };",
+            "slot->[cell](Probe(7)) += fallible; slot",
+        ),
     ] {
         let source = formatdoc! { r#"
             {PROBE}
             subscript cell(slot: &mut int, probe: Probe) -> int {{
-                ref {{
+                {kind} {{
                     {member}
                 }}
             }}
@@ -8981,7 +8991,7 @@ fn a_failure_escaping_an_infallible_accessor_is_an_effect_violation() {
             fn main(x: int) -> int {{
                 let mut slot = 0;
                 let fallible = idiv(1, x);
-                slot->[cell](Probe(7)) + fallible
+                {access}
             }}
 
             testing::reset_tracked_drops();
@@ -9012,14 +9022,22 @@ fn a_failure_escaping_an_infallible_accessor_is_an_effect_violation() {
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_failure_in_a_pure_instantiation_of_an_effect_generic_accessor_is_an_effect_violation() {
-    for member in [
-        "let local = f(slot);\n        let checked = effects_unsafe { idiv(1, local) };\n        yield checked",
-        "let local = f(slot);\n        yield local;\n        let ignored = effects_unsafe { idiv(1, slot) };",
+    for (kind, member, access) in [
+        (
+            "ref",
+            "let local = f(slot);\n        let checked = effects_unsafe { idiv(1, local) };\n        yield checked",
+            "slot->[cell](Probe(7), |z| z) + fallible",
+        ),
+        (
+            "mut",
+            "let mut local = f(slot);\n        yield local;\n        let ignored = effects_unsafe { idiv(1, slot) };",
+            "slot->[cell](Probe(7), |z| z) += fallible; slot",
+        ),
     ] {
         let source = formatdoc! { r#"
             {PROBE}
             subscript cell<! E>(slot: &mut int, probe: Probe, f: (int) -> int ! E) -> int {{
-                ref {{
+                {kind} {{
                     {member}
                 }}
             }}
@@ -9028,7 +9046,7 @@ fn a_failure_in_a_pure_instantiation_of_an_effect_generic_accessor_is_an_effect_
                 let mut slot = 0;
                 let held = Probe(1);
                 let fallible = idiv(1, x);
-                slot->[cell](Probe(7), |z| z) + fallible
+                {access}
             }}
 
             testing::reset_tracked_drops();
@@ -9447,7 +9465,8 @@ fn a_late_access_within_its_recursive_subscript_takes_the_group_instantiation() 
 
 /// A value held while the slide of an access runs needs its `Value` only if the member that the
 /// access takes may fail, whether that member is known where the access is written or once types
-/// are solved, through a named subscript or one that a type declares for a field.
+/// are solved, through a named subscript or one that a type declares for a field. Only a place
+/// that is written through is held open: one that is only read has ended before what uses it.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
@@ -9456,14 +9475,15 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
         struct S { a: int }
         subscript cell(x: &access int) -> int {
             ref {
+                if x == 9 { panic("ref") };
                 let n = x;
-                yield n;
-                panic("ref")
+                yield n
             }
             mut {
                 let mut n = x;
                 yield n;
-                x = n
+                x = n;
+                if n == 0 { panic("mut") }
             }
         }
         subscript S.val(self) -> int {
@@ -9478,19 +9498,23 @@ fn a_late_access_holds_a_value_as_the_member_that_it_takes_does() {
             }
         }
     "# };
-    // A field's `ref` member does not act after its `yield`, so a read of `s.val` holds nothing.
+    // The `mut` member of `cell` may fail after its `yield`, with the result of `w` held; its
+    // `ref` member has failed or not before `w` is called. Neither member of `s.val` fails.
     for access in ["x->[cell]", "s.val"] {
         for (lambda, held) in [
-            ("let w = |v| { v += 1; make() };", ""),
-            ("let w: (&mut int) -> R = |v| { v += 1; make() };", ""),
-            ("let w = |v| { let k = v + 1; make() };", " where R: Value"),
+            ("let w = |v| { v += 1; make() };", " where R: Value"),
             (
-                "let w: (int) -> R = |v| { let k = v + 1; make() };",
+                "let w: (&mut int) -> R = |v| { v += 1; make() };",
                 " where R: Value",
             ),
+            ("let w = |v| { let k = v + 1; make() };", ""),
+            ("let w: (int) -> R = |v| { let k = v + 1; make() };", ""),
         ] {
-            let held = if access == "s.val" { "" } else { held };
-            let fails = if held.is_empty() { "" } else { "fallible, " };
+            let (held, fails) = if access == "s.val" {
+                ("", "")
+            } else {
+                (held, "fallible, ")
+            };
             let src = formatdoc! { r#"
                 {subscripts}
                 pub fn go<R>(make: () -> R) -> R {{
@@ -9584,5 +9608,1099 @@ fn normalization_settles_after_a_discarded_result() {
         }
         run()
     "# });
-    assert_val_eq!(value, int(54762));
+    // rdv1's input is 3 before mut1 increments a. The second mix receives 83.
+    assert_val_eq!(value, int(553745));
+}
+
+/// The inputs of the destination of an assignment are values: an argument of a call in an
+/// index, and an argument that an access of the destination takes by value, are read where
+/// they are written, after the right-hand side.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_through_a_member_that_yields_is_read_where_a_destination_writes_it() {
+    let declarations = indoc! { r#"
+        subscript leave(v: int) -> int { ref { if v == 0 { panic("inner") }; let n = v; yield n } }
+        subscript slot(a: &mut [int], i: int) -> int {
+            mut { let mut n = a[i]; yield n; a[i] = n; panic("outer") }
+        }
+        fn call(a: int) -> int { panic("outer") }
+    "# };
+    for source in [
+        "let mut a = [1, 2]; let y = 0; a[call(y->[leave])] = 3",
+        "let mut a = [1, 2]; let y = 0; a->[slot](y->[leave]) = 3",
+        "let mut a = [1, 2]; let y = 0; a->[slot](y->[leave]) += 3",
+    ] {
+        assert_eq!(
+            experimental_session().fail_run(&format!("{declarations}{source}")),
+            SourceFailureKind::Aborted(Some("inner".into())),
+            "{source}"
+        );
+    }
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript noisy(v: int, log: &mut int) -> int {
+            ref { log = log * 10 + 1; let n = v; yield n }
+        }
+        subscript slot(a: &mut [int], i: int, log: &mut int) -> int {
+            mut { log = log * 10 + 4; let mut n = a[i]; yield n; a[i] = n; log = log * 10 + 5 }
+        }
+        let mut a = [1, 2];
+        let mut log = 0;
+        let y = 0;
+        a->[slot](y->[noisy](log), log) = { log = log * 10 + 3; 7 };
+        (a[0], log)
+    "# });
+    assert_val_eq!(value, expected_tuple([int(7), int(3145)]));
+}
+
+/// A call evaluates its callee and its arguments in the order they are written, and an argument
+/// through a member that yields runs that member to its `yield` there; the member holds what it
+/// borrowed no longer when the next argument is evaluated.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_through_a_member_that_yields_keeps_the_order_of_arguments() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript noisy(v: int, log: &mut int) -> int {
+            ref { log = log * 10 + 3; let n = v; yield n }
+        }
+        fn add(a: int, b: int, c: int, log: &mut int) -> int { log = log * 10 + 6; a + b + c }
+        let mut log = 0;
+        let x = 10;
+        let r = ({ log = log * 10 + 1; add })(
+            { log = log * 10 + 2; 1 },
+            x->[noisy](log),
+            { log = log * 10 + 5; 2 },
+            log
+        );
+        (r, log)
+    "# });
+    assert_val_eq!(value, expected_tuple([int(13), int(12356)]));
+}
+
+/// An argument taken by value is read before a later argument opens the same storage as a
+/// mutable place, in a call as in an access.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_through_a_member_is_read_before_a_later_mutable_argument_opens() {
+    let declarations = indoc! { r#"
+        struct P { a: int, b: int }
+        subscript P.slow(self) -> int {
+            ref { let n = self.a; yield n }
+            mut { let mut n = self.b; yield n; self.b = n }
+        }
+        fn g(m: int, c: &mut int) -> int { c = c + m; c }
+        subscript s(v: int, m: int, c: &mut int) -> int { ref { c = c + m; let n = c; yield n } }
+    "# };
+    for call in ["g(q.slow, q.slow)", "0->[s](q.slow, q.slow)"] {
+        let value = run_experimental_subscript_source(&format!(
+            "{declarations}let mut q = P {{ a: 2, b: 8 }}; let r = {call}; (r, q.a, q.b)"
+        ));
+        assert_val_eq!(value, expected_tuple([int(10), int(2), int(10)]), "{call}");
+    }
+}
+
+/// An access that returns a place reads an argument taken by value within the accessor that
+/// yields it, as a call does: what uses the place is evaluated within that accessor too, and
+/// where the place is what a member returns, it passes through the accessor.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_access_that_returns_a_place_reads_a_yielded_argument_in_place() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript key(v: int) -> [int] { ref { let n = [v, v, v]; yield n } }
+        subscript at(xs: &mut [int], key: [int]) -> int {
+            ref { xs[len(key) - 3] }
+            mut { xs[len(key) - 3] }
+        }
+        subscript through(xs: &mut [int], y: int) -> int { mut { xs->[at](y->[key]) } }
+        fn show(a: int) -> int { a * 2 }
+        fn bump(a: &mut int) { a = a + 1 }
+        let mut xs = [10, 20];
+        let y = 1;
+        let a = show(xs->[at](y->[key]));
+        let k = xs->[at](y->[key]);
+        bump(xs->[at](y->[key]));
+        xs->[at](y->[key]) += 5;
+        xs->[through](y) += 100;
+        (a, k, xs)
+    "# });
+    assert_val_eq!(
+        value,
+        expected_tuple([int(20), int(10), expected_array_infer([int(116), int(20)])])
+    );
+}
+
+/// An accessor that a later access of the chain takes as a place to write stays open through
+/// that access, and ends with it where the value of the chain is read: `part` writes back
+/// before the second argument reads `x`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_read_through_a_chain_ends_the_accessors_that_it_wrote_through() {
+    let declarations = indoc! { r#"
+        subscript part(v: &mut int) -> int { mut { let mut n = v; yield n; v = n } }
+        subscript tick(v: &mut int) -> int { ref { v = v + 1; let n = v; yield n } }
+        fn pair(a: int, b: int) -> (int, int) { (a, b) }
+        fn late(f) { let mut x = 3; f(x->[part]->[tick], x) }
+    "# };
+    for source in [
+        "let mut x = 3; pair(x->[part]->[tick], x)",
+        "late(pair)",
+        "let mut x = 3; let a = x->[part]->[tick]; (a, x)",
+    ] {
+        let value = run_experimental_subscript_source(&format!("{declarations}{source}"));
+        assert_val_eq!(value, expected_tuple([int(4), int(4)]), "{source}");
+    }
+}
+
+/// A value read through an accessor that is open for writing ends that accessor where it is
+/// read, whether the last member of the chain yields the value or returns its place, and
+/// whether the accessor acts after its `yield` or only holds what the call then uses.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_read_through_a_chain_ends_what_holds_what_its_use_needs() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript part(v: &mut int, log: &mut int) -> int {
+            mut { let mut n = v; yield n; v = n; log = log * 10 + 1 }
+        }
+        subscript calm(v: &mut int, log: &mut int) -> int {
+            mut { log = log * 10 + 3; let mut n = v; yield n }
+        }
+        subscript whole(v: &mut int) -> int { ref { v } }
+        subscript tick(v: &mut int) -> int { ref { let n = v; yield n } }
+        fn pair(a: int, b: int, log: &mut int) -> int { log = log * 10 + 2; a + b }
+        let mut x = 3;
+        let mut log = 0;
+        let a = pair(x->[part](log)->[tick], 1, log);
+        let b = pair(x->[part](log)->[whole], 1, log);
+        let c = pair(x->[calm](log)->[tick], 1, log);
+        let d = pair(x->[calm](log)->[whole], 1, log);
+        (a + b + c + d, log)
+    "# });
+    assert_val_eq!(value, expected_tuple([int(16), int(12123232)]));
+
+    // Within a chain, part keeps log until the last step completes.
+    for last in ["tick", "whole"] {
+        let source = formatdoc! { r#"
+            subscript part(v: &mut int, log: &mut int) -> int {{
+                mut {{ let mut n = v; yield n; v = n; log = log * 10 + 1 }}
+            }}
+            subscript whole(v: &mut int) -> int {{ ref {{ v }} }}
+            subscript tick(v: &mut int) -> int {{ ref {{ let n = v; yield n }} }}
+            subscript next(v: int, log: &mut int) -> int {{
+                ref {{ log = log * 10 + 4; let n = v + 1; yield n }}
+            }}
+            let mut x = 3;
+            let mut log = 0;
+            let a = x->[part](log)->[{last}]->[next](log);
+            (a, log)
+        "# };
+        experimental_session()
+            .fail_compilation(&source)
+            .expect_exclusive_access_overlap();
+        let split = source
+            .replace("let a = x->[part]", "let tmp = x->[part]")
+            .replace("->[next](log)", "; let a = tmp->[next](log)");
+        assert_val_eq!(
+            run_experimental_subscript_source(&split),
+            expected_tuple([int(4), int(14)]),
+            "{last}"
+        );
+    }
+}
+
+/// What uses an argument that is only read is not held while the accessors that the argument
+/// is read through end: they end before it. A value that leaves it needs no `Value` for
+/// them, as one that leaves what uses a mutable place does.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn what_uses_a_value_read_through_a_chain_is_not_held_by_that_chain() {
+    for (use_, held) in [
+        (
+            "three(x->[part](1)->[tick], { if b { return make() }; 1 })",
+            false,
+        ),
+        (
+            "three(x->[part](1)->[whole], { if b { return make() }; 1 })",
+            false,
+        ),
+        (
+            "7->[reads](x->[part](1)->[tick], { if b { return make() }; 1 })",
+            false,
+        ),
+        (
+            "7->[reads](x->[part](1)->[whole], { if b { return make() }; 1 })",
+            false,
+        ),
+        ("both(x->[part](1), { if b { return make() }; 1 })", true),
+    ] {
+        let source = formatdoc! { r#"
+            subscript part(v: &mut int, d: int) -> int {{
+                mut {{ let mut n = v; yield n; v = idiv(n, d) }}
+            }}
+            subscript tick(v: &mut int) -> int {{ ref {{ let n = v; yield n }} }}
+            subscript whole(v: &mut int) -> int {{ ref {{ v }} }}
+            subscript reads(v: int, a: int, b: int) -> int {{ ref {{ let n = v + a + b; yield n }} }}
+            fn three(a: int, b: int) -> int {{ a + b }}
+            fn both(a: &mut int, b: int) -> int {{ a + b }}
+            pub fn go<R>(b: bool, make: () -> R) -> R {{
+                let mut x = 3;
+                let n = {use_};
+                make()
+            }}
+        "# };
+        let mut session = TestSession::new();
+        session.allow_experimental();
+        let signature = signature(&mut session, &source, "go");
+        assert_eq!(signature.contains("R: Value"), held, "{use_}: {signature}");
+    }
+}
+
+/// A field of a type that is not known is read in place, as a stored one is: the slide of its
+/// `ref` member is quiet, so nothing is copied and no `Value` is asked.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_of_an_unknown_type_passed_by_value_asks_no_value() {
+    let mut session = experimental_session();
+    let source = indoc! { r#"
+        subscript after<T>(base: int, items: [T]) -> int { ref { let n = base + len(items); yield n } }
+        fn count(v) { len(v.data) }
+        fn longer(a, b) { len(a.data) > len(b.data) }
+        fn through(v) { 1->[after](v.data) }
+    "# };
+    assert_eq!(
+        signature(&mut session, source, "count"),
+        "fn count<A, B ! e₀>(v: A) -> int ! e₀ where B: SizedSeq, A: { data: B (ref ! e₀), … }"
+    );
+    let longer = signature(&mut session, source, "longer");
+    assert!(!longer.contains("Value"), "{longer}");
+    // An access takes its arguments as a call does.
+    assert_eq!(
+        signature(&mut session, source, "through"),
+        "fn through<A, B ! e₀>(v: A) -> int ! e₀ where [B]: SizedSeq, A: { data: [B] (ref ! e₀), … }"
+    );
+    let value = session.run(&format!(
+        "{source}(count({{ data: [1, 2, 3] }}), through({{ data: [1, 2] }}))"
+    ));
+    assert_val_eq!(value, expected_tuple([int(3), int(3)]));
+}
+
+/// A value that leaves while an argument taken by value is evaluated after one through a member
+/// that yields is not held, in a call or in an access: a member that serves reads cannot fail
+/// after its `yield`, whatever fails before it.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_that_leaves_is_not_held_across_a_place_that_is_only_read() {
+    let declarations = indoc! { r#"
+        subscript early(v: int) -> int { ref { if v == 0 { panic("early") }; let n = v; yield n } }
+        subscript quiet(v: [int]) -> int { ref { let n = v[0]; yield n } }
+        subscript reads(v: int, a: int, b: int) -> int { ref { let n = v + a + b; yield n } }
+        fn readf(v: int, a: int, b: int) -> int { v + a + b }
+    "# };
+    for call in [
+        "readf(0, x->[early], { if b { return make() }; 1 })",
+        "0->[reads](x->[early], { if b { return make() }; 1 })",
+        "readf(0, xs->[quiet], { if b { return make() }; 1 })",
+        "0->[reads](xs->[quiet], { if b { return make() }; 1 })",
+    ] {
+        let source = formatdoc! { r#"
+            {declarations}
+            pub fn go<R>(b: bool, make: () -> R) -> R {{
+                let x = 3;
+                let xs = [3];
+                let n = {call};
+                make()
+            }}
+        "# };
+        let mut session = experimental_session();
+        assert_eq!(
+            signature(&mut session, &source, "go"),
+            "fn go<R ! e₀>(b: bool, make: () -> R ! e₀) -> R ! (fallible, e₀)",
+            "{call}"
+        );
+        let value = session.run(&format!("{source}(go(true, || [1, 2]), go(false, || [3]))"));
+        assert_val_eq!(
+            value,
+            expected_tuple([
+                expected_array_infer([int(1), int(2)]),
+                expected_array_infer([int(3)])
+            ]),
+            "{call}"
+        );
+    }
+}
+
+/// A place that a call takes mutably is selected where it is written, and stays what was
+/// selected while the arguments after it are evaluated: none of them may replace what it is
+/// selected within, whether through a function or through a member that is only read. Reading
+/// that storage, or writing the selected place itself, leaves it where it is.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mutable_place_stays_selected_while_later_arguments_are_evaluated() {
+    let declarations = indoc! { r#"
+        subscript clear(xs: &mut [int]) -> int { ref { xs = []; let n = 0; yield n } }
+        subscript it(xs: &mut [int]) -> [int] { mut { xs } }
+        subscript reset(xs: &mut [int]) -> int { ref { xs = [3]; xs[0] } }
+        subscript key(y: int) -> int { ref { let n = y; yield n } }
+        fn empty(xs: &mut [int]) -> int { xs = []; 0 }
+        fn grow(xs: &mut [int]) -> int { xs = [7, 8, 9]; 2 }
+        fn set(a: &mut int, b: int) { a = b }
+        fn set3(a: &mut int, b: int, c: int) { a = b + c }
+        fn add(a: &mut int, b: int) { a += b }
+    "# };
+    for call in [
+        "let mut xs = [1]; set(xs[0], xs->[clear]); xs",
+        "let mut xs = [1]; set(xs[0], xs->[it]->[clear]); xs",
+        "let mut xs = [1, 2]; set(xs[1], xs->[reset]); xs",
+        "let mut xs = [1]; set(xs[0], empty(xs)); xs",
+        "let mut xs = [1]; set(xs[0], grow(xs)); xs",
+        "let mut xs = [1, 2]; set3(xs[0], empty(xs), 3->[key]); xs",
+        "let mut xs = [1]; let mut i = 0; set(xs[i], { i = grow(xs); 5 }); xs",
+    ] {
+        experimental_session()
+            .fail_compilation(&format!("{declarations}{call}"))
+            .expect_exclusive_access_overlap();
+    }
+    for (call, expected) in [
+        ("let mut xs = [1, 2]; set(xs[0], len(xs)); xs", [2, 2]),
+        (
+            "let mut xs = [1, 2]; add(xs[0], { xs[0] = 3; 10 }); xs",
+            [13, 2],
+        ),
+        (
+            "let mut xs = [1, 2]; set3(xs[0], len(xs), 3->[key]); xs",
+            [5, 2],
+        ),
+    ] {
+        let value = run_experimental_subscript_source(&format!("{declarations}{call}"));
+        assert_val_eq!(value, expected_array_infer(expected.map(int)), "{call}");
+    }
+}
+
+/// An argument that is only read ends the accessors that it is read through where it is
+/// written, also when a temporary of the access that gives it lies between them: what uses the
+/// argument does not run within them, and a value that leaves it needs no `Value` for them.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_value_read_through_a_chain_with_a_temporary_ends_that_chain() {
+    let declarations = indoc! { r#"
+        subscript part(v: int) -> int { mut { let mut n = v; yield n; panic("slide") } }
+        subscript read(v: &mut int, a: int, b: int) -> int { ref { v } }
+        subscript key(v: int) -> int { ref { let n = v; yield n } }
+        fn body(a: int) -> int { panic("body") }
+        fn through<R>(f: (int) -> R) -> R { f(1->[part]->[read](2, 0->[key])) }
+    "# };
+    for call in [
+        "body(1->[part]->[read](2, 0->[key]))",
+        "let x = 2; body(1->[part]->[read](x, 0->[key]))",
+        "through(|x| [x])",
+    ] {
+        let error = experimental_session().fail_run(&format!("{declarations}{call}"));
+        assert_eq!(
+            error,
+            SourceFailureKind::Aborted(Some("slide".into())),
+            "{call}"
+        );
+    }
+    let mut session = experimental_session();
+    let through = signature(&mut session, declarations, "through");
+    assert!(!through.contains("Value"), "{through}");
+}
+
+/// An accessor that is open for a mutable argument stays open until its call ends, whatever
+/// the arguments after it are: one that is only read through a member, and one that leaves
+/// the call, do not end it earlier.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_mutable_argument_stays_open_whatever_the_arguments_after_it_are() {
+    let declarations = indoc! { r#"
+        subscript part(x: int) -> int { mut { let mut n = x; yield n; panic("slide") } }
+        subscript key(y: int) -> int { ref { let n = y; yield n } }
+        fn three(x: &mut int, y: int, z: int) {}
+    "# };
+    for call in [
+        "three(0->[part], 1->[key], { if true { panic(\"body\") }; 3 })",
+        "three(0->[part], 1, { if true { panic(\"body\") }; 3 })",
+    ] {
+        let mut session = experimental_session();
+        let error = session
+            .try_run(&format!("{declarations}{call}"))
+            .expect_err("the body and the slide both fail");
+        let failure = error
+            .failure_during_cleanup()
+            .unwrap_or_else(|| panic!("the slide fails during cleanup: {call}"));
+        assert_eq!(
+            failure.initial().kind(),
+            SourceFailureKind::Aborted(Some("body".into())),
+            "{call}"
+        );
+        assert_eq!(
+            failure.during_cleanup().kind(),
+            SourceFailureKind::Aborted(Some("slide".into())),
+            "{call}"
+        );
+    }
+    // What the accessor holds is not read while it is open, also by what leaves the call.
+    for second in ["y->[key]", "y"] {
+        experimental_session()
+            .fail_compilation(&formatdoc! { r#"
+                subscript part(x: &mut int) -> int {{ mut {{ let mut n = x; yield n; x = 42 }} }}
+                subscript key(y: int) -> int {{ ref {{ let n = y; yield n }} }}
+                fn three(x: &mut int, y: int, z: int) {{}}
+                fn leave(x: &mut int, y: int) -> int {{
+                    three(x->[part], {second}, return x)
+                }}
+                let mut x = 1;
+                (leave(x, 2), x)
+            "# })
+            .expect_exclusive_access_overlap();
+    }
+}
+
+/// A subscript whose type is inferred from a read is read through a member that ends where it
+/// yields, as one whose type is written is: the two types are the same, and reading through
+/// either asks no `Value`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_subscript_inferred_from_a_read_is_one_that_is_written_as_read() {
+    let declarations = indoc! { r#"
+        fn ignore<T>(a: T) -> int { 7 }
+        fn inferred(s, x: int) { let n: int = x->[s]; s }
+        fn written(s: subscript(int) -> int ref) -> int { 1->[s] }
+        fn reads(s, x) { ignore(x->[s]) }
+        fn reads_written<T>(s: subscript(int) -> T ref, x: int) -> int { ignore(x->[s]) }
+        subscript key(v: int) -> int { ref { v } }
+    "# };
+    let mut session = experimental_session();
+    for name in ["reads", "reads_written"] {
+        let signature = signature(&mut session, declarations, name);
+        assert!(!signature.contains("Value"), "{signature}");
+    }
+    let value = session.run(&format!("{declarations}written(inferred(key, 1))"));
+    assert_val_eq!(value, int(1));
+}
+
+/// Whether a place that is bound before a call is copied is decided once: no `Value` is asked
+/// for a copy that is not made, as that of a receiver whose access has ended when what
+/// writes it runs.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn no_value_is_asked_for_a_copy_that_is_not_made() {
+    let declarations = indoc! { r#"
+        subscript key(y: int) -> int { ref { let n = y; yield n } }
+        subscript read<T>(x: T, y: int) -> int { ref { let n = y; yield n } }
+        subscript part(x: int) -> int { mut { let mut n = x; yield n; if n == 0 { panic("slide") } } }
+        subscript whole(v: &mut int) -> int { ref { v } }
+        fn second<T>(n: int, x: &mut T) -> int { n }
+        fn through_member<T>(x: &mut T, a: int) -> int { second(x->[read](a->[key]), x) }
+        fn through_local<T>(x: &mut T, a: int) -> int { second(x->[read](a), x) }
+        fn early<R>(f: (int) -> R) -> R { f(1->[part]->[whole]) }
+        fn late(f) { f(1->[part]->[whole]) }
+    "# };
+    let mut session = experimental_session();
+    for name in ["through_member", "through_local", "early", "late"] {
+        let signature = signature(&mut session, declarations, name);
+        assert!(!signature.contains("Value"), "{signature}");
+    }
+    let value = session.run(&formatdoc! { r#"
+        {declarations}
+        let mut x = 3;
+        (through_member(x, 1), through_local(x, 1), early(|x| x), late(|x| x))
+    "# });
+    assert_val_eq!(value, expected_tuple([int(1), int(1), int(1), int(1)]));
+}
+
+/// A receiver that is a value of its own overlaps nothing: an argument read through a member
+/// of it goes with one that is taken mutably.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_argument_read_from_a_value_of_its_own_goes_with_a_mutable_one() {
+    let declarations = indoc! { r#"
+        subscript part(x: &mut int) -> int { mut { let mut n = x; yield n; x = n } }
+        subscript key(y: int) -> int { ref { let n = y; yield n } }
+        fn set(x: &mut int, y: int) { x = y }
+        fn set_last(y: int, x: &mut int) { x = y }
+    "# };
+    for call in [
+        "let mut x = 1; set(x->[part], 2->[key]); x",
+        "let mut x = 1; let y = 2; set(x->[part], y->[key]); x",
+        "let mut x = 1; set_last(2->[key], x->[part]); x",
+    ] {
+        let value = run_experimental_subscript_source(&format!("{declarations}{call}"));
+        assert_val_eq!(value, int(2), "{call}");
+    }
+}
+
+/// A quiet member releases its extra mutable arguments at yield. Its frame
+/// can stay open through a later step without copying the receiver.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_quiet_member_releases_its_arguments_while_its_frame_stays_open() {
+    let declarations = indoc! { r#"
+        subscript view(v: &mut [int], log: &mut int) -> [int] {
+            ref { log = log * 10 + 1; let n = v; yield n }
+        }
+        subscript at0(t: [int], log: &mut int) -> int { ref { log = log * 10 + 3; t[0] } }
+        subscript view_of<T>(v: &mut T, log: &mut int) -> T {
+            ref { log = log * 10 + 1; let n = v; yield n }
+        }
+        subscript same<T>(t: T, log: &mut int) -> T { ref { log = log * 10 + 3; t } }
+        fn show(a: int, log: &mut int) -> int { log = log * 10 + 2; a }
+        fn size<T>(a: T, log: &mut int) -> int { log = log * 10 + 2; 1 }
+        fn generic<T>(x: &mut T, log: &mut int) -> int {
+            size(x->[view_of](log)->[same](log), log)
+        }
+        fn indirect<T>(s: subscript(&mut T, &mut int) -> T ref, x: &mut T, log: &mut int) -> int {
+            size(x->[s](log)->[same](log), log)
+        }
+    "# };
+    let value = run_experimental_subscript_source(&formatdoc! { r#"
+        {declarations}
+        let mut x = [3, 4];
+        let mut log = 0;
+        let a = show(x->[view](log)->[at0](log), log);
+        let b = x->[view](log)->[at0](log);
+        let c = generic(x, log);
+        (a + b + c, log)
+    "# });
+    assert_val_eq!(value, expected_tuple([int(7), int(13213132)]));
+    let mut session = experimental_session();
+    let generic = signature(&mut session, declarations, "generic");
+    // The implementation of view_of copies its mutable input into n. Calling
+    // through the interface isolates what the chain itself requires.
+    assert!(generic.contains("T: Value"), "{generic}");
+    let indirect = signature(&mut session, declarations, "indirect");
+    assert!(!indirect.contains("T: Value"), "{indirect}");
+    // A place within the yielded local does not leave the member that made it.
+    assert_invalid_subscript_definition(
+        &formatdoc! { r#"
+            {declarations}
+            subscript wrap(v: &mut [int], log: &mut int) -> int {{
+                ref {{ v->[view](log)->[at0](log) }}
+            }}
+            0
+        "# },
+        SubscriptDefinitionSubject::SubscriptMember(ustr("wrap")),
+        InvalidSubscriptDefinitionKind::AddressorReturnMustBePlace,
+    );
+}
+
+/// A subscript or a function that is held in a `let mut` is known by its type only, and how it
+/// takes what it is given is then known late. What is only read on the way is decided as it is
+/// for one that is named: read where it is written, and a copy where what follows can tell.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_held_subscript_reads_what_it_is_given_as_a_named_one_does() {
+    let declarations = indoc! { r#"
+        struct P { a: int, b: int }
+        struct O { p: P, c: int }
+        subscript O.part(self) -> P { ref { self.p } mut { self.p } }
+        subscript val2(v: &mut int, m: int, n: int) -> int {
+            ref { let r = v * 100 + m * 10 + n; yield r }
+            mut { v = v * 100 + m * 10 + n; v }
+        }
+        subscript rdv(v: int, c: &mut int) -> int {
+            ref { c += 1; let n = v; yield n }
+            mut { c += 2; let mut n = v; yield n }
+        }
+        subscript rdv1(v: int, n: int) -> int {
+            ref { let r = v * 10 + n; yield r }
+            mut { let mut r = v * 10 + n; yield r }
+        }
+        fn two(a: &mut int, b: &mut int) -> int { a += 1; b += 2; a + b }
+    "# };
+    let state = indoc! { r#"
+        let mut a = 3;
+        let mut b = 8;
+        let mut xs = [4, 7];
+        let mut ps = [P { a: 3, b: 5 }, P { a: 9, b: 2 }];
+        let mut o = O { p: P { a: 1, b: 8 }, c: 5 };
+        let mut held_val2 = val2;
+        let mut held_rdv = rdv;
+        let mut held_two = two;
+    "# };
+    for (named, held, expected) in [
+        // The index sets a to 5 before rdv reads its receiver. It then increments
+        // ps[0].a to 4 and yields 6, giving 5 * 100 + 4 * 10 + 6.
+        (
+            "a->[val2](({ a = 7; 4 }), (a)->[rdv](ps[{ a = 5; 0 }].a)) += 1; (a, ps[0].a)",
+            "a->[held_val2](({ a = 7; 4 }), (a)->[rdv](ps[{ a = 5; 0 }].a)) += 1; (a, ps[0].a)",
+            [546, 4],
+        ),
+        // A receiver that is only read, on the way to a place that the call takes mutably, is
+        // a copy if the call writes it.
+        (
+            "let e = two((o.part.b)->[rdv1](xs[0]), o.part.b); (e, o.p.b)",
+            "let e = held_two((o.part.b)->[rdv1](xs[0]), o.part.b); (e, o.p.b)",
+            [95, 10],
+        ),
+        // The receiver of a destination that is only read opens with it, and is a copy if what
+        // the access takes mutably is the same place.
+        (
+            "o.c->[rdv](o.c) = b; (o.c, 0)",
+            "o.c->[held_rdv](o.c) = b; (o.c, 0)",
+            [7, 0],
+        ),
+        (
+            "xs[{ a = 4; 1 }]->[rdv](xs[0]) = 5; (xs[0], a)",
+            "xs[{ a = 4; 1 }]->[held_rdv](xs[0]) = 5; (xs[0], a)",
+            [6, 4],
+        ),
+    ] {
+        for form in [named, held] {
+            let value = run_experimental_subscript_source(&format!("{declarations}{state}{form}"));
+            assert_val_eq!(value, expected_tuple(expected.map(int)), "{form}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn chain_prepares_all_inputs_before_opening_its_first_member() {
+    let source = indoc! { r#"
+        subscript mark(v: int, log: &mut int) -> int { ref { log = log * 10 + 1; v } }
+        subscript first(v: int, k: int) -> int { ref { v } }
+        subscript same(v: int) -> int { ref { v } }
+        let mut log = 0;
+        let mut xs = [1];
+        let n = 7->[mark](log)->[first]({ log = log * 10 + 2; 0 });
+        let a = xs[0]->[same]->[first]({ xs[0] = 3; 0 });
+        (n, log, a, (1, 2).0->[same])
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([7, 21, 3, 1].map(int))
+    );
+    let source = indoc! { r#"
+        subscript fail(v: int) -> int { ref { if v == 0 { panic("access") }; v } }
+        subscript first(v: int, k: int) -> int { ref { v } }
+        0->[fail]->[first](panic("argument"))
+    "# };
+    assert_eq!(
+        experimental_session().fail_run(source),
+        SourceFailureKind::Aborted(Some("argument".into()))
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn chain_closes_yielded_members_and_mutable_inputs_in_reverse_order() {
+    for (source, initial, cleanup) in [
+        (
+            indoc! { r#"
+            subscript part(x: &mut int) -> int { mut { let mut n = x; yield n; panic("part") } }
+            subscript through(v: &mut int) -> int { ref { v } }
+            subscript last(v: int) -> int { ref { if v == 1 { panic("last") }; v } }
+            let mut x = 1;
+            x->[part]->[through]->[last]
+        "# },
+            "last",
+            "part",
+        ),
+        (
+            indoc! { r#"
+            subscript part(v: int) -> int {
+                mut { let mut n = v; yield n; if v == 1 { panic("first") }; panic("second") }
+            }
+            subscript read(v: int, k: &mut int) -> int { ref { v } }
+            0->[read](1->[part])->[read](2->[part])
+        "# },
+            "second",
+            "first",
+        ),
+        (
+            indoc! { r#"
+            subscript part(v: int) -> int {
+                mut { let mut n = v; yield n; if n == 11 { panic("first") }; panic("second") }
+            }
+            fn change(a: &mut int, b: &mut int) { a += 10; b += 20 }
+            change(1->[part], 2->[part])
+        "# },
+            "second",
+            "first",
+        ),
+    ] {
+        let error = experimental_session()
+            .try_run(source)
+            .expect_err("both steps fail");
+        let failure = error
+            .failure_during_cleanup()
+            .expect("the outer slide also fails");
+        assert_eq!(
+            failure.initial().kind(),
+            SourceFailureKind::Aborted(Some(initial.into()))
+        );
+        assert_eq!(
+            failure.during_cleanup().kind(),
+            SourceFailureKind::Aborted(Some(cleanup.into()))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn chain_observes_arguments_during_preparation_and_receivers_at_opening() {
+    let source = indoc! { r#"
+        subscript remember(v: int, a: int, out: &mut int) -> int {
+            mut { let mut n = 0; yield n; out = 10 * v + a }
+        }
+        subscript change(n: &mut int, k: &mut int, j: int) -> int { mut { k = 9; n } }
+        let mut x = 1;
+        let mut seen = 0;
+        x->[remember](x, seen)->[change](x, { x = 2; 0 }) = 5;
+        (x, seen)
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([int(9), int(21)])
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn assignment_releases_prepared_inputs_on_return_and_after_the_write() {
+    let source = indoc! { r#"
+        subscript part(x: &mut int) -> int { mut { let mut n = x; yield n; x = n + 10 } }
+        subscript key(v: int) -> int { ref { let n = v; yield n } }
+        subscript slot(v: &mut int, a: &mut int, q: int, k: int) -> int { mut { a = q + k; v } }
+        fn g(x: &mut int, dst: &mut int, stop: bool) -> int {
+            let mut s = slot;
+            dst->[s](x->[part], dst->[key], { if stop { return 7 }; 0 }) = { dst = 9; 3 };
+            8
+        }
+        let mut x = 1;
+        let mut dst = 0;
+        (g(x, dst, STOP), x, dst)
+    "# };
+    for (stop, expected) in [("true", [7, 11, 9]), ("false", [8, 19, 3])] {
+        assert_val_eq!(
+            run_experimental_subscript_source(&source.replace("STOP", stop)),
+            expected_tuple(expected.map(int))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn two_suspended_arguments_write_back_through_an_addressor() {
+    let value = run_experimental_subscript_source(indoc! { r#"
+        subscript part(x: &mut int) -> int { mut { let mut n = x; yield n; x = n } }
+        subscript next(x: &mut int) -> int { mut { x } }
+        fn f(x: &mut int, y: &mut int) { x = 4; y = 5 }
+        let mut a = 1;
+        let mut b = 2;
+        f(a->[part]->[next], b->[part]);
+        (a, b)
+    "# });
+    assert_val_eq!(value, expected_tuple([4, 5].map(int)));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_quiet_member_finishes_using_an_element_before_the_next_operand() {
+    let source = indoc! { r#"
+        subscript view(v: int, k: &mut int) -> int { ref { let n = k; yield n } }
+        fn pair(a: int, b: int) -> (int, int) { (a, b) }
+        let mut xs = [1];
+        pair(0->[view](xs[0]), { xs = []; 2 })
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([int(1), int(2)])
+    );
+    let declarations = indoc! { r#"
+        fn take<T>(a: T, b: int) -> int { b }
+        fn element<T>(s: subscript(int, &mut int) -> T ref, xs: &mut [int]) -> int {
+            take(0->[s](xs[0]), { xs = []; 7 })
+        }
+        fn field<T>(s: subscript(int, &mut int) -> T ref, p: &mut (int, int)) -> int {
+            take(0->[s](p.0), p.1)
+        }
+        subscript slot<T>(v: &mut int, k: T) -> int { mut { v } }
+        fn set<T>(a: &mut int, b: &mut T) { a = 7 }
+        fn returned<T>(v: &mut int, x: &mut T) { set(v->[slot](x), x) }
+    "# };
+    let mut session = experimental_session();
+    for name in ["element", "field", "returned"] {
+        let signature = signature(&mut session, declarations, name);
+        assert!(!signature.contains("Value"), "{signature}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn copying_a_receiver_gives_the_returned_place_a_new_root() {
+    let source = indoc! { r#"
+        subscript read(v: int, k: &mut int) -> int { ref { k = 9; v } }
+        let mut x = 1;
+        let a = x->[read](x);
+        (a, x)
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([int(1), int(9)])
+    );
+    assert_invalid_subscript_definition(
+        indoc! { r#"
+            subscript read(v: int, k: &mut int) -> int { ref { k = 9; v } }
+            subscript outer(v: &mut int) -> int { ref { v->[read](v) } }
+        "# },
+        SubscriptDefinitionSubject::SubscriptMember(ustr("outer")),
+        InvalidSubscriptDefinitionKind::AddressorReturnMustBeRootedInBaseParameter,
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_return_during_destination_preparation_crosses_only_open_slides() {
+    let source = indoc! { r#"
+        subscript part(x: &mut int) -> int {
+            mut { let mut n = x; yield n; x = idiv(n, x) }
+        }
+        subscript set(v: &mut int, a: &mut int, k: int) -> int { mut { a = k; v } }
+        pub fn go<R>(b: bool, make: () -> R) -> R {
+            let mut x = 1;
+            let mut dst = 0;
+            let mut s = set;
+            dst->[s](x->[part], INPUT) = RHS;
+            make()
+        }
+    "# };
+    let early = "{ if b { return make() }; 1 }";
+    for (input, rhs, held) in [(early, "3", true), ("1", early, false)] {
+        let source = source.replace("INPUT", input).replace("RHS", rhs);
+        let signature = signature(&mut experimental_session(), &source, "go");
+        assert_eq!(signature.contains("R: Value"), held, "{signature}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_member_can_write_through_a_suspended_receiver_and_argument() {
+    let source = indoc! { r#"
+        subscript part(x: &mut int) -> int {
+            mut { let mut n = x; yield n; x = n }
+        }
+        subscript s(a: &mut int, b: &mut int) -> int {
+            mut { a += 1; b += 10; let mut n = a + b; yield n; a = n }
+        }
+        let mut x = 1;
+        let mut y = 2;
+        x->[part]->[s](y->[part]) = 100;
+        (x, y)
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([int(100), int(12)])
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_writable_yield_from_a_by_value_receiver_has_its_own_storage() {
+    let source = indoc! { r#"
+        subscript local(v: int, k: &mut int) -> int {
+            mut { k += 2; let mut n = v; yield n }
+        }
+        let mut x = 1;
+        HOLD
+        x->[MEMBER](x) += 5;
+        x
+    "# };
+    for (hold, member) in [
+        ("", "local"),
+        ("let s = local;", "s"),
+        ("let mut s = local;", "s"),
+    ] {
+        let source = source.replace("HOLD", hold).replace("MEMBER", member);
+        assert_val_eq!(run_experimental_subscript_source(&source), int(3));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn suspended_arguments_release_once_if_a_later_argument_returns() {
+    let source = indoc! { r#"
+        subscript part(x: &mut int) -> int {
+            mut { let mut n = x; yield n; x = n + 10 }
+        }
+        fn change(a: &mut int, b: &mut int, k: int) { a += k; b += k }
+        fn go(x: &mut int, y: &mut int, stop: bool) -> int {
+            let mut s = part;
+            change(x->[s], y->[s], { if stop { return 7 }; 3 });
+            8
+        }
+        let mut x = 1;
+        let mut y = 2;
+        (go(x, y, STOP), x, y)
+    "# };
+    for (stop, expected) in [("true", [7, 11, 12]), ("false", [8, 14, 15])] {
+        assert_val_eq!(
+            run_experimental_subscript_source(&source.replace("STOP", stop)),
+            expected_tuple(expected.map(int))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn suspended_arguments_cannot_share_their_writeback_target() {
+    experimental_session()
+        .fail_compilation(indoc! { r#"
+        subscript part(x: &mut int) -> int {
+            mut { let mut n = x; yield n; x = n }
+        }
+        fn change(a: &mut int, b: &mut int) { a += 1; b += 2 }
+        let mut x = 1;
+        change(x->[part], x->[part])
+    "# })
+        .expect_exclusive_access_overlap();
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_read_in_a_destination_can_finish_before_the_next_member_writes() {
+    let source = indoc! { r#"
+        subscript read(v: &mut int) -> int {
+            ref { let n = v; yield n }
+            mut { let mut n = v; yield n; v = n }
+        }
+        subscript next(v: int, k: &mut int) -> int {
+            mut { k += v; let mut n = v; yield n }
+        }
+        let mut x = 3;
+        HOLD
+        x->[READ]->[NEXT](x) = 9;
+        x
+    "# };
+    for (hold, read, next) in [
+        ("", "read", "next"),
+        ("let r = read; let s = next;", "r", "s"),
+        ("let mut r = read; let mut s = next;", "r", "s"),
+    ] {
+        let program = source
+            .replace("HOLD", hold)
+            .replace("READ", read)
+            .replace("NEXT", next);
+        assert_val_eq!(run_experimental_subscript_source(&program), int(6));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_by_value_receiver_preserves_its_read_before_a_write_through_another_argument() {
+    let members = indoc! { r#"
+        subscript id(v: int) -> int { ref { v } }
+        subscript quiet(v: int) -> int { ref { let n = v; yield n } }
+        subscript next(v: int, k: &mut int) -> int {
+            ref { k += v; let n = v; yield n }
+            mut { k += v; let mut n = v; yield n }
+        }
+        fn add(v: int, k: &mut int) -> int { k += v; v }
+        let mut x = 3;
+    "# };
+    for expr in [
+        "x->[id]->[next](x)",
+        "x->[quiet]->[next](x)",
+        "add(x->[id], x)",
+        "{ let mut s = id; x->[s]->[next](x) }",
+    ] {
+        let source = format!("{members} let y = {expr}; (x, y)");
+        assert_val_eq!(
+            run_experimental_subscript_source(&source),
+            expected_tuple([int(6), int(3)])
+        );
+    }
+    let source = format!("{members} x->[id]->[next](x) = 9; x");
+    assert_val_eq!(run_experimental_subscript_source(&source), int(6));
+
+    let index = indoc! { r#"
+        subscript next(v: int, k: &mut [int]) -> int {
+            ref { k[0] += v; let n = v; yield n }
+        }
+        let mut x = [3];
+        let y = x[0]->[next](x);
+        (x[0], y)
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(index),
+        expected_tuple([int(6), int(3)])
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_read_of_an_opaque_projection_can_be_copied_before_a_later_member() {
+    let members = indoc! { r#"
+        struct P { a: int, b: int }
+        struct O { p: P, c: int }
+        subscript P.item(self) -> int { ref { self.a } mut { self.b } }
+        subscript O.part(self) -> P { ref { self.p } mut { self.p } }
+        subscript read(v: int) -> int { ref { let n = v; yield n } }
+        subscript next(v: int, k: &mut int) -> int {
+            ref { k += 1; let n = v; yield n }
+        }
+        let mut o = O { p: P { a: 1, b: 8 }, c: 5 };
+        let s = read;
+    "# };
+    for (expr, expected) in [
+        ("o.part.item->[next](o.c)", [1, 8, 6]),
+        ("o.part.item->[next](o.p.b)", [1, 9, 5]),
+        ("o.part.b->[s]->[next](o.part.item)", [8, 9, 5]),
+    ] {
+        let source = format!("{members} let y = {expr}; (y, o.p.b, o.c)");
+        assert_val_eq!(
+            run_experimental_subscript_source(&source),
+            expected_tuple(expected.map(int))
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_indirect_mutable_selection_must_survive_later_arguments() {
+    let source = indoc! { r#"
+        subscript first(v: &mut [int]) -> int { mut { v[0] } }
+        subscript local(v: &mut [int]) -> int { mut { let mut n = v[0]; yield n } }
+        fn change(v: &mut int, k: int, z: int) { v += 1 }
+        let mut member = first;
+        if false { member = local };
+        let mut xs = [1];
+        change(xs->[member], { xs = REPLACEMENT; 0 }, 0);
+        xs
+    "# };
+    for replacement in ["[7]", "[]"] {
+        experimental_session()
+            .fail_compilation(&source.replace("REPLACEMENT", replacement))
+            .expect_exclusive_access_overlap();
+    }
+    experimental_session()
+        .fail_compilation(indoc! { r#"
+        subscript at(v: &mut [string], i: int) -> string { ref { v[i] } mut { v[i] } }
+        subscript local(v: &mut [string], i: int) -> string {
+            ref { let n = v[i]; yield n }
+            mut { let mut n = v[i]; yield n }
+        }
+        fn change(v: &mut string, k: int, z: int) -> string { v = f"{v}!"; v }
+        let mut member = at;
+        if false { member = local };
+        let mut xs = ["a string that needs storage of its own"];
+        let y = change(xs->[member](0), { xs = []; 0 }, 0);
+        (y, xs)
+    "# })
+        .expect_exclusive_access_overlap();
+
+    // A separate array can be replaced before its own selection opens.
+    let source = indoc! { r#"
+        subscript first(v: &mut [int]) -> int { mut { v[0] } }
+        subscript local(v: &mut [int]) -> int { mut { let mut n = v[0]; yield n } }
+        fn change(a: &mut int, k: int, b: &mut int) { a += 1; b += 10 }
+        let mut member = first;
+        if false { member = local };
+        let mut xs = [1];
+        let mut ys = [2];
+        change(xs->[member], { ys = [5]; 0 }, ys->[member]);
+        (xs[0], ys[0])
+    "# };
+    assert_val_eq!(
+        run_experimental_subscript_source(source),
+        expected_tuple([int(2), int(15)])
+    );
 }

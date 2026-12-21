@@ -164,7 +164,10 @@ bridges the two.
 
 - `Value`: the callee initializes `*T` through `@ret`, or returns its scalar result as a value;
 - `AddressorPlace`: the callee writes a caller-rooted `*T` through an `@ret` of shape `**T`; and
-- `YieldedOnce`: `project` exposes a callee-rooted place until `end_project` resumes its slide.
+- `YieldedOnce` and `YieldedQuietly`: `project` exposes a callee-rooted place until `end_project`
+  resumes its slide. After a quiet `yield` the slide only leaves scopes, so it cannot fail.
+  A place formed while a projection is open may be used after its `end_project` if it is rooted
+  outside what the projection exposes, which HIR checks.
 
 Native member addressors use `AddressorPlace` with explicit native result metadata recording the
 receiver root, pointee layout, and access permission; see [abi.md](abi.md#native-member-addressors).

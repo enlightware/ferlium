@@ -423,6 +423,13 @@ from these decisions and takes no part in them.
 Once what an access takes is known to give a place, the access binds that place, as one known at
 once does, so that what is decided on it afterwards sees one form.
 
+At publication, inference visits [access chains and call arguments](hir-ownership.md#access-chains-and-call-arguments)
+in evaluation order. It tracks each by-value read until the consumer finishes using it.
+For a member's extra arguments, that can be as early as a quiet yield or as late as writeback.
+If a write overlaps a pending read or keeping the accessor open would delay an effect,
+inference records `PlaceHolding::Copied` on the binding and asks for `Value` at the read.
+Otherwise it records `PlaceHolding::InPlace`. Elaboration follows that decision.
+
 By value is the default because a mode, unlike an effect, decides what runs: through a subscript it
 selects the member, so a mutable default would change which member a reader gets and add the
 effects of the `mut` member. A signature is inferred from its body, not from its callers. No

@@ -70,59 +70,45 @@ pub(crate) struct SubscriptMemberTypingContext {
 }
 
 /// Whether what runs after an accessor yielded may fail, as far as is known where the access
-/// is built, for each member that the access may take.
+/// is built. No member that serves reads acts after its `yield`, so only the slide of a `mut`
+/// member may fail: this tells whether it may, for an access that takes that member.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SlideFailure {
-    pub(crate) by_value: bool,
     pub(crate) mutable: bool,
 }
 
 impl SlideFailure {
-    /// The same whichever member the access takes.
-    pub(crate) fn uniform(may_fail: bool) -> Self {
-        Self {
-            by_value: may_fail,
-            mutable: may_fail,
-        }
-    }
-
-    /// Whether the slide may fail for a member that the access may take.
-    pub(crate) fn any(self) -> bool {
-        self.by_value || self.mutable
-    }
-
-    /// Whether the slide may fail for `member`.
-    pub(crate) fn of(self, member: SubscriptMemberKind) -> bool {
-        match member {
-            SubscriptMemberKind::Ref => self.by_value,
-            SubscriptMemberKind::Mut => self.mutable,
-        }
-    }
-
-    /// Whether the slide of each member of the subscript that `owner` defines as `subscript`
-    /// may fail, as far as its signature tells.
+    /// Whether the slide of the `mut` member of the subscript that `owner` defines as
+    /// `subscript` may fail, as far as its signature tells.
     pub(crate) fn of_declared(owner: &Module, subscript: &SubscriptDefinition) -> Self {
         subscript
             .type_scheme(owner)
-            .map_or(Self::uniform(true), |scheme| Self::of_members(&scheme.ty))
+            .map_or(Self { mutable: true }, |scheme| {
+                Self::of_members(&scheme.ty)
+            })
     }
 
-    /// Whether the slide of each member of a subscript of type `subscript` may fail, as far as
-    /// the type tells. An access takes no member that the type lacks.
+    /// Whether the slide of the `mut` member of a subscript of type `subscript` may fail, as
+    /// far as the type tells. An access takes no member that the type lacks.
     pub(crate) fn of_members(subscript: &SubscriptType) -> Self {
-        let may_fail = |member: &Option<SubscriptMemberType>| {
-            member.as_ref().is_some_and(Self::member_may_fail)
-        };
+        Self::of_member(SubscriptMemberKind::Mut, subscript.mut_member.as_ref())
+    }
+
+    /// The same for an access that takes `member`, of kind `kind`, if the subscript has it.
+    pub(crate) fn of_member(
+        kind: SubscriptMemberKind,
+        member: Option<&SubscriptMemberType>,
+    ) -> Self {
         Self {
-            by_value: may_fail(&subscript.ref_member),
-            mutable: may_fail(&subscript.mut_member),
+            mutable: kind == SubscriptMemberKind::Mut && member.is_some_and(Self::member_may_fail),
         }
     }
 
     /// Whether what runs after `member` yielded may fail. A member that returns a place yields
-    /// nothing: what can fail in it runs before the place is given.
+    /// nothing, and one that yields quietly only leaves its scopes: what can fail in these
+    /// runs before the place is given.
     pub(crate) fn member_may_fail(member: &SubscriptMemberType) -> bool {
-        member.result_convention.requires_yield_driver() && !member.effects.cannot_fail()
+        !member.result_convention.slide_is_quiet() && !member.effects.cannot_fail()
     }
 }
 
@@ -141,8 +127,6 @@ pub enum LateFact {
     /// This mode is mutable: the access chain of an argument taken so stays open around what
     /// uses it, and an access taken so takes its mutable member.
     Mutable(MutType),
-    /// This mode is by value: an access taken so takes its `ref` member.
-    ByValue(MutType),
     /// The slide of an access through a field of a type not known where it is written may
     /// fail: the access takes a subscript whose member may fail after yielding, or goes through
     /// evidence. Which it takes is known once the requirement of the access is answered.
@@ -164,8 +148,9 @@ pub(crate) enum OpenSlide {
     },
     /// A slide that may fail if all the facts of `fails_if` hold, which are known only once
     /// types are solved: that of an access through a field of a type not known yet, or one of
-    /// the access chain of an argument whose mode is not known yet, which is open only if the
-    /// argument is taken as a mutable place. A value that crosses it is held as `HeldValue`.
+    /// an access chain that is kept apart from what uses its place, which is open around that
+    /// use only if the place is taken as a mutable one. A value that crosses it is held as
+    /// `HeldValue`.
     Late { fails_if: Vec<LateFact> },
 }
 
@@ -265,9 +250,6 @@ pub struct TypingEnv<'m> {
     pub(crate) ast_arena: &'m DExprArena,
     /// The HIR node arena, used to allocate HIR nodes during type inference.
     pub(crate) ir_arena: &'m mut NodeArena,
-    /// Scoped projection aliases belong to this function's arena, not the shared type solver.
-    #[new(default)]
-    pub(crate) place_aliases: FxHashMap<LocalDeclId, NodeId>,
     /// Non-fatal source diagnostics discovered while this compilation attempt emits HIR.
     pub(crate) warnings: &'m mut Vec<CompilationWarning>,
     #[new(default)]

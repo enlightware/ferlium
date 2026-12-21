@@ -3967,7 +3967,7 @@ mod tests {
             artifacts.entries.push(Some(builder.finish_unverified()));
             let env = ModuleEnv::new(session.expect_fresh_module(module), session.raw_modules());
             let result = verify_physical_mir(&artifacts, env);
-            if convention == CallResultConvention::YIELDED_ONCE {
+            if convention.requires_yield_driver() {
                 result.unwrap();
             } else {
                 assert!(matches!(

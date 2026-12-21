@@ -167,11 +167,13 @@ How to read this operationally:
 Ferlium enforces rules to avoid confusing mutable aliasing:
 
 - mutable passing requires mutable places (not immutable bindings);
-- overlapping mutable paths in the same call are rejected.
+- overlapping mutable paths in the same call are rejected;
+- an argument cannot replace the storage that an earlier mutable argument points into.
 
 In other words, a single call cannot pass two mutable arguments that point to the same storage region.
 This is checked by the compiler and reported as an overlap error.
 For example, passing the same array twice as two mutable parameters to a function is rejected.
+So is `set(a[0], shrink(a))` if `shrink` takes `a` mutably: `a[0]` is chosen before `shrink` runs, and might no longer exist after it.
 
 ## Mutation is independent of effects
 

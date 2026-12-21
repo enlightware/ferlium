@@ -7,16 +7,16 @@ use super::DiagnosticSeverity;
 use crate::{
     CompilationError, Location, SubOrSameType,
     compiler::error::{
-        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT,
-        FieldAccessSite, INVALID_FORMAT_BRACES, ImportKind, InfiniteTypeKind, InvalidFieldCallKind,
-        InvalidRecordFieldContext, InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT,
-        MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT, ProductShape,
-        UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE, WhatIsNotAProductType,
-        applying_impl_unknown_message, effect_arguments_message, format_output_effect_mismatches,
-        generic_fixed_by_impl_message, impl_effect_restriction_message, invalid_index_message,
-        missing_value_message, missing_variants_message, output_effect_not_chosen_message,
-        overlap_effects_hint, undeclared_assignment_message, undeclared_requirement_message,
-        wildcard_arm_message,
+        CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, INVALID_FORMAT_BRACES,
+        ImportKind, InfiniteTypeKind, InvalidFieldCallKind, InvalidRecordFieldContext,
+        InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat,
+        ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT, ProductShape,
+        READ_ACTS_AFTER_YIELD_HINT, UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE,
+        WhatIsNotAProductType, applying_impl_unknown_message, effect_arguments_message,
+        format_output_effect_mismatches, generic_fixed_by_impl_message,
+        impl_effect_restriction_message, invalid_index_message, missing_value_message,
+        missing_variants_message, output_effect_not_chosen_message, overlap_effects_hint,
+        undeclared_assignment_message, undeclared_requirement_message, wildcard_arm_message,
     },
     format::FormatWith,
     parser::location::SourceTable,
@@ -918,8 +918,8 @@ impl CompilationError {
                 span,
             } => {
                 let diagnostic = error(span, kind.message(*subject));
-                if *kind == InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield {
-                    diagnostic.with_help(FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT)
+                if *kind == InvalidSubscriptDefinitionKind::ReadActsAfterYield {
+                    diagnostic.with_help(READ_ACTS_AFTER_YIELD_HINT)
                 } else {
                     diagnostic
                 }

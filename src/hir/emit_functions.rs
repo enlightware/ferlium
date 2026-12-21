@@ -204,7 +204,7 @@ impl EmitFunctionKind {
         match self {
             EmitFunctionKind::Normal => CallResultConvention::Value,
             EmitFunctionKind::SubscriptMember { provenance, .. } => {
-                CallResultConvention::Subscript(provenance.call_convention())
+                CallResultConvention::Subscript(provenance)
             }
         }
     }
@@ -3819,18 +3819,22 @@ where
             )?
         };
         report_needless_returns_in_tail(ty_env.ast_arena, function.body, ty_env.warnings);
-        // A field reads like a stored one: the `ref` member of a field projection must not act
-        // after its `yield`, as every read of the field would then run that code. Refused once
-        // the body is known to yield once in block-structured code.
-        let field_read_acts_after_yield = match kind {
+        // A read gives a value, which tells nothing of whether it was copied or read in place:
+        // a member that serves reads must not act after its `yield`, which would tell. Refused
+        // once the body is known to yield once in block-structured code.
+        let read_acts_after_yield = match kind {
             EmitFunctionKind::SubscriptMember {
                 subscript_name,
-                projection_key: Some(_),
+                projection_key,
                 member_function_kind:
                     SubscriptMemberFunctionKind::Ref | SubscriptMemberFunctionKind::RefMut,
                 ..
             } if subscript_member_body_contains_yield(function.body, ty_env.ast_arena) => {
-                code_after_yield(function.body, ty_env.ast_arena).map(|span| (subscript_name, span))
+                let subject = match projection_key {
+                    Some(_) => SubscriptDefinitionSubject::FieldProjection(subscript_name),
+                    None => SubscriptDefinitionSubject::SubscriptMember(subscript_name),
+                };
+                code_after_yield(function.body, ty_env.ast_arena).map(|span| (subject, span))
             }
             _ => None,
         };
@@ -3865,10 +3869,10 @@ where
                 span: fn_arena[yield_node_id].span,
             }));
         }
-        if let Some((subscript_name, span)) = field_read_acts_after_yield {
+        if let Some((subject, span)) = read_acts_after_yield {
             return Err(internal_compilation_error!(InvalidSubscriptDefinition {
-                subject: SubscriptDefinitionSubject::FieldProjection(subscript_name),
-                kind: InvalidSubscriptDefinitionKind::FieldProjectionActsAfterYield,
+                subject,
+                kind: InvalidSubscriptDefinitionKind::ReadActsAfterYield,
                 span,
             }));
         }

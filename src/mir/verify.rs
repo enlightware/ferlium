@@ -41,10 +41,6 @@ use crate::{
     },
 };
 
-fn call_type_is_fallible(ty: &CallImplType) -> bool {
-    !ty.effects().cannot_fail()
-}
-
 /// Verifies all machine-checkable per-function MIR contracts.
 ///
 /// This is intentionally intraprocedural: calls are checked through the uniform by-pointer boundary
@@ -1139,10 +1135,9 @@ impl<'a> Verifier<'a> {
                 }
             }
             OperationKind::Project { yielded, ty } => {
-                assert_eq!(
-                    ty.result_convention,
-                    CallResultConvention::YIELDED_ONCE,
-                    "MIR function `{}` node {}: project requires a YieldedOnce call convention",
+                assert!(
+                    ty.result_convention.requires_yield_driver(),
+                    "MIR function `{}` node {}: project requires a call convention that yields",
                     self.func.name,
                     node
                 );
@@ -1232,7 +1227,7 @@ impl<'a> Verifier<'a> {
             SourceFallibility::Infallible => false,
             SourceFallibility::Fallible => true,
             SourceFallibility::FromOpenProjection => match self.role(&operation.operands[0]) {
-                ValueRole::OpenProjection { accessor, .. } => call_type_is_fallible(&accessor),
+                ValueRole::OpenProjection { accessor, .. } => accessor.slide_may_fail(),
                 _ => false,
             },
         }

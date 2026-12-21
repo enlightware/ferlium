@@ -16,8 +16,7 @@ use crate::{
     format::FormatWith,
     hir::{
         CallArgument, ENodeArena, ENodeId, Elaborated, HirPhase, NodeArena, NodeId, NodeKind,
-        PendingAssignment, PlaceAccess, StaticCalleeMetadata, Unelaborated, WithPlace,
-        addressor_place_base_argument_index, assignment::destination_scopes,
+        PlaceAccess, StaticCalleeMetadata, Unelaborated, addressor_place_base_argument_index,
         elaborated_node_is_place_reference, function::ArgConvention, node_is_place_reference,
         value::LiteralValue,
     },
@@ -30,7 +29,7 @@ use crate::{
     types::{
         mutability::MutType,
         trait_solver::TraitSolver,
-        r#type::{Type, TypeKind},
+        r#type::{CallResultConvention, Type, TypeKind},
         type_like::TypeLike,
     },
 };
@@ -38,7 +37,10 @@ use crate::{
 enum PathPart {
     Projection(usize),
     IndexStatic(usize),
-    /// An unknown selection within the receiver; later fields cannot prove disjointness.
+    /// An element of an array that its index does not tell: one element, which may be any.
+    Element,
+    /// What an accessor gives of the receiver: an unknown part of it, which may be all of it.
+    /// Later fields cannot prove disjointness.
     OpaqueProjection,
 }
 
@@ -123,7 +125,7 @@ impl<'a, P: HirPhase> BorrowContext<'a, P> {
 }
 
 /// A path to a place in memory.
-struct Path {
+pub(super) struct Path {
     /// Unknown provenance overlaps every root, including other unknown places.
     variable: Option<LocalDeclId>,
     parts: Vec<PathPart>,
@@ -152,6 +154,32 @@ impl Provenance {
     }
 }
 
+/// A concrete yield is rooted in the frame, as checked by
+/// `check_elaborated_yield_root`. An indirect call can also adapt an addressor
+/// to the yielded interface. A writable addressor, however, needs a writable
+/// receiver. It cannot return a mutable place within a by-value input.
+fn frame_owns_yield<P: HirPhase<CallArgConvention = ArgConvention>>(
+    arena: &NodeArena<P>,
+    node: NodeId<P>,
+) -> bool
+where
+    P::SubscriptMember: Into<MutType>,
+{
+    match &arena[node].kind {
+        NodeKind::StaticApply(app) => app.ty.result_convention.requires_yield_driver(),
+        NodeKind::SubscriptApply(app) => {
+            app.ty.result_convention.requires_yield_driver()
+                && app.mut_member.into().is_mutable()
+                && addressor_place_base_argument_index(arena, &app.arguments)
+                    .is_some_and(|index| app.arguments[index].passing == ArgConvention::Let)
+        }
+        NodeKind::Block(block) => block
+            .tail_node()
+            .is_some_and(|tail| frame_owns_yield(arena, tail)),
+        _ => false,
+    }
+}
+
 impl Path {
     fn from_local(id: LocalDeclId) -> Self {
         Self {
@@ -171,7 +199,7 @@ impl Path {
     /// unknown root if its provenance is missing, which overlaps every caller path, and none if it
     /// is fresh storage, which no caller path reaches (see [`Provenance`]). These queries also
     /// run before mutability/type checking finishes.
-    fn try_from_node(
+    pub(super) fn try_from_node(
         arena: &NodeArena,
         node_id: NodeId,
         context: &BorrowContext<'_>,
@@ -195,14 +223,15 @@ impl Path {
             // structural fields use `Project` and retain field disjointness.
             FieldAccess(field_access) => Self::provenance(arena, field_access.value, context)
                 .extend(PathPart::OpaqueProjection),
-            StaticApply(app) if app.ty.result_convention.returns_borrow() => {
-                Self::from_addressor_place_arguments(
-                    arena,
-                    &app.arguments,
-                    context,
-                    context.is_array_index(&app.function),
-                )
+            StaticApply(_) | SubscriptApply(_) if frame_owns_yield(arena, node_id) => {
+                Provenance::Fresh
             }
+            StaticApply(app) if app.ty.returns_place() => Self::from_addressor_place_arguments(
+                arena,
+                &app.arguments,
+                context,
+                context.is_array_index(&app.function),
+            ),
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {
                 Self::from_addressor_place_arguments(arena, &app.arguments, context, false)
             }
@@ -227,6 +256,14 @@ impl Path {
                 node.body,
                 &context.with_alias(node.binding, node.place),
             ),
+            // The same, under what its chain opens: its binding is the place that the chain
+            // gives, or a copy, which is then storage of its own.
+            WithChain(node) => {
+                let place = node.place(arena);
+                visit_at_end(arena, node.chain, place, context, &mut |context| {
+                    Self::provenance(arena, node.body, &context.with_alias(node.binding, place))
+                })
+            }
             LoadLocal(node) => match context.aliases.get(node.id) {
                 Some(source) => match Self::provenance(arena, source, context) {
                     // A binding of storage that its source creates, such as what an accessor
@@ -275,7 +312,7 @@ impl Path {
         {
             return PathPart::IndexStatic(index as usize);
         }
-        PathPart::OpaqueProjection
+        PathPart::Element
     }
 }
 
@@ -290,281 +327,88 @@ pub(crate) fn call_arguments(kind: &NodeKind) -> Option<&[CallArgument]> {
     }
 }
 
-/// Whether evaluating `node_id` may write a place overlapping `observed`.
-///
-/// Calls can only mutate caller storage through `MutableRef` arguments. Direct assignments and
-/// ownership operations name their destination storage in HIR. Walking those operations gives
-/// call-lifetime planning the local write footprint that ordinary effect types intentionally do
-/// not carry. Keep this query on unelaborated HIR: both type inference and final HIR elaboration
-/// need to make the same semantic snapshot decision from the original argument expressions.
-///
-/// It is [`node_writes_path`] over every node, each in the context that [`any_scoped_child`]
-/// gives it; a walk that also follows evaluation order reuses both.
-fn evaluation_may_write_path(
+/// Writes and exclusive accesses started by this operation. Calculate
+/// each target once, before looking up any of the outstanding reads.
+pub(super) fn written_paths(
     arena: &NodeArena,
     node_id: NodeId,
-    observed: &Path,
     context: &BorrowContext<'_>,
-) -> bool {
-    node_writes_path(arena, node_id, observed, context)
-        || any_scoped_child(arena, node_id, context, &mut |child, context| {
-            evaluation_may_write_path(arena, child, observed, context)
-        })
-}
-
-/// Whether `node_id` itself, not one of its children, writes a place overlapping `observed`: the
-/// one list of the forms that write.
-fn node_writes_path(
-    arena: &NodeArena,
-    node_id: NodeId,
-    observed: &Path,
-    context: &BorrowContext<'_>,
-) -> bool {
-    let overlaps = |written: Option<Path>| {
-        // A place-shaped target without a caller-storage path is rooted in a temporary and cannot
-        // alias `observed`.
-        written.is_some_and(|written| do_paths_overlap(&written, observed))
+) -> SVec4<Path> {
+    let place = |node| {
+        node_is_place_reference(arena, node)
+            .then(|| Path::try_from_node(arena, node, context))
+            .flatten()
     };
     let kind = &arena[node_id].kind;
-    let writes = match kind {
-        // Yielded calls are not directly usable places; the `WithYielded` around them supplies the
-        // scoped binding. Provenance analysis also understands their accessor source.
-        NodeKind::Assign(assign) => {
-            node_is_place_reference(arena, assign.place)
-                && overlaps(Path::try_from_node(arena, assign.place, context))
+    let target = match kind {
+        // The exclusive use of a destination starts when it opens, before
+        // a compound operator consumes its right-hand operand (e.g. a += a).
+        NodeKind::WithPlace(with) if with.access == PlaceAccess::Exclusive => {
+            Path::try_from_node(arena, with.place, context)
         }
-        NodeKind::StoreLocal(store) => overlaps(Some(Path::from_local(store.id))),
-        NodeKind::TakeLocalValue(take) => overlaps(Some(Path::from_local(take.id))),
-        NodeKind::DropClosureEnv(drop) => {
-            node_is_place_reference(arena, drop.target)
-                && overlaps(Path::try_from_node(arena, drop.target, context))
+        NodeKind::WithYielded(with) if with.access == PlaceAccess::Exclusive => {
+            Path::try_from_node(arena, with.accessor, context)
         }
-        NodeKind::DropSubscriptValue(drop) => {
-            node_is_place_reference(arena, drop.target)
-                && overlaps(Path::try_from_node(arena, drop.target, context))
-        }
-        _ => false,
-    };
-    writes
-        || call_arguments(kind).is_some_and(|arguments| {
-            arguments.iter().any(|argument| {
-                argument.passing == ArgConvention::MutableRef
-                    && overlaps(Path::try_from_node(arena, argument.value, context))
-            })
-        })
-}
-
-/// Visits the children of `node_id` in evaluation order, each with the context of the bindings
-/// under which it is evaluated, until `visit` returns true; returns whether it did.
-///
-/// A `WithPlace` or `WithYielded` evaluates its body under its binding. A source assignment that
-/// inference has not lowered yet evaluates its destination, then, unless the destination
-/// diverges, its right-hand side, then its update, which writes through a binding that stands for
-/// the destination: lowering opens the update inside the scopes that the destination opens, so
-/// there the binding stands for the place that they give, under their bindings
-/// ([`destination_scopes`]). Within the destination, the inputs that lowering captures come
-/// before the right-hand side and its opening after it.
-fn any_scoped_child(
-    arena: &NodeArena,
-    node_id: NodeId,
-    context: &BorrowContext<'_>,
-    visit: &mut dyn FnMut(NodeId, &BorrowContext<'_>) -> bool,
-) -> bool {
-    match &arena[node_id].kind {
-        NodeKind::WithPlace(node) => {
-            visit(node.place, context)
-                || visit(node.body, &context.with_alias(node.binding, node.place))
-        }
-        NodeKind::WithYielded(node) => {
-            visit(node.accessor, context)
-                || visit(node.body, &context.with_alias(node.binding, node.accessor))
-        }
-        NodeKind::PendingAssignment(plan) => match plan.as_ref() {
-            PendingAssignment::Update {
-                destination,
-                rhs,
-                update,
-                ..
-            } => {
-                if visit(*destination, context) {
-                    return true;
-                }
-                // A destination that diverges never reaches the right-hand side.
-                if arena[*destination].ty == Type::never() {
-                    return false;
-                }
-                if visit(*rhs, context) {
-                    return true;
-                }
-                let Some((binding, body)) = update else {
-                    return false;
-                };
-                let (scopes, place) = destination_scopes(arena, *destination);
-                visit_under_scopes(&scopes, context, &mut |context| {
-                    visit(*body, &context.with_alias(*binding, place))
-                })
-            }
-            PendingAssignment::DivergingInputs { .. } => arena[node_id]
-                .kind
-                .child_node_ids()
-                .into_iter()
-                .any(|child| visit(child, context)),
-        },
-        kind => kind
-            .child_node_ids()
-            .into_iter()
-            .any(|child| visit(child, context)),
-    }
-}
-
-/// Calls `visit` with `context` under the bindings of `scopes`, outermost first.
-fn visit_under_scopes(
-    scopes: &[(LocalDeclId, NodeId)],
-    context: &BorrowContext<'_>,
-    visit: &mut dyn FnMut(&BorrowContext<'_>) -> bool,
-) -> bool {
-    match scopes.split_first() {
-        Some(((binding, source), rest)) => {
-            visit_under_scopes(rest, &context.with_alias(*binding, *source), visit)
-        }
-        None => visit(context),
-    }
-}
-
-/// Whether the binding of `node` is a snapshot of its place, taken where it opens.
-///
-/// A binding that is only read stands for the value that its place has there. That is the place
-/// itself, unless the body may write it. Type inference asks for the `Value` of the snapshots
-/// that elaboration makes, so both decide here.
-pub(crate) fn bound_place_needs_snapshot(
-    arena: &NodeArena,
-    node: &WithPlace,
-    binding_mut_ty: MutType,
-    context: &BorrowContext<'_>,
-) -> bool {
-    binding_mut_ty == MutType::constant()
-        && Path::try_from_node(arena, node.place, context)
-            .is_some_and(|observed| evaluation_may_write_path(arena, node.body, &observed, context))
-}
-
-/// Which arguments of a call are snapshotted where they are evaluated.
-///
-/// Type inference asks for the `Value` of the snapshots that elaboration makes, so both decide
-/// here.
-pub(crate) struct ArgumentSnapshots {
-    /// For each argument, whether it is snapshotted.
-    pub needed: Vec<bool>,
-    /// The base of the returned place, if the call returns one: the argument that the place is
-    /// within.
-    pub base: Option<usize>,
-    /// The base of the returned place and the mutable argument that it overlaps, if it does. The
-    /// base stays rooted in the caller's storage, so it cannot be snapshotted: it is an error.
-    pub base_overlap: Option<(usize, usize)>,
-}
-
-/// Decides which by-value arguments are snapshotted: those that a later argument may write while
-/// it is evaluated, and those that overlap a mutable argument. `returns_place` tells that the
-/// call returns a place, which is rooted in the caller's storage: its base is not snapshotted.
-pub(crate) fn argument_snapshots(
-    arena: &NodeArena,
-    arguments: &[CallArgument],
-    returns_place: bool,
-    context: &BorrowContext<'_>,
-) -> ArgumentSnapshots {
-    let base = returns_place.then(|| {
-        addressor_place_base_argument_index(arena, arguments)
-            .expect("addressor-place application should have a base argument")
-    });
-    let mut needed = vec![false; arguments.len()];
-    let mut base_overlap = None;
-    for (let_index, mutable_index) in let_arguments_overlapping_mutable(arena, arguments, context) {
-        if base == Some(let_index) {
-            base_overlap.get_or_insert((let_index, mutable_index));
-        } else {
-            needed[let_index] = true;
-        }
-    }
-    for (let_index, _) in let_arguments_overlapping_later_argument_writes(arena, arguments, context)
-    {
-        if base != Some(let_index) {
-            needed[let_index] = true;
-        }
-    }
-    ArgumentSnapshots {
-        needed,
-        base,
-        base_overlap,
-    }
-}
-
-/// Return each `Let` place whose observed value may be changed while a later argument is
-/// evaluated.
-///
-/// The pair contains `(let_argument_index, writing_argument_index)`. This is distinct from the
-/// simultaneous `Let`/`MutableRef` conflict checked below: the write happens before the outer call,
-/// but after the earlier argument's source-level evaluation point. The earlier value therefore
-/// needs a snapshot at that point.
-fn let_arguments_overlapping_later_argument_writes(
-    arena: &NodeArena,
-    arguments: &[CallArgument],
-    context: &BorrowContext<'_>,
-) -> Vec<(usize, usize)> {
-    arguments
-        .iter()
-        .enumerate()
-        .filter(|(_, argument)| {
-            argument.passing.is_read_only()
-                && node_is_place_reference(arena, argument.value)
-                && !matches!(arena[argument.value].kind, NodeKind::GetTraitMethod(_))
-        })
-        .filter_map(|(let_index, argument)| {
-            Path::try_from_node(arena, argument.value, context)
-                .map(|observed| (let_index, observed))
-        })
-        .flat_map(|(let_index, observed)| {
-            arguments
+        NodeKind::Assign(assign) => place(assign.place),
+        NodeKind::StoreLocal(store) => Some(Path::from_local(store.id)),
+        NodeKind::TakeLocalValue(take) => Some(Path::from_local(take.id)),
+        NodeKind::DropClosureEnv(drop) => place(drop.target),
+        NodeKind::DropSubscriptValue(drop) => place(drop.target),
+        // Indexing selects an element. A later write goes through the element.
+        NodeKind::StaticApply(app) if context.is_array_index(&app.function) => None,
+        _ => {
+            return call_arguments(kind)
+                .unwrap_or_default()
                 .iter()
-                .enumerate()
-                .skip(let_index + 1)
-                .filter(move |(_, later)| {
-                    evaluation_may_write_path(arena, later.value, &observed, context)
-                })
-                .map(move |(writing_index, _)| (let_index, writing_index))
-        })
-        .collect()
+                .filter(|arg| arg.passing == ArgConvention::MutableRef)
+                .filter_map(|arg| Path::try_from_node(arena, arg.value, context))
+                .collect();
+        }
+    };
+    target.into_iter().collect()
 }
 
-/// Whether evaluating or passing any argument may modify the function place observed before them.
-///
-/// A first-class callee follows the same left-to-right rule as a leading `Let` argument: its value
-/// is selected before argument evaluation starts. If a later argument writes the same place, or is
-/// passed as an overlapping `MutableRef`, elaboration must snapshot the function value at that
-/// point rather than leave the call borrowing storage whose contents may change.
-pub(crate) fn callee_overlaps_argument_writes(
+/// Calls `visit` with `context` under the bindings that are open on the way from `node` to
+/// `end`, the node that gives its result.
+fn visit_at_end<R>(
     arena: &NodeArena,
-    callee: NodeId,
-    arguments: &[CallArgument],
+    node: NodeId,
+    end: NodeId,
     context: &BorrowContext<'_>,
-) -> bool {
-    // A yielded accessor is not a callable place until its WithYielded driver binds the result.
-    if !node_is_place_reference(arena, callee) {
-        return false;
+    visit: &mut dyn FnMut(&BorrowContext<'_>) -> R,
+) -> R {
+    if node == end {
+        return visit(context);
     }
-    let Some(observed) = Path::try_from_node(arena, callee, context) else {
-        return false;
-    };
-
-    arguments.iter().any(|argument| {
-        evaluation_may_write_path(arena, argument.value, &observed, context)
-            || argument.passing == ArgConvention::MutableRef
-                && Path::try_from_node(arena, argument.value, context)
-                    .is_some_and(|written| do_paths_overlap(&written, &observed))
-    })
+    match &arena[node].kind {
+        NodeKind::WithYielded(with) => {
+            let context = context.with_alias(with.binding, with.accessor);
+            visit_at_end(arena, with.body, end, &context, visit)
+        }
+        NodeKind::WithPlace(with) => {
+            let context = context.with_alias(with.binding, with.place);
+            visit_at_end(arena, with.body, end, &context, visit)
+        }
+        NodeKind::WithChain(with) => {
+            let place = with.place(arena);
+            visit_at_end(arena, with.chain, place, context, &mut |context| {
+                let context = context.with_alias(with.binding, place);
+                visit_at_end(arena, with.body, end, &context, visit)
+            })
+        }
+        NodeKind::Block(block) => {
+            let tail = block
+                .tail_node()
+                .expect("a block on the way to a place gives it");
+            visit_at_end(arena, tail, end, context, visit)
+        }
+        _ => unreachable!("what an access chain opens is around its place"),
+    }
 }
 
 /// Returns whether the two nodes' path to memory are overlapping.
 /// This assumes the nodes are path in the first place.
-fn do_paths_overlap(a: &Path, b: &Path) -> bool {
+pub(super) fn do_paths_overlap(a: &Path, b: &Path) -> bool {
     if a.variable.is_none() || b.variable.is_none() {
         return true;
     }
@@ -590,48 +434,6 @@ fn do_paths_overlap(a: &Path, b: &Path) -> bool {
     true
 }
 
-/// Return each immutable argument whose place overlaps an exclusive mutable argument.
-///
-/// The pair contains `(let_argument_index, mutable_argument_index)`. Multiple immutable
-/// accesses may share a place; only immutable/mutable conflicts require a snapshot.
-///
-/// An argument that is not caller storage cannot overlap caller storage, and is skipped.
-fn let_arguments_overlapping_mutable(
-    arena: &NodeArena,
-    arguments: &[CallArgument],
-    context: &BorrowContext<'_>,
-) -> Vec<(usize, usize)> {
-    let mutable_paths = arguments
-        .iter()
-        .enumerate()
-        .filter(|(_, argument)| argument.passing == ArgConvention::MutableRef)
-        .filter_map(|(index, argument)| {
-            Path::try_from_node(arena, argument.value, context).map(|path| (index, path))
-        })
-        .collect::<Vec<_>>();
-
-    arguments
-        .iter()
-        .enumerate()
-        .filter(|(_, argument)| {
-            argument.passing.is_read_only()
-                && node_is_place_reference(arena, argument.value)
-                // A generic trait method is place-like for dictionary dispatch, but the
-                // method value is metadata rather than aliasable source storage.
-                && !matches!(arena[argument.value].kind, NodeKind::GetTraitMethod(_))
-        })
-        .filter_map(|(let_index, argument)| {
-            Path::try_from_node(arena, argument.value, context).map(|path| (let_index, path))
-        })
-        .flat_map(|(let_index, let_path)| {
-            mutable_paths
-                .iter()
-                .filter(move |(_, mutable_path)| do_paths_overlap(&let_path, mutable_path))
-                .map(move |(mutable_index, _)| (let_index, *mutable_index))
-        })
-        .collect()
-}
-
 impl Path {
     fn from_enode(
         arena: &ENodeArena,
@@ -655,14 +457,13 @@ impl Path {
                     .push(PathPart::Projection(project.index.as_index()));
                 Some(path)
             }
-            StaticApply(app) if app.ty.result_convention.returns_borrow() => {
-                Self::from_enode_addressor_arguments(
-                    arena,
-                    &app.arguments,
-                    context,
-                    context.is_array_index(&app.function),
-                )
-            }
+            StaticApply(_) | SubscriptApply(_) if frame_owns_yield(arena, node_id) => None,
+            StaticApply(app) if app.ty.returns_place() => Self::from_enode_addressor_arguments(
+                arena,
+                &app.arguments,
+                context,
+                context.is_array_index(&app.function),
+            ),
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {
                 Self::from_enode_addressor_arguments(arena, &app.arguments, context, false)
             }
@@ -681,10 +482,22 @@ impl Path {
                 node.body,
                 &context.with_alias(node.binding, node.place),
             ),
+            // What an accessor yields is storage of its own: its binding is a root, so a place
+            // that its body gives within it is told from one that only passes through.
+            WithYielded(node) => Self::try_from_enode(arena, node.body, context),
             LoadLocal(node) => match context.aliases.get(node.id) {
-                Some(source) => {
-                    Some(Self::try_from_enode(arena, source, context).unwrap_or_else(Self::unknown))
-                }
+                Some(source) => Some(Self::try_from_enode(arena, source, context).unwrap_or_else(
+                    || {
+                        if elaborated_node_is_place_reference(arena, source) {
+                            Self::unknown()
+                        } else {
+                            // A binding of storage that its source creates, such as what an
+                            // accessor yields or gives of a temporary receiver, is a root of
+                            // its own, as it is before elaboration (`Path::provenance`).
+                            Self::from_local(node.id)
+                        }
+                    },
+                )),
                 None => Some(Self::from_local(node.id)),
             },
             FieldAccess(never)
@@ -692,8 +505,7 @@ impl Path {
             | GetTraitMethod(never)
             | GetTraitAssociatedConst(never)
             | GetTraitDictionary(never)
-            | PendingAssignment(never)
-            | PendingArgument(never) => match *never {},
+            | WithChain(never) => match *never {},
             _ => None,
         }
     }
@@ -729,7 +541,7 @@ impl Path {
         {
             return PathPart::IndexStatic(index as usize);
         }
-        PathPart::OpaqueProjection
+        PathPart::Element
     }
 }
 
@@ -756,7 +568,164 @@ fn check_elaborated_arguments(
             }
         }
     }
+    // A mutable argument is a place that is selected where it is written and that the call
+    // writes: what a later argument evaluates leaves it where it is.
+    for (index, argument) in arguments.iter().enumerate() {
+        if argument.passing != ArgConvention::MutableRef {
+            continue;
+        }
+        let Some(selected) = Path::try_from_enode(arena, argument.value, context) else {
+            continue;
+        };
+        let moved = arguments[index + 1..].iter().find_map(|later| {
+            evaluation_moves_selection(arena, later.value, &selected, None, context)
+        });
+        if let Some(access_span) = moved {
+            return Err(internal_compilation_error!(ExclusiveAccessOverlap {
+                target_span: arena[argument.value].span,
+                access_span,
+                scope_span: fn_span,
+            }));
+        }
+    }
     Ok(())
+}
+
+/// Whether writing the place `written` may move the place `selected`: it replaces what
+/// `selected` is selected within, through an index or an accessor, so that the selection no
+/// longer names what it did. A write of `selected` itself, of a part of it, or of what holds it
+/// as a field leaves it where it is. What an accessor gives may be all of what it is given, or
+/// any part: a write through one may replace what the rest of the selection is within, and
+/// what is selected through one may be within what is written.
+fn write_moves_selection(selected: &Path, written: &Path) -> bool {
+    let is_selected = |part: &PathPart| !matches!(part, PathPart::Projection(_));
+    let (Some(selected_root), Some(written_root)) = (selected.variable, written.variable) else {
+        // Unknown provenance: only a place that nothing selects is sure to stay.
+        return selected.variable.is_none() || selected.parts.iter().any(is_selected);
+    };
+    if selected_root != written_root {
+        return false;
+    }
+    for (index, part) in selected.parts.iter().enumerate() {
+        let Some(written) = written.parts.get(index) else {
+            // The write replaces what the rest of the selection is within.
+            return selected.parts[index..].iter().any(is_selected);
+        };
+        use PathPart::*;
+        match (part, written) {
+            (Projection(a), Projection(b)) | (IndexStatic(a), IndexStatic(b)) if a != b => {
+                return false;
+            }
+            (OpaqueProjection, _) | (_, OpaqueProjection) => {
+                return selected.parts[index..].iter().any(is_selected);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The first write, while `node_id` is evaluated, that may move the place `selected`, which is
+/// selected before `node_id` is evaluated and used after. `binding` is what stands for the
+/// selection, if a binding does: the call that takes it is checked with its other arguments.
+fn evaluation_moves_selection(
+    arena: &ENodeArena,
+    node_id: ENodeId,
+    selected: &Path,
+    binding: Option<LocalDeclId>,
+    context: &BorrowContext<'_, Elaborated>,
+) -> Option<Location> {
+    let node = &arena[node_id];
+    let is_selection = |place: ENodeId, context: &BorrowContext<'_, Elaborated>| {
+        binding.is_some_and(|binding| place_is_rooted_in_binding(arena, place, binding, context))
+    };
+    let moves = |place: ENodeId, context: &BorrowContext<'_, Elaborated>| {
+        (!is_selection(place, context)
+            && Path::try_from_enode(arena, place, context)
+                .is_some_and(|written| write_moves_selection(selected, &written)))
+        .then_some(arena[place].span)
+    };
+    let children = |context: &BorrowContext<'_, Elaborated>| {
+        elaborated_child_node_ids(&node.kind)
+            .into_iter()
+            .find_map(|child| evaluation_moves_selection(arena, child, selected, binding, context))
+    };
+    if let Some(arguments) = elaborated_call_arguments(&node.kind)
+        && !arguments
+            .iter()
+            .any(|argument| is_selection(argument.value, context))
+    {
+        // The index of an array selects an element within its base, which it does not write.
+        // Any other member runs code of its own with what it takes, whether it returns a
+        // place or yields one.
+        let indexes_array = matches!(&node.kind, NodeKind::StaticApply(app)
+            if context.is_array_index(&app.function));
+        let base = indexes_array
+            .then(|| addressor_place_base_argument_index(arena, arguments))
+            .flatten();
+        let moved = arguments
+            .iter()
+            .enumerate()
+            .filter(|(index, argument)| {
+                Some(*index) != base && argument.passing == ArgConvention::MutableRef
+            })
+            .find_map(|(_, argument)| moves(argument.value, context));
+        if moved.is_some() {
+            return moved;
+        }
+    }
+    let store = |id: LocalDeclId| {
+        write_moves_selection(selected, &Path::from_local(id)).then_some(node.span)
+    };
+    match &node.kind {
+        NodeKind::WithPlace(with) => {
+            let source = with.place;
+            let arguments = accessor_arguments(arena, source);
+            // An addressor can return a place within its receiver only. Its
+            // additional arguments have been consumed when it returns.
+            let consumed =
+                addressor_place_base_argument_index(arena, arguments).is_some_and(|base| {
+                    arguments[base + 1..]
+                        .iter()
+                        .any(|arg| is_selection(arg.value, context))
+                });
+            evaluation_moves_selection(arena, source, selected, binding, context).or_else(|| {
+                if consumed {
+                    return None;
+                }
+                let context = context.with_alias(with.binding, source);
+                evaluation_moves_selection(arena, with.body, selected, binding, &context)
+            })
+        }
+        NodeKind::WithYielded(with) => {
+            let arguments = accessor_arguments(arena, with.accessor);
+            let retained_base = if frame_owns_yield(arena, with.accessor) {
+                None
+            } else {
+                addressor_place_base_argument_index(arena, arguments)
+            };
+            let consumed = arguments.iter().enumerate().any(|(index, arg)| {
+                Some(index) != retained_base && is_selection(arg.value, context)
+            });
+            evaluation_moves_selection(arena, with.accessor, selected, binding, context).or_else(
+                || {
+                    // The epilogue's exclusive inputs are checked separately.
+                    if consumed {
+                        return None;
+                    }
+                    let context = context.with_alias(with.binding, with.accessor);
+                    evaluation_moves_selection(arena, with.body, selected, binding, &context)
+                },
+            )
+        }
+        NodeKind::Assign(assign) => moves(assign.place, context).or_else(|| children(context)),
+        NodeKind::StoreLocal(store_local) => store(store_local.id).or_else(|| children(context)),
+        NodeKind::TakeLocalValue(take) => store(take.id),
+        NodeKind::DropClosureEnv(drop) => moves(drop.target, context),
+        NodeKind::DropSubscriptValue(drop) => moves(drop.target, context),
+        NodeKind::DropValue(drop) => moves(drop.target, context),
+        _ => children(context),
+    }
 }
 
 fn elaborated_borrow_call_arguments(
@@ -1126,11 +1095,13 @@ fn evaluation_overlaps_reserved(
 pub fn check_elaborated_borrows(
     arena: &ENodeArena,
     node_id: ENodeId,
+    locals: &LocalDecls<Elaborated>,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
     check_borrows_with_aliases(
         arena,
         node_id,
+        locals,
         array_index_members(modules),
         &mut FxHashMap::default(),
     )
@@ -1141,6 +1112,7 @@ pub fn check_elaborated_borrows(
 fn check_borrows_with_aliases(
     arena: &ENodeArena,
     node_id: ENodeId,
+    locals: &LocalDecls<Elaborated>,
     array_index_members: [Option<FunctionId>; 2],
     aliases: &mut FxHashMap<LocalDeclId, ENodeId>,
 ) -> Result<(), InternalCompilationError> {
@@ -1151,7 +1123,17 @@ fn check_borrows_with_aliases(
         _ => None,
     };
     if let Some((binding, source, body, access)) = binding {
-        check_borrows_with_aliases(arena, source, array_index_members, aliases)?;
+        check_borrows_with_aliases(arena, source, locals, array_index_members, aliases)?;
+        // Report a conflict between the actual arguments before attributing it
+        // to selection of a potentially overlapping part of their receiver.
+        let previous = aliases.insert(binding, source);
+        let result = check_borrows_with_aliases(arena, body, locals, array_index_members, aliases);
+        if let Some(previous) = previous {
+            aliases.insert(binding, previous);
+        } else {
+            aliases.remove(&binding);
+        }
+        result?;
         let context = BorrowContext {
             array_index_members,
             aliases: AliasScope::Active(aliases),
@@ -1165,7 +1147,10 @@ fn check_borrows_with_aliases(
                     .map(|path| (path, arena[source].span)),
             );
         }
-        if matches!(node.kind, NodeKind::WithYielded(_)) {
+        if matches!(node.kind, NodeKind::WithYielded(_))
+            && super::elaborated_final_call(arena, source)
+                .is_none_or(|call| call.result_convention != CallResultConvention::YIELDED_QUIETLY)
+        {
             // A suspended frame retains all its mutable arguments, not just the receiver that
             // roots its yielded place. Addressor calls have already returned and retain no such
             // extra borrows. Reborrowing through the yielded binding itself remains legal.
@@ -1179,6 +1164,23 @@ fn check_borrows_with_aliases(
             }
         }
         let body_context = context.with_alias(binding, source);
+        // Only a mutable selection has to keep its identity. A value operand
+        // has already been settled, including a copy at its observation if
+        // needed. A later write need not preserve the place it was read from.
+        // The exclusive inputs of suspended members are independent of this.
+        // A quiet indirect member can adapt an addressor. Its result can
+        // still select part of the receiver even with no pending writeback.
+        if locals[binding].mut_ty != MutType::constant()
+            && let Some(selected) = Path::try_from_enode(arena, source, &context)
+            && let Some(access_span) =
+                evaluation_moves_selection(arena, body, &selected, Some(binding), &body_context)
+        {
+            return Err(internal_compilation_error!(ExclusiveAccessOverlap {
+                target_span: arena[source].span,
+                access_span,
+                scope_span: node.span,
+            }));
+        }
         for (target, target_span) in targets {
             if let Some(access_span) =
                 evaluation_overlaps_reserved(arena, body, &target, binding, &body_context)
@@ -1190,14 +1192,7 @@ fn check_borrows_with_aliases(
                 }));
             }
         }
-        let previous = aliases.insert(binding, source);
-        let result = check_borrows_with_aliases(arena, body, array_index_members, aliases);
-        if let Some(previous) = previous {
-            aliases.insert(binding, previous);
-        } else {
-            aliases.remove(&binding);
-        }
-        return result;
+        return Ok(());
     }
     let context = BorrowContext {
         array_index_members,
@@ -1224,7 +1219,7 @@ fn check_borrows_with_aliases(
         _ => {}
     }
     for child in elaborated_child_node_ids(&node.kind) {
-        check_borrows_with_aliases(arena, child, array_index_members, aliases)?;
+        check_borrows_with_aliases(arena, child, locals, array_index_members, aliases)?;
     }
     Ok(())
 }
@@ -1479,8 +1474,19 @@ fn check_elaborated_yield_root(
     Ok(())
 }
 
+/// The local that the place which the elaborated `node_id` gives is rooted in, if it is known:
+/// the binding of an accessor that yields is such a root.
+pub(crate) fn elaborated_place_root(
+    arena: &ENodeArena,
+    node_id: ENodeId,
+    modules: &Modules,
+) -> Option<LocalDeclId> {
+    let aliases = FxHashMap::default();
+    Path::try_from_enode(arena, node_id, &BorrowContext::new(modules, &aliases))?.variable
+}
+
 /// Whether a block within a node declares `local`.
-fn elaborated_node_declares_local(
+pub(super) fn elaborated_node_declares_local(
     arena: &ENodeArena,
     node_id: ENodeId,
     local: LocalDeclId,
@@ -1619,7 +1625,7 @@ pub(super) fn elaborated_child_node_ids(kind: &NodeKind<Elaborated>) -> SVec4<EN
             .collect(),
         Loop(r#loop) => smallvec![r#loop.body],
         Break(r#break) => smallvec![r#break.value],
-        PendingAssignment(never) | PendingArgument(never) => match *never {},
+        WithChain(never) => match *never {},
         FieldAccess(never)
         | TraitMethodApply(never)
         | GetTraitMethod(never)

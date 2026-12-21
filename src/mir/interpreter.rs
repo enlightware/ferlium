@@ -1261,9 +1261,14 @@ impl<'a> Interpreter<'a> {
         slots: &mut FxHashMap<mir::Value, Binding>,
         operands: &[mir::Value],
     ) -> Result<(), RuntimeError> {
+        // A place that is stored is stored as its address; the place that an open projection
+        // exposes is a place as any other.
         let v = match &operands[0] {
             op @ (mir::Value::Register(_) | mir::Value::Parameter(_))
-                if matches!(slots.get(op), Some(Binding::Place(_))) =>
+                if matches!(
+                    slots.get(op),
+                    Some(Binding::Place(_) | Binding::Projected { .. })
+                ) =>
             {
                 Value::native(PlaceResult::new(self.place_operand(slots, op)))
             }

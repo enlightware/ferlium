@@ -14,6 +14,7 @@ use crate::{
     hir::{
         self, CallArgument, Case, ENode, ENodeArena, Elaborated, GetDictionary, LoopId,
         dictionary::{DictionaryReq, EvidenceBinding, EvidenceBindingSource, StaticEvidence},
+        elaborated_node_is_place_reference,
         function::ArgConvention,
         value::LiteralValue,
     },
@@ -51,7 +52,7 @@ use crate::{
         mutability::MutType,
         r#trait::{TraitAssociatedConstIndex, TraitDictionaryEntryIndex, TraitMethodIndex},
         r#type::{
-            CallImplType, CallResultConvention, FnType, SubscriptResultConvention, Type, TypeKind,
+            CallImplType, CallResultConvention, FnType, SubscriptMemberConvention, Type, TypeKind,
         },
         type_like::TypeLike,
         type_properties::concrete_type_is_trivial_copy,
@@ -517,16 +518,18 @@ impl<'a> Emitter<'a> {
             // ends in `return <place-expr>` (enforced at `CallableDefinition::returns_place`
             // validation); the embedded `Return` stores the place pointer into the return
             // out-pointer. Driving with no destination avoids a spurious value store.
-            CallResultConvention::Subscript(SubscriptResultConvention::AddressorPlace) => {
+            CallResultConvention::Subscript(SubscriptMemberConvention::AddressorPlace) => {
                 emitter.lower_value_into(code, None);
             }
-            // A `YieldedOnce` member is a suspendable accessor: its body is `never`-typed, runs its
+            // A member that yields is a suspendable accessor: its body is `never`-typed, runs its
             // ramp, and ends (in block-structured position) at a `Yield(place)` that exposes the
             // yielded place and suspends; the explicit resume block is the slide (epilogue), reached
             // when the driving `WithYielded` resumes via `end_project`. Like an addressor it
             // produces no value, so it is driven with no destination (the `Yield` itself exposes the
             // place; no spurious value store).
-            CallResultConvention::Subscript(SubscriptResultConvention::YieldedOnce) => {
+            CallResultConvention::Subscript(
+                SubscriptMemberConvention::YieldedQuietly | SubscriptMemberConvention::YieldedOnce,
+            ) => {
                 emitter.lower_value_into(code, None);
             }
         }
@@ -1074,7 +1077,7 @@ impl<'a> Emitter<'a> {
             CleanupAction::EndProject { place, call_ty } => {
                 if !self.current_block_is_terminated() {
                     let operation = Operation::end_project(span, place);
-                    if call_type_is_fallible(&call_ty) {
+                    if call_ty.slide_may_fail() {
                         self.invoke(operation);
                     } else {
                         self.insert_infallible(operation);
@@ -2093,6 +2096,10 @@ impl<'a> Emitter<'a> {
                 .body
                 .last()
                 .is_some_and(|t| self.node_yields_place(&self.hir_arena[*t])),
+            // Elaboration leaves a place as the body of an accessor that yields only if it is
+            // not within what the accessor yields: such a place passes through. A clone of the
+            // yielded value is not one, whatever its source.
+            K::WithYielded(n) => elaborated_node_is_place_reference(self.hir_arena, n.body),
             _ => false,
         }
     }
@@ -2236,6 +2243,16 @@ impl<'a> Emitter<'a> {
                 };
                 self.exit_scope(node.span);
                 self.end_effects_unsafe(effects_unsafe);
+                place
+            }
+
+            K::WithYielded(n) if self.node_yields_place(node) => {
+                // A place that passes through an accessor that yields, rooted in storage that
+                // outlives it: the accessor is open while the place is formed, and its
+                // `end_project` leaves the place as it is.
+                self.lower_with_yielded_enter(n);
+                let place = self.lower_as_place(&self.hir_arena[n.body]);
+                self.exit_scope(node.span);
                 place
             }
 
@@ -2809,22 +2826,24 @@ impl<'a> Emitter<'a> {
     /// - [`CallResultConvention::Value`] and [`CallResultConvention::NoValue`] allocate a place for
     ///   a consumer needing addressable storage. A NoValue call itself receives no output place;
     ///   its success path initializes the consumer's place from the typed constant;
-    /// - [`SubscriptResultConvention::AddressorPlace`] allocates a slot holding the returned place
+    /// - [`SubscriptMemberConvention::AddressorPlace`] allocates a slot holding the returned place
     ///   pointer (`alloca_place`).
     ///
-    /// [`SubscriptResultConvention::YieldedOnce`] is never reached here: a yielded member is entered
-    /// with a `project` (which exposes the yielded place as its own result register), never called
-    /// for a result through this helper.
+    /// A convention that yields is never reached here: a yielded member is entered with a
+    /// `project` (which exposes the yielded place as its own result register), never called for
+    /// a result through this helper.
     fn allocate_result(&mut self, node: &ENode, f: &CallImplType) -> mir::Value {
         match f.result_convention {
             CallResultConvention::NoValue | CallResultConvention::Value => {
                 self.alloca_storage(node.span, node.ty)
             }
-            CallResultConvention::Subscript(SubscriptResultConvention::AddressorPlace) => self
+            CallResultConvention::Subscript(SubscriptMemberConvention::AddressorPlace) => self
                 .insert(Operation::alloca_place(node.span, node.ty))
                 .unwrap(),
-            CallResultConvention::Subscript(SubscriptResultConvention::YieldedOnce) => {
-                panic!("a YieldedOnce member is entered via `project`, never called for a result")
+            CallResultConvention::Subscript(
+                SubscriptMemberConvention::YieldedQuietly | SubscriptMemberConvention::YieldedOnce,
+            ) => {
+                panic!("a member that yields is entered via `project`, never called for a result")
             }
         }
     }
@@ -3972,8 +3991,7 @@ impl<'a> Emitter<'a> {
             | K::GetTraitAssociatedConst(never)
             | K::GetTraitDictionary(never)
             | K::GetVariantPayloadStorage(never)
-            | K::PendingAssignment(never)
-            | K::PendingArgument(never) => match *never {},
+            | K::WithChain(never) => match *never {},
         }
     }
 
@@ -4194,7 +4212,7 @@ struct InsertionContext {
     /// How this function returns its result. NoValue expressions still run for effects.
     result_transport: ResultTransport,
 
-    /// Whether the lowered function itself returns a place (`SubscriptResultConvention::AddressorPlace`).
+    /// Whether the lowered function itself returns a place (`SubscriptMemberConvention::AddressorPlace`).
     /// When set, `return <expr>` lowers `<expr>` as a place and stores that pointer into the
     /// `**T` return out-pointer (mirrors the interpreter's `EvalCtx::returns_place`).
     returns_place: bool,
@@ -4313,7 +4331,7 @@ impl CleanupAction {
     fn is_source_fallible(&self) -> bool {
         match self {
             Self::Drop(_) => false,
-            Self::EndProject { call_ty, .. } => call_type_is_fallible(call_ty),
+            Self::EndProject { call_ty, .. } => call_ty.slide_may_fail(),
         }
     }
 }
@@ -4347,15 +4365,6 @@ struct DropObligation {
     place: mir::Value,
     dropped_ty: Type,
     spec: DropSpec,
-}
-
-/// Whether a call's source effect row can return a language failure, and so needs an explicit unwind
-/// edge to a cleanup pad. A concrete `Fallible` primitive effect is exact; an unresolved effect
-/// variable is treated conservatively as potentially fallible, so a generic callee that instantiates
-/// fallibly still runs its caller's cleanup on the error path. Sandbox violations bypass this
-/// source-error classification.
-fn call_type_is_fallible(ty: &CallImplType) -> bool {
-    !ty.effects().cannot_fail()
 }
 
 /// How a `Value::drop` is dispatched for a drop obligation.

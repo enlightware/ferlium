@@ -51,22 +51,19 @@ a
 
 ### Assignment order
 
-For both `=` and compound assignments such as `+=`, Ferlium first remembers which variable
-to update and evaluates any indices once. It then evaluates the right-hand side and writes
-the result using those remembered indices.
+For both `=` and compound assignments such as `+=`, Ferlium evaluates the right-hand side first.
+It then evaluates the destination, including each index, once.
 
 ```ferlium
 let mut values = [1, 2];
 let mut index = 0;
 values[index] = { index = 1; 9 };
-values // [9, 2]
+values // [1, 9]
 ```
 
-Here, the index is remembered as `0` before the right-hand side changes it to `1`.
-The update uses the variable's current contents, so the right-hand side may even replace the
-array before the element is updated. Index bounds are checked afterward.
-If the right-hand side fails or returns early, the final update does not happen.
-Likewise, `x = { x = 1; 2 }` leaves `x` at `2`: the final write still targets the same variable.
+The right-hand side sets `index` to `1` before the destination uses it.
+It can even replace the array before Ferlium checks the index.
+If the right-hand side fails or returns early, Ferlium skips the destination entirely.
 
 Compound assignment reads the destination's value **after** the right-hand side:
 

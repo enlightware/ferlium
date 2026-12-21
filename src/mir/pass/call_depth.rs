@@ -256,7 +256,7 @@ mod tests {
                 ExecutionTarget::Mir,
                 r#"
             subscript slot(value: &mut int) -> int {
-                ref mut { let mut local = value; yield local; value = local; }
+                mut { let mut local = value; yield local; value = local; }
             }
             fn main(value: &mut int) { value->[slot] += 1; }
         "#,

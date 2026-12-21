@@ -195,9 +195,6 @@ impl UnifiedTypeInference {
         .map_err(too_large)?;
         for local in locals {
             local.mut_ty = self.substitute_in_mut_type(local.mut_ty);
-            if let Some(argument) = &mut local.driven_argument {
-                argument.mode = self.substitute_in_mut_type(argument.mode);
-            }
             if let LocalStorage::Deferred(deferred) = &mut local.storage {
                 deferred.initializer_mut_ty =
                     self.substitute_in_mut_type(deferred.initializer_mut_ty);
@@ -309,15 +306,6 @@ impl UnifiedTypeInference {
         node.effects = SubstituteTypes::new(self).substitute_effect_type(&node.effects);
         use hir::NodeKind::*;
         match &mut arena[node_id].kind {
-            PendingAssignment(plan) => {
-                if let hir::PendingAssignment::DivergingInputs { argument_types, .. } = &mut **plan
-                {
-                    for arg in argument_types {
-                        arg.ty = self.substitute_in_type(arg.ty)?;
-                        arg.mut_ty = self.substitute_in_mut_type(arg.mut_ty);
-                    }
-                }
-            }
             SubscriptApply(app) => {
                 self.substitute_in_call_impl_type_in_place(&mut app.ty)?;
                 app.mut_member = self.substitute_in_mut_type(app.mut_member);
@@ -665,7 +653,7 @@ fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
             };
             let convention = SubscriptMemberKind::for_access(app.mut_member)
                 .and_then(|member| subscript.member(member))
-                .map(|member| member.result_convention.call_convention());
+                .map(|member| member.result_convention);
             (convention, app.ty.result_convention)
         }
         hir::NodeKind::StaticApply(app) => {
@@ -674,7 +662,7 @@ fn result_follows_member(arena: &hir::NodeArena, node: hir::NodeId) -> bool {
             };
             let convention = SubscriptMemberKind::for_access(callee.access)
                 .and_then(|member| callee.member(member))
-                .map(|member| member.result_convention.call_convention());
+                .map(|member| member.result_convention);
             (convention, app.ty.result_convention)
         }
         _ => return false,

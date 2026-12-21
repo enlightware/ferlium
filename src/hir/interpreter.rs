@@ -12,6 +12,7 @@ use crate::{
     hir::{
         self, CallArgument, ENodeArena, ENodeId, Elaborated, LoopId, NodeKind,
         dictionary::{EvidenceBinding, EvidenceBindingSource, StaticEvidence},
+        elaborated_node_is_place_reference,
         function::{
             ArgConvention, CallArgsStorageGuard, ScriptFunction, copy_boxed_trivial_copy_native,
         },
@@ -721,7 +722,7 @@ fn eval_node_with_ctx(
             eval_block(arena, block, ctx, locals)
         }),
         Assign(assignment) => eval_assign(arena, node_id, assignment, ctx, locals),
-        PendingAssignment(never) | PendingArgument(never) => match *never {},
+        WithChain(never) => match *never {},
         Tuple(nodes) | Record(nodes) => eval_tuple(arena, nodes, ctx, locals),
         Project(node) => eval_project(arena, node_id, node.value, node.index, ctx, locals),
         FieldAccess(_) => panic!("field access should not be executed after elaboration"),
@@ -1667,9 +1668,8 @@ fn eval_apply(
         owned_function_value.as_function().unwrap().as_ref() as *const FunctionValue
     };
     // SAFETY: the pointer either targets `owned_function_value`, kept alive in this stack frame,
-    // or environment storage protected for the call lifetime. In the latter case HIR elaboration's
-    // `callee_overlaps_argument_writes` snapshots a callee that argument evaluation or an
-    // overlapping mutable-reference argument could invalidate.
+    // or storage protected through the call. Settlement snapshots a callee
+    // before any later operand or the call can invalidate its storage.
     let function_value = unsafe { &*function_value };
     // Use the actual callee signature: a dictionary method's surface arguments can still be generic.
     let args_ty = ctx
@@ -2256,6 +2256,46 @@ fn eval_with_yielded(
     ctx: &mut HirInterpreter<'_, '_>,
     locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
+    eval_with_yielded_binding(arena, node, span, ctx, locals, |ctx| {
+        eval_node_with_ctx(arena, node.body, ctx, locals)
+    })
+}
+
+/// Evaluates the place that the body of `node` gives, which is not within what its accessor
+/// yields: it passes through, resolved before the accessor ends so that it names its storage
+/// without the binding.
+fn try_eval_with_yielded_as_place(
+    arena: &ENodeArena,
+    node: &hir::WithYielded<Elaborated>,
+    span: Location,
+    ctx: &mut HirInterpreter<'_, '_>,
+    locals: &LocalDecls<Elaborated>,
+) -> Result<ControlFlow<Option<Place>>, RuntimeError> {
+    eval_with_yielded_binding(
+        arena,
+        node,
+        span,
+        ctx,
+        locals,
+        |ctx| match try_eval_node_as_place(arena, node.body, ctx, locals)? {
+            ControlFlow::Continue(place) => Ok(ControlFlow::Continue(
+                place.map(|place| place.resolved(ctx.runtime)),
+            )),
+            ControlFlow::Transfer(transfer) => Ok(ControlFlow::Transfer(transfer)),
+        },
+    )
+}
+
+/// Runs the accessor of `node` to its `yield`, binds what it yields around `body`, then resumes
+/// the accessor.
+fn eval_with_yielded_binding<T: Discard>(
+    arena: &ENodeArena,
+    node: &hir::WithYielded<Elaborated>,
+    span: Location,
+    ctx: &mut HirInterpreter<'_, '_>,
+    locals: &LocalDecls<Elaborated>,
+    body: impl FnOnce(&mut HirInterpreter<'_, '_>) -> Result<ControlFlow<T>, RuntimeError>,
+) -> Result<ControlFlow<T>, RuntimeError> {
     ctx.reserve_current_frame_slots(locals);
     let temp_start = ctx.runtime.environment.len();
     let (epilogue, yielded_place) = eval_or_return!(eval_accessor_until_yield(
@@ -2272,8 +2312,7 @@ fn eval_with_yielded(
     // Within `effects_unsafe`, a failure of the body is an effect violation before the accessor
     // resumes. MIR emission reaches the same result differently (`lower_with_yielded_enter`,
     // through `effects_unsafe_scope_depth`): keep the two in step.
-    let body_result = eval_node_with_ctx(arena, node.body, ctx, locals)
-        .map_err(|error| ctx.observed_error(error));
+    let body_result = body(ctx).map_err(|error| ctx.observed_error(error));
     ctx.runtime
         .set_environment_entry(binding_index, ValOrMut::Val(Value::uninit()));
 
@@ -2487,11 +2526,11 @@ fn eval_block_accessor_until_yield(
     }
 }
 
-fn combine_with_yielded_body_and_epilogue(
+fn combine_with_yielded_body_and_epilogue<T: Discard>(
     ctx: &mut HirInterpreter<'_, '_>,
-    body_result: EvalControlFlowResult,
+    body_result: Result<ControlFlow<T>, RuntimeError>,
     epilogue_result: EvalControlFlowResult,
-) -> EvalControlFlowResult {
+) -> Result<ControlFlow<T>, RuntimeError> {
     match (body_result, epilogue_result) {
         (Ok(body), Ok(ControlFlow::Continue(value))) => {
             value.discard_storage();
@@ -2588,9 +2627,25 @@ fn try_eval_with_place_as_place(
     body_result
 }
 
-fn discard_control_flow_value(flow: ControlFlow<Value>) {
+/// What evaluating under a binding gives, and how to let go of it if what ends the binding fails.
+trait Discard {
+    fn discard(self);
+}
+
+impl Discard for Value {
+    fn discard(self) {
+        self.discard_storage();
+    }
+}
+
+/// A place owns nothing.
+impl Discard for Option<Place> {
+    fn discard(self) {}
+}
+
+fn discard_control_flow_value<T: Discard>(flow: ControlFlow<T>) {
     match flow {
-        ControlFlow::Continue(value) => value.discard_storage(),
+        ControlFlow::Continue(value) => value.discard(),
         ControlFlow::Transfer(transfer) => {
             if let Some(value) = transfer.into_value() {
                 value.discard_storage();
@@ -3278,6 +3333,9 @@ fn try_eval_node_as_place(
         WithPlace(node) if node_may_resolve_to_place(arena, node.body) => {
             return try_eval_with_place_as_place(arena, node, ctx, locals);
         }
+        WithYielded(with) if elaborated_node_is_place_reference(arena, with.body) => {
+            return try_eval_with_yielded_as_place(arena, with, node.span, ctx, locals);
+        }
         LoadLocal(node) => {
             // By using frame_base here, we allow to access parent frames
             // when the Place is used in a child function.
@@ -3317,6 +3375,7 @@ fn node_may_resolve_to_place(arena: &ENodeArena, node_id: ENodeId) -> bool {
         NodeKind::SubscriptApply(app) => app.ty.returns_place(),
         NodeKind::CallDictionaryFunction(call) => call.ty.returns_place(),
         NodeKind::WithPlace(node) => node_may_resolve_to_place(arena, node.body),
+        NodeKind::WithYielded(node) => elaborated_node_is_place_reference(arena, node.body),
         NodeKind::Block(block) => nodes_may_resolve_to_place(arena, &block.body),
         _ => false,
     }
@@ -3565,7 +3624,7 @@ mod tests {
         let session = CompilerSession::new();
         let mut runtime = EvalCtx::new(ModuleId::from_index(0), &session);
         let mut ctx = HirInterpreter::root(&mut runtime);
-        let result = combine_with_yielded_body_and_epilogue(
+        let result = combine_with_yielded_body_and_epilogue::<Value>(
             &mut ctx,
             Err(RuntimeError::new_native(SourceFailureKind::Aborted(Some(
                 "body".into(),

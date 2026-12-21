@@ -17,8 +17,10 @@ side tables:
 Even a cleanup-free fallible operation uses `invoke`, with `propagate_error` as its error successor.
 Calls and projections retain their instantiated `CallImplType`, allowing the emitter and verifier to
 derive `Invoke` eligibility from the same effect row. An unresolved effect variable is conservatively
-fallible. A source-fallible accessor slide is likewise an invoked `end_project`; its effects come
-from the consumed open projection.
+fallible. A source-fallible accessor slide is likewise an invoked `end_project`; its effects and
+its convention come from the consumed open projection. The slide of a projection that yields
+quietly only leaves scopes, so its `end_project` is never source-fallible, whatever its effects:
+what can fail in such a member runs before its `yield`.
 
 The interpreter carries the pending error while traversing these blocks. The payload can later be
 lowered to an explicit target status/error ABI without changing MIR cleanup structure.

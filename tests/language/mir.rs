@@ -16,7 +16,8 @@ use ferlium::{
 };
 
 use crate::harness::{
-    TestSession, assert_value_eq, bool, expected_tuple, int, int_value, test_compiler_session,
+    TestSession, assert_value_eq, bool, expected_array_infer, expected_tuple, int, int_value,
+    test_compiler_session,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -3116,9 +3117,9 @@ fn yielded_subscript_member_emitted_standalone() {
     session.allow_experimental();
     assert_eq_sans_flake!(
         session.emit_mir(
-            "subscript cell(slot: &mut int) -> int { ref mut { let mut local = slot; yield local; slot = local } }",
+            "subscript cell(slot: &mut int) -> int { mut { let mut local = slot; yield local; slot = local } }",
         ),
-        r#"fn cell::ref_mut#subscript:f3d0ec43(%p0: @arg &mut int, %p1: @ret int):
+        r#"fn cell::mut#subscript:c19d968d(%p0: @arg &mut int, %p1: @ret int):
   b0:
     %r0: place int = alloca int
     memcpy %p0 to %r0
@@ -3131,32 +3132,35 @@ fn yielded_subscript_member_emitted_standalone() {
     );
 }
 
-/// A `yield`-based subscript member, used by the read/assign/compound-assign golden tests below.
-const CELL_SUBSCRIPT: &str = "subscript cell(slot: &mut int) -> int { ref mut { let mut local = slot; yield local; slot = local } }\n";
+/// A `yield`-based subscript member that writes back, used by the assign and compound-assign
+/// golden tests below.
+const CELL_SUBSCRIPT: &str = "subscript cell(slot: &mut int) -> int { mut { let mut local = slot; yield local; slot = local } }\n";
+
+/// A `yield`-based subscript member that serves reads: nothing follows its `yield`.
+const COPY_SUBSCRIPT: &str =
+    "subscript copy(slot: int) -> int { ref { let local = slot; yield local } }\n";
 
 #[test]
 fn yielded_subscript_read() {
-    // A read `a->[cell]` runs the accessor to its yield with `project` (exposing the yielded place),
-    // copies the value out, then `end_project` runs the slide.
+    // A read `a->[copy]` runs the accessor to its yield with `project` (exposing the yielded place),
+    // copies the value out, then `end_project` ends the accessor.
     let mut session = TestSession::new();
     session.allow_experimental();
     assert_eq_sans_flake!(
         session.emit_mir(&format!(
-            "{CELL_SUBSCRIPT}fn f(a: &mut int) -> int {{ a->[cell] }}"
+            "{COPY_SUBSCRIPT}fn f(a: int) -> int {{ a->[copy] }}"
         )),
-        r#"fn cell::ref_mut#subscript:f3d0ec43(%p0: @arg &mut int, %p1: @ret int):
+        r#"fn copy::ref#subscript:92e65f77(%p0: @arg value int, %p1: @ret int):
   b0:
     %r0: place int = alloca int
-    memcpy %p0 to %r0
+    store %p0 to %r0
     yield %r0 -> b1
   b1:
-    %r1: int = load %r0
-    store %r1 to %p0
     ret
 
-fn f(%p0: @arg &mut int) -> int:
+fn f(%p0: @arg value int) -> int:
   b0:
-    %r0: open place int = project <test>::cell::ref_mut#subscript:f3d0ec43(%p0)
+    %r0: open place int = project <test>::copy::ref#subscript:92e65f77(%p0)
     %r1: int = load %r0
     end_project %r0
     ret %r1
@@ -3168,55 +3172,53 @@ fn f(%p0: @arg &mut int) -> int:
 fn yielded_subscript_scalar_arguments_are_values() {
     // A `project` passes a read-only scalar argument as a value, as a call does: a value parameter as
     // it arrived and a computed one as its register, without a cell. The accessor reads its value
-    // parameter directly.
+    // parameter directly. What the accessor yields is itself a value where it is only read: a
+    // `let` copies it out, and as an argument of `+` it is read in place, the accessor ending
+    // after the call, which cannot be told apart as nothing follows its `yield`.
     let mut session = TestSession::new();
     session.allow_experimental();
     assert_eq_sans_flake!(
         session.emit_mir(indoc::indoc! {"
-            subscript shifted(slot: &mut int, k: int) -> int {
-                ref mut { let mut local = slot + k; yield local; slot = local - k }
+            subscript shifted(slot: int, k: int) -> int {
+                ref { let local = slot + k; yield local }
             }
-            fn f(a: &mut int, k: int) -> int {
+            fn f(a: int, k: int) -> int {
                 let x = a->[shifted](k);
                 let y = a->[shifted](k * 2);
                 x + y + a->[shifted](3)
             }
         "}),
-        r#"fn f(%p0: @arg &mut int, %p1: @arg value int) -> int:
+        r#"fn f(%p0: @arg value int, %p1: @arg value int) -> int:
   @c0: int = 2
   @c1: int = 3
   b0:
     %r2: place int = alloca int
     %r0: place int = alloca int
-    %r1: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %p1)
+    %r1: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %p1)
     memcpy %r1 to %r0
     end_project %r1
     %r3: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c0)
     %r4: int = call std::Num<std::int>::mul#impl:a3604103(%p1, %r3)
-    %r5: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %r4)
+    %r5: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r4)
     memcpy %r5 to %r2
     end_project %r5
     %r6: int = load %r0
     %r7: int = load %r2
     %r8: int = call std::Num<std::int>::add#impl:7665d3ee(%r6, %r7)
     %r9: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c1)
-    %r10: open place int = project <test>::shifted::ref_mut#subscript:80901f28(%p0, %r9)
+    %r10: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r9)
     %r11: int = load %r10
     %r12: int = call std::Num<std::int>::add#impl:7665d3ee(%r8, %r11)
     end_project %r10
     ret %r12
 
-fn shifted::ref_mut#subscript:80901f28(%p0: @arg &mut int, %p1: @arg value int, %p2: @ret int):
+fn shifted::ref#subscript:b4907477(%p0: @arg value int, %p1: @arg value int, %p2: @ret int):
   b0:
-    %r0: place int = alloca int
-    %r1: int = load %p0
-    %r2: int = call std::Num<std::int>::add#impl:7665d3ee(%r1, %p1)
-    store %r2 to %r0
-    yield %r0 -> b1
+    %r1: place int = alloca int
+    %r0: int = call std::Num<std::int>::add#impl:7665d3ee(%p0, %p1)
+    store %r0 to %r1
+    yield %r1 -> b1
   b1:
-    %r3: int = load %r0
-    %r4: int = call std::Num<std::int>::sub#impl:6eee9827(%r3, %p1)
-    store %r4 to %p0
     ret
 "#,
     );
@@ -3231,7 +3233,7 @@ fn yielded_subscript_assign() {
         session.emit_mir(&format!(
             "{CELL_SUBSCRIPT}fn f(a: &mut int, v: int) {{ a->[cell] = v }}"
         )),
-        r#"fn cell::ref_mut#subscript:f3d0ec43(%p0: @arg &mut int, %p1: @ret int):
+        r#"fn cell::mut#subscript:c19d968d(%p0: @arg &mut int, %p1: @ret int):
   b0:
     %r0: place int = alloca int
     memcpy %p0 to %r0
@@ -3243,7 +3245,7 @@ fn yielded_subscript_assign() {
 
 fn f(%p0: @arg &mut int, %p1: @arg value int) no_value:
   b0:
-    %r0: open place int = project <test>::cell::ref_mut#subscript:f3d0ec43(%p0)
+    %r0: open place int = project <test>::cell::mut#subscript:c19d968d(%p0)
     store %p1 to %r0
     end_project %r0
     ret
@@ -3261,7 +3263,7 @@ fn yielded_subscript_compound_assign() {
         session.emit_mir(
             r#"
             subscript cell(slot: &mut int) -> int {
-              ref mut {
+              mut {
                 let mut local = slot;
                 yield local;
                 slot = local
@@ -3272,7 +3274,7 @@ fn yielded_subscript_compound_assign() {
             }
             "#
         ),
-        r#"fn cell::ref_mut#subscript:f3d0ec43(%p0: @arg &mut int, %p1: @ret int):
+        r#"fn cell::mut#subscript:c19d968d(%p0: @arg &mut int, %p1: @ret int):
   b0:
     %r0: place int = alloca int
     memcpy %p0 to %r0
@@ -3284,7 +3286,7 @@ fn yielded_subscript_compound_assign() {
 
 fn f(%p0: @arg &mut int, %p1: @arg value int) no_value:
   b0:
-    %r0: open place int = project <test>::cell::ref_mut#subscript:f3d0ec43(%p0)
+    %r0: open place int = project <test>::cell::mut#subscript:c19d968d(%p0)
     %r1: int = load %r0
     %r2: int = call std::Num<std::int>::add#impl:7665d3ee(%r1, %p1)
     store %r2 to %r0
@@ -3305,7 +3307,7 @@ fn yielded_subscript_compound_assignment_closes_on_error() {
     ));
     assert_eq_sans_flake!(
         mir,
-        r#"fn cell::ref_mut#subscript:1840c74b(%p0: @arg &mut float, %p1: @ret float):
+        r#"fn cell::mut#subscript:3572da6d(%p0: @arg &mut float, %p1: @ret float):
   b0:
     %r0: place float = alloca float
     memcpy %p0 to %r0
@@ -3317,7 +3319,7 @@ fn yielded_subscript_compound_assignment_closes_on_error() {
 
 fn f(%p0: @arg &mut float, %p1: @arg value float) no_value:
   b0:
-    %r0: open place float = project <test>::cell::ref_mut#subscript:1840c74b(%p0)
+    %r0: open place float = project <test>::cell::mut#subscript:3572da6d(%p0)
     %r1: place float = alloca float
     %r2: float = load %r0
     invoke call std::Div<std::float>::div#impl:a765c8d2(%r2, %p1, %r1) -> b1 error b2
@@ -3333,6 +3335,45 @@ fn f(%p0: @arg &mut float, %p1: @arg value float) no_value:
 }
 
 #[test]
+fn place_passes_through_an_accessor_that_yields() {
+    // `slot` reads its argument within the projection of `part`, and gives a place within `v`:
+    // the projection ends, and that place is what `wrap` returns, without a copy.
+    let mut session = TestSession::new();
+    session.allow_experimental();
+    assert_eq_sans_flake!(
+        session.emit_mir(indoc::indoc! {"
+            subscript part(v: int) -> int { ref { let n = v; yield n } }
+            subscript slot(v: &mut int, a: int) -> int { mut { v } }
+            subscript wrap(v: &mut int, a: int) -> int { mut { v->[slot](a->[part]) } }
+        "}),
+        r#"fn part::ref#subscript:d8785227(%p0: @arg value int, %p1: @ret int):
+  b0:
+    %r0: place int = alloca int
+    store %p0 to %r0
+    yield %r0 -> b1
+  b1:
+    ret
+
+fn slot::mut#subscript:caefb0a1(%p0: @arg &mut int, %p1: @arg value int, %p2: @ret int):
+  b0:
+    store %p0 to %p2
+    ret
+
+fn wrap::mut#subscript:bc2ea7c5(%p0: @arg &mut int, %p1: @arg value int, %p2: @ret int):
+  b0:
+    %r0: open place int = project <test>::part::ref#subscript:d8785227(%p1)
+    %r1: int = load %r0
+    %r2: place *int = alloca_place int
+    call <test>::slot::mut#subscript:caefb0a1(%p0, %r1, %r2)
+    %r3: *int = load %r2
+    end_project %r0
+    store %r3 to %p2
+    ret
+"#,
+    );
+}
+
+#[test]
 fn yielded_subscript_assignment_opens_after_evaluating_fallible_rhs() {
     // The RHS error edge must not close an accessor that has not been opened.
     let mut session = TestSession::new();
@@ -3341,7 +3382,7 @@ fn yielded_subscript_assignment_opens_after_evaluating_fallible_rhs() {
         session.emit_mir(&format!(
             "{CELL_SUBSCRIPT}fn f(a: &mut int, v: int, w: int) {{ a->[cell] = idiv(v, w) }}"
         )),
-        r#"fn cell::ref_mut#subscript:f3d0ec43(%p0: @arg &mut int, %p1: @ret int):
+        r#"fn cell::mut#subscript:c19d968d(%p0: @arg &mut int, %p1: @ret int):
   b0:
     %r0: place int = alloca int
     memcpy %p0 to %r0
@@ -3356,7 +3397,7 @@ fn f(%p0: @arg &mut int, %p1: @arg value int, %p2: @arg value int) no_value:
     %r0: place int = alloca int
     invoke call std::idiv(%p1, %p2, %r0) -> b1 error b2
   b1:
-    %r1: open place int = project <test>::cell::ref_mut#subscript:f3d0ec43(%p0)
+    %r1: open place int = project <test>::cell::mut#subscript:c19d968d(%p0)
     %r2: int = load %r0
     store %r2 to %r1
     end_project %r1
@@ -3377,10 +3418,10 @@ fn f(%p0: @arg &mut int, %p1: @arg value int, %p2: @arg value int) no_value:
 fn yielded_subscript_read_runs() {
     let mut session = TestSession::new();
     session.allow_experimental();
-    // A read returns the yielded value; the slide write-back is a no-op for the read.
+    // A read returns the yielded value.
     assert_val_eq!(
         session.run(&format!(
-            "{CELL_SUBSCRIPT}fn read(a: &mut int) -> int {{ a->[cell] }}\nfn driver() -> int {{ let mut x = 7; read(x) }}\ndriver()"
+            "{COPY_SUBSCRIPT}fn read(a: int) -> int {{ a->[copy] }}\nfn driver() -> int {{ let x = 7; read(x) }}\ndriver()"
         )),
         int(7)
     );
@@ -4022,11 +4063,27 @@ fn known_callable_places_survive_read_only_calls_and_scoped_lifetimes() {
 fn failing_slide_after_an_owned_read_propagates() {
     let mut session = TestSession::new();
     session.allow_experimental();
-    // The read clones the yielded array; the slide then fails, and the clone must be dropped.
-    let src = "subscript cell(slot: &mut [int], d: int) -> [int] { ref mut { let mut local = slot; yield local; slot = local; idiv(1, d); () } }\n\
-        fn read(a: &mut [int], d: int) -> [int] { a->[cell](d) }\n\
-        let mut a = [1, 2]; read(a, 0)";
-    assert_eq!(session.fail_run(src), SourceFailureKind::DivisionByZero);
+    // `whole` reads through `cell`, which it opens for writing: the read clones the array,
+    // the slide of `cell` then fails, and the clone must be dropped. `whole` yields the array
+    // or returns its place, which the optimizer then inlines as the place that `cell` yields.
+    for whole in ["ref { let n = v; yield n }", "ref { v }"] {
+        let src = format!(
+            "subscript cell(slot: &mut [int], d: int) -> [int] {{ mut {{ let mut local = slot; yield local; slot = local; idiv(1, d); () }} }}\n\
+             subscript whole(v: &mut [int]) -> [int] {{ {whole} }}\n\
+             fn read(a: &mut [int], d: int) -> [int] {{ a->[cell](d)->[whole] }}\n\
+             let mut a = [1, 2];"
+        );
+        assert_eq!(
+            session.fail_run(&format!("{src} read(a, 0)")),
+            SourceFailureKind::DivisionByZero,
+            "{whole}"
+        );
+        assert_val_eq!(
+            session.run(&format!("{src} read(a, 1)")),
+            expected_array_infer([int(1), int(2)]),
+            "{whole}"
+        );
+    }
 }
 
 #[test]
@@ -4036,21 +4093,27 @@ fn transfers_out_of_a_failing_projection_propagate() {
     session.allow_experimental();
     // `p->[y]` stays open while the later argument transfers out; its slide then fails, and the
     // transferred value must be dropped.
-    let head = "struct P { a: [int], d: int, e: int }\n\
-        subscript y(p: P) -> [int] { ref { let local = p.a; yield local; idiv(1, p.d); () } }\n\
-        subscript z(p: P) -> [int] { ref { let local = p.a; yield local; idiv(1, p.e); () } }\n\
-        fn combine(a: [int], b: [int]) -> [int] { a }\n";
+    // The arguments are mutable: a member that serves reads does nothing after its `yield`.
+    let head = "struct P { a: [int], d: int }\n\
+        subscript y(p: &mut P) -> [int] { mut { let mut local = p.a; yield local; idiv(1, p.d); () } }\n\
+        subscript z(p: &mut P) -> [int] { mut { let mut local = p.a; yield local; idiv(1, p.d); () } }\n\
+        fn combine(a: &mut [int], b: [int]) -> [int] { a }\n";
+    let call = |d: i32| {
+        format!(
+            "let mut p = P {{ a: [5], d: {d} }}; let mut q = P {{ a: [6], d: 1 }}; read(p, q, {d})"
+        )
+    };
     for body in [
-        "fn read(p: P) -> [int] { combine(p->[y], return [3]) }",
-        "fn read(p: P) -> [int] { loop { combine(p->[y], break [p.d]) } }",
-        "fn read(p: P) -> Option<[int]> { combine(p->[y], return Some([p.d])); None }",
-        "fn read(p: P) -> [int] { loop { combine(p->[y], if p.d == 0 { break [1] } else { return [2] }) } }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(p->[y], return [3]) }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> [int] { loop { combine(p->[y], break [d]) } }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> Option<[int]> { combine(p->[y], return Some([d])); None }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> [int] { loop { combine(p->[y], if d == 0 { break [1] } else { return [2] }) } }",
         // Nested projections, the inner one succeeding: a transfer leaves through the outermost
         // projection it crosses.
-        "fn read(p: P) -> [int] { combine(p->[y], combine(p->[z], return [3])) }",
-        "fn read(p: P) -> [int] { combine(p->[y], loop { combine(p->[z], break [p.d]) }) }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(p->[y], combine(q->[z], return [3])) }",
+        "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(p->[y], loop { combine(q->[z], break [d]) }) }",
     ] {
-        let src = format!("{head}{body}\nread(P {{ a: [1], d: 0, e: 1 }})");
+        let src = format!("{head}{body}\n{}", call(0));
         assert_eq!(
             session.fail_run(&src),
             SourceFailureKind::DivisionByZero,
@@ -4059,33 +4122,36 @@ fn transfers_out_of_a_failing_projection_propagate() {
     }
     // When the slides succeed, the transfers complete.
     for (body, expected) in [
-        ("fn read(p: P) -> [int] { combine(p->[y], return [3]) }", 3),
         (
-            "fn read(p: P) -> [int] { loop { combine(p->[y], break [p.d + 1]) } }",
-            2,
-        ),
-        (
-            "fn read(p: P) -> [int] { loop { combine(p->[y], if p.d == 0 { break [1] } else { return [4] }) } }",
-            4,
-        ),
-        (
-            "fn read(p: P) -> [int] { combine(p->[y], combine(p->[z], return [3])) }",
+            "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(p->[y], return [3]) }",
             3,
         ),
         (
-            "fn read(p: P) -> [int] { combine(p->[z], loop { combine(p->[y], break [p.d]) }) }",
-            5,
+            "fn read(p: &mut P, q: &mut P, d: int) -> [int] { loop { combine(p->[y], break [d + 1]) } }",
+            2,
+        ),
+        (
+            "fn read(p: &mut P, q: &mut P, d: int) -> [int] { loop { combine(p->[y], if d == 0 { break [1] } else { return [4] }) } }",
+            4,
+        ),
+        (
+            "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(p->[y], combine(q->[z], return [3])) }",
+            3,
+        ),
+        (
+            "fn read(p: &mut P, q: &mut P, d: int) -> [int] { combine(q->[z], loop { combine(p->[y], break [d]) }) }",
+            6,
         ),
     ] {
-        let src = format!("{head}{body}\nread(P {{ a: [5], d: 1, e: 1 }})[0]");
+        let src = format!("{head}{body}\n{}[0]", call(1));
         assert_val_eq!(session.run(&src), int(expected), "{body}");
     }
     // A generic function needs `Value` for the transferred value only to drop it then.
     let src = format!(
-        "{head}trait Comb<T> {{ fn comb(a: T, b: T) -> T; }}\n\
-        impl Comb for [int] {{ fn comb(a: [int], b: [int]) -> [int] {{ a }} }}\n\
+        "{head}trait Comb<T> {{ fn comb(a: &mut T, b: T) -> T; }}\n\
+        impl Comb for [int] {{ fn comb(a: &mut [int], b: [int]) -> [int] {{ a }} }}\n\
         fn read(r, f) {{ comb(r->[y], return f()) }}\n\
-        read(P {{ a: [1], d: 0, e: 1 }}, || [5])"
+        let mut p = P {{ a: [1], d: 0 }}; read(p, || [5])"
     );
     assert_eq!(session.fail_run(&src), SourceFailureKind::DivisionByZero);
 }
@@ -4097,7 +4163,9 @@ fn values_transferred_out_of_a_failing_projection_are_destroyed() {
     session.allow_experimental();
     session.allow_unsafe();
     // The destructor never returns, so running it exhausts the fuel instead of reporting the
-    // slide's failure. A zero-sized value needs its destructor too.
+    // slide's failure. A zero-sized value needs its destructor too. The argument is mutable: its
+    // accessor stays open while the next argument transfers out of it, where one taken by value
+    // would have ended before.
     for probe in ["Probe(int)", "Probe {}"] {
         let value = if probe == "Probe {}" {
             "Probe {}"
@@ -4114,10 +4182,11 @@ fn values_transferred_out_of_a_failing_projection_are_destroyed() {
                 fn drop(a: &mut Probe) {{ loop {{}} }}\n\
             }}\n\
             struct P {{ a: [int], d: int }}\n\
-            subscript y(p: P) -> [int] {{ ref {{ let local = p.a; yield local; idiv(1, p.d); () }} }}\n\
-            fn combine(a: [int], b: [int]) -> [int] {{ a }}\n\
-            fn read(p: P) -> Probe {{ combine(p->[y], return {value}); {value} }}\n\
-            read(P {{ a: [1], d: 0 }})"
+            subscript y(p: &mut P) -> [int] {{ mut {{ let mut local = p.a; yield local; idiv(1, p.d); () }} }}\n\
+            fn combine(a: &mut [int], b: [int]) -> [int] {{ a }}\n\
+            fn read(p: &mut P) -> Probe {{ combine(p->[y], return {value}); {value} }}\n\
+            let mut p = P {{ a: [1], d: 0 }};\n\
+            read(p)"
         );
         let output = session.compile(&src);
         let entry = output.expr.expect("test source should have an expression");

@@ -103,7 +103,10 @@ The `self` parameter of a custom projection is passed so.
 
 Array indexing is implemented through the same subscript mechanism, and it composes with custom and named subscripts.
 
-In an assignment, custom subscript code runs after the right-hand side.
+In a chain such as `values->[rows](key)[i]`, Ferlium evaluates the root, then the arguments and indices in order.
+It then opens the accesses from left to right, so the code in `rows` (the subscript function) runs after the expression for `i`.
+This order applies to reads, writes and mutable arguments.
+In an assignment, Ferlium evaluates the right-hand side before any part of the destination.
 
 ## Scoped subscripts
 
@@ -113,7 +116,7 @@ Those subscripts use `yield`:
 
 ```ferlium,experimental
 subscript cell(slot: &mut int) -> int {
-    ref mut {
+    mut {
         let mut local = slot;
         yield local;
         slot = local
@@ -129,13 +132,23 @@ The code before `yield` is the prologue.
 The code after `yield` is the epilogue.
 The caller uses the yielded place between those two parts.
 
+The epilogue runs after the write for an assignment destination and after the call returns for a `&mut` argument.
+Several mutable arguments can keep accessors open during the same call if their exclusive accesses are disjoint.
+For example, in `swap(a->[cell], b->[cell])`, the epilogue for `b` runs before the epilogue for `a`.
+A chain closes its accesses in reverse order once the whole chain has been used.
+A later step that takes its receiver by value still runs before earlier steps write back.
+To finish a writeback sooner, bind the first part of the chain in a separate `let`.
+
 Scoped members must contain exactly one reachable `yield`, and that `yield` must yield a place.
-That place must belong to a local that the member owns and that lives until the epilogue.
+That place must belong to a local that the member owns and that lives until the end of the member.
 A `mut` member must yield a mutable place.
 For now, the `yield` path must be block-structured: the `yield` may be nested in blocks, but not inside conditionals, matches, or loops.
 
-A custom projection reads like a stored field, so its `ref` member has no epilogue: nothing may follow its `yield`.
-It can still compute a temporary before the `yield` and yield it:
+Only a `mut` member can have an epilogue.
+A member used for reading, `ref` or `ref mut`, must finish when it yields its place: nothing may follow its `yield`.
+Reading through a subscript then behaves like reading a variable: `f(value->[s])` behaves as `let v = value->[s]; f(v)`.
+Such a member can still compute a temporary before the `yield` and yield it.
+A subscript that is read and that writes back has two members, here as a custom projection:
 
 ```ferlium,experimental
 struct Celsius { kelvin: float }
@@ -157,8 +170,7 @@ t.degrees = 20.0;
 t.degrees
 ```
 
-Its `mut` member may write back after its `yield`, as above.
-A projection whose reads must act after the access, for example to record it, must be a named subscript instead.
+What must happen after a read, for example recording it, is written as a call after the read.
 
 ## First-class subscripts
 

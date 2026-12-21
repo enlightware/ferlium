@@ -434,9 +434,8 @@ pub enum ArgConvention {
     /// Give the callee immutable, non-escaping access for the duration of the call.
     Let,
     /// Give the callee immutable access to the argument place that the place it returns is
-    /// within, its base: the access lasts as long as that place is used. The base is the caller's
-    /// storage, never a snapshot, whatever its type. A base that the callee may write is a
-    /// `MutableRef`, which is a place already.
+    /// within. The caller keeps this storage alive as long as the result is used,
+    /// including when the receiver needed a copy. A writable base uses `MutableRef`.
     Base,
 }
 

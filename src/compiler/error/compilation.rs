@@ -583,7 +583,7 @@ pub(crate) fn effect_arguments_message(
 }
 
 /// How to satisfy the orphan rule.
-pub(crate) const FIELD_PROJECTION_ACTS_AFTER_YIELD_HINT: &str = "A field read must not act after handing out its value: do the work before the `yield`, write separate `ref` and `mut` members, or use a named subscript";
+pub(crate) const READ_ACTS_AFTER_YIELD_HINT: &str = "A read must not act after handing out its value: do the work before the `yield`, or write separate `ref` and `mut` members";
 pub(crate) const ORPHAN_RULE_HINT: &str = "An implementation of a trait of another module needs an input whose outermost type is defined in this module, with no bare type parameter in the inputs before it; wrap a generic input in a type of this module, or declare the trait's parameters in another order";
 
 /// Why a public contract cannot name a private trait or type.
@@ -941,9 +941,9 @@ pub enum InvalidSubscriptDefinitionKind {
     ProjectionConflictsWithStructuralField,
     DuplicateAttachedMember,
     ScopedMemberMustYieldExactlyOnce,
-    /// The `ref` member of a field projection runs code after its `yield`, which every read of
-    /// the field would run once the reader is done with it.
-    FieldProjectionActsAfterYield,
+    /// A member that serves reads runs code after its `yield`: a read would then tell whether
+    /// its value was copied or read in place.
+    ReadActsAfterYield,
     AddressorMustReturnExplicitly,
     AddressorReturnMustBePlace,
     AddressorReturnMustBeCallerRooted,
@@ -1022,7 +1022,7 @@ impl InvalidSubscriptDefinitionKind {
             Self::ScopedMemberMustYieldExactlyOnce => {
                 format!("{subject} must contain exactly one `yield`")
             }
-            Self::FieldProjectionActsAfterYield => {
+            Self::ReadActsAfterYield => {
                 format!("{subject} acts after its `yield` when read")
             }
             Self::AddressorMustReturnExplicitly => {
@@ -1098,7 +1098,6 @@ impl InvalidYieldKind {
 pub enum UnsupportedSubscriptFeatureKind {
     YieldInsideLoop,
     YieldInNonBlockStructuredControlFlow,
-    MultipleMutableSubscriptArguments,
 }
 
 impl UnsupportedSubscriptFeatureKind {
@@ -1107,9 +1106,6 @@ impl UnsupportedSubscriptFeatureKind {
             Self::YieldInsideLoop => "yield inside a loop is not supported yet",
             Self::YieldInNonBlockStructuredControlFlow => {
                 "yield in subscript members must be directly inside block-structured code"
-            }
-            Self::MultipleMutableSubscriptArguments => {
-                "passing more than one named subscript as mutable arguments in one call is not supported yet"
             }
         }
     }

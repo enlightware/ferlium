@@ -401,13 +401,12 @@ fn dictionary_table(code: &mut impl Instructions, evidence_base: WasmLocalId) {
 fn script_abi(body: &Function, env: ModuleEnv<'_>) -> Result<CallAbi, String> {
     // Physical verification requires a unique trailing Return for Value, none for NoValue.
     // Thus MIR input indices also index abi.parameters; only the failure pointer shifts locals.
-    let yielded = body.result_convention() == CallResultConvention::YIELDED_ONCE;
+    let yielded = body.result_convention().requires_yield_driver();
     if !matches!(
         body.result_convention(),
         CallResultConvention::Value
             | CallResultConvention::NoValue
-            | CallResultConvention::ADDRESSOR_PLACE
-            | CallResultConvention::YIELDED_ONCE
+            | CallResultConvention::Subscript(_)
     ) {
         return Err("scoped result convention".into());
     }
@@ -1077,7 +1076,7 @@ fn emit_with_export_kind(
         .map(|(id, body, sig, _)| {
             let start = WasmFunctionId::from_index(direct_index);
             direct_index += 1;
-            if body.result_convention() == CallResultConvention::YIELDED_ONCE {
+            if body.result_convention().requires_yield_driver() {
                 resume_indices.insert(*id, WasmFunctionId::from_index(direct_index));
                 direct_index += 1;
             }
@@ -1139,7 +1138,7 @@ fn emit_with_export_kind(
     let resume_base = subscript_base + subscript_adapters.len();
     let resume_slots = bodies
         .iter()
-        .filter(|(_, body, _, _)| body.result_convention() == CallResultConvention::YIELDED_ONCE)
+        .filter(|(_, body, _, _)| body.result_convention().requires_yield_driver())
         .enumerate()
         .map(|(index, (id, _, _, _))| {
             (
@@ -1252,13 +1251,13 @@ fn emit_with_export_kind(
             module_path(session, id.module),
             body.name
         ));
-        let ty = if body.result_convention() == CallResultConvention::YIELDED_ONCE {
+        let ty = if body.result_convention().requires_yield_driver() {
             types.intern(signature.params(), subscript::results())
         } else {
             types.intern(signature.params(), signature.results())
         };
         functions.function(ty.as_u32());
-        let mode = if body.result_convention() == CallResultConvention::YIELDED_ONCE {
+        let mode = if body.result_convention().requires_yield_driver() {
             BodyMode::ProjectionStart {
                 resume: resume_slots[id],
             }
@@ -1300,7 +1299,7 @@ fn emit_with_export_kind(
             env,
         );
         body_index += 1;
-        if body.result_convention() == CallResultConvention::YIELDED_ONCE {
+        if body.result_convention().requires_yield_driver() {
             names.push(format!("<resume {}>", body.name));
             functions.function(subscript_entries.resume_signature.as_u32());
             let emitted = Body::new(
@@ -1591,7 +1590,7 @@ fn depth_tracked_bodies<'a>(
 /// their storage requirements become explicit emitter metadata.
 fn is_trivial_runtime_body(body: &Function, signature: &CallAbi, env: &ModuleEnv<'_>) -> bool {
     !signature.fallible
-        && body.result_convention() != CallResultConvention::YIELDED_ONCE
+        && !body.result_convention().requires_yield_driver()
         && body.blocks().count() == 1
         && matches!(
             body.block(body.entry()).terminator().kind,

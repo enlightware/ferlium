@@ -10,15 +10,11 @@ use crate::{
     ast::Path,
     compiler::{
         diagnostics::CompilationWarning,
-        error::{
-            CompilerLimit, CompilerLimitKind, InternalCompilationError,
-            UnsupportedSubscriptFeatureKind,
-        },
+        error::{CompilerLimit, CompilerLimitKind, InternalCompilationError},
         lints::report_discarded_call,
     },
     hir::{
-        DrivenArgument, DrivenCallId,
-        borrow_checker::{BorrowContext, argument_snapshots, bound_place_needs_snapshot},
+        borrow_checker::{elaborated_node_declares_local, elaborated_place_root},
         dictionary::{
             DictElaborationCtx, DictionaryReq, EvidenceBindingSource, ExtraParameters,
             LateFunctionInstData, StaticEvidence, instantiate_dictionary_requirements,
@@ -32,7 +28,7 @@ use crate::{
         LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, Module, ModuleEnv,
         ModuleId, ParentAccessor, PendingGeneratedStructuralProjectionSubscripts,
         PendingLocalClone, PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode,
-        ProjectionIndex, ProjectionKey, ResolvedLocalClone, ResolvedLocalDrop,
+        PlaceHolding, ProjectionIndex, ProjectionKey, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TraitDictionaryId, TraitId,
         TraitImplId, generated_structural_projection_definition,
         id::{Id, IdVec},
@@ -47,6 +43,14 @@ use crate::{
         },
     },
 };
+
+/// What an access chain is translated around, where that is something else than its place:
+/// the type of that, and its effects, which are added to those of the chain.
+#[derive(Clone, Copy)]
+struct AroundChain<'a> {
+    ty: Type,
+    effects: &'a EffType,
+}
 
 struct ElaborationEffectDefaultMapper<'a> {
     retained: &'a FxHashSet<EffectVar>,
@@ -1416,7 +1420,6 @@ pub(crate) fn elaborate_hir_with_warnings<'d, 'sr, 'sm>(
     mut locals: LocalDecls,
     warnings: &mut Vec<CompilationWarning>,
 ) -> Result<ElaboratedHir, InternalCompilationError> {
-    hir::assignment::lower_pending_assignments(src, root, &mut locals);
     hir::value_dispatch::elaborate_local_ownership_and_value_dispatches(src, &mut locals, ctx)?;
     let mut elaboration = HirElaboration::new(dst, ctx, locals, warnings);
     // A parameter that no node uses still has a value laid out by the back ends.
@@ -1646,7 +1649,6 @@ struct HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     ctx: &'a mut DictElaborationCtx<'d, 'sr, 'sm>,
     locals: LocalDecls,
     remap: FxHashMap<UNodeId, ENodeId>,
-    place_aliases: FxHashMap<LocalDeclId, UNodeId>,
     /// The bindings of places that only name storage, which stand for these places.
     inlined_bindings: FxHashMap<LocalDeclId, ENodeId>,
     in_progress: FxHashSet<UNodeId>,
@@ -1657,9 +1659,6 @@ struct HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
     loops: FxHashMap<LoopId, ElaboratedLoop>,
     /// The next label of an elaborated loop, source loops and generated ones alike.
     next_loop_id: LoopId,
-    /// For each call built within the accessors of its arguments, those of its arguments found
-    /// with a yielded accessor suspended around it.
-    suspended_arguments: FxHashMap<DrivenCallId, Vec<DrivenArgument>>,
     /// The types of the nodes whose representation was checked.
     checked_types: FxHashSet<Type>,
 }
@@ -1705,18 +1704,6 @@ impl TransferTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ArgumentLifetimePlan {
-    Direct,
-    Snapshot {
-        clone: ResolvedLocalClone,
-        drop: Option<ResolvedLocalDrop>,
-    },
-    MaterializeOwned {
-        drop: ResolvedLocalDrop,
-    },
-}
-
 struct ElaboratedCallArguments {
     arguments: Vec<CallArgument<Elaborated>>,
     cleanup: Vec<LocalDeclId>,
@@ -1735,37 +1722,14 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             ctx,
             locals,
             remap: FxHashMap::default(),
-            place_aliases: FxHashMap::default(),
             inlined_bindings: FxHashMap::default(),
             in_progress: FxHashSet::default(),
             warnings,
             failing_projections: Vec::new(),
             loops: FxHashMap::default(),
             next_loop_id: LoopId::from_index(0),
-            suspended_arguments: FxHashMap::default(),
             checked_types: FxHashSet::default(),
         }
-    }
-
-    /// Counts `argument` as suspended around its call. Only one suspended accessor can be
-    /// resumed per call, so a call may hold several suspended arguments only if none is mutable.
-    fn count_suspended_argument(
-        &mut self,
-        argument: DrivenArgument,
-    ) -> Result<(), InternalCompilationError> {
-        let counted = self.suspended_arguments.entry(argument.call).or_default();
-        if counted.iter().any(|other| other.index == argument.index) {
-            return Ok(());
-        }
-        let mutable = |argument: &DrivenArgument| argument.mode.is_mutable();
-        if !counted.is_empty() && (mutable(&argument) || counted.iter().any(mutable)) {
-            return Err(internal_compilation_error!(UnsupportedSubscriptFeature {
-                kind: UnsupportedSubscriptFeatureKind::MultipleMutableSubscriptArguments,
-                span: argument.span,
-            }));
-        }
-        counted.push(argument);
-        Ok(())
     }
 
     /// Make the closed `Value<ty>` evidence needed by physical layout available to MIR lowering.
@@ -2410,8 +2374,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             )
         });
         let inst_fn_args = subscript_ty.member_args(access_mode);
-        let result_convention =
-            CallResultConvention::Subscript(member_ty.result_convention.call_convention());
+        let result_convention = CallResultConvention::Subscript(member_ty.result_convention);
         let passing = arg_convention(0, inst_fn_args[0].mut_ty.is_mutable(), result_convention);
         SubscriptApply(b(hir::SubscriptApplication {
             subscript,
@@ -2549,112 +2512,41 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         returns_place: bool,
         node_span: Location,
     ) -> Result<ElaboratedCallArguments, InternalCompilationError> {
-        let borrow_context = BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases);
-        let snapshots = argument_snapshots(src, arguments, returns_place, &borrow_context);
-        if let Some((base_index, mutable_index)) = snapshots.base_overlap {
-            return Err(internal_compilation_error!(MutablePathsOverlap {
-                a_span: src[arguments[base_index].value].span,
-                b_span: src[arguments[mutable_index].value].span,
-                fn_span: node_span,
-            }));
-        }
-
-        // Resolve the complete plan before rewriting an argument. This keeps conflict
-        // classification independent of elaboration traversal and allocation order.
-        let mut plans = Vec::with_capacity(arguments.len());
-        for (index, argument) in arguments.iter().enumerate() {
-            let source = argument.value;
-            let ty = src[source].ty;
-            let plan = if ty == Type::never() {
-                // Evaluating a `never` argument transfers control before the call. It therefore
-                // needs neither a snapshot nor an owned call lifetime, even if conservative path
-                // analysis happened to classify its place as overlapping.
-                ArgumentLifetimePlan::Direct
-            } else if snapshots.needed[index] {
-                let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, node_span)?;
-                let drop = if matches!(clone, ResolvedLocalClone::TrivialCopy) {
-                    None
-                } else {
-                    Some(
-                        resolve_local_drop(&mut self.generated, self.ctx, ty, node_span)?
-                            .into_elaborated(),
-                    )
-                };
-                ArgumentLifetimePlan::Snapshot { clone, drop }
-            } else if argument.passing.is_read_only()
-                && (!hir::node_is_place_reference(src, source)
-                    // A generic trait method is place-like only while type inference represents
-                    // dictionary dispatch. Elaboration produces a fresh function value, so its
-                    // owned environment needs the same explicit call lifetime as any rvalue.
-                    || matches!(src[source].kind, NodeKind::GetTraitMethod(_)))
-            {
-                let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, node_span)?
-                    .into_elaborated();
-                // The place that a call returns is within its base, whose storage then lives as
-                // long as that place is used, whether or not the value needs a drop.
-                if drop == ResolvedLocalDrop::Skip && snapshots.base != Some(index) {
-                    ArgumentLifetimePlan::Direct
-                } else {
-                    ArgumentLifetimePlan::MaterializeOwned { drop }
-                }
-            } else {
-                ArgumentLifetimePlan::Direct
-            };
-            plans.push(plan);
-        }
-
+        // All source-level observations have a binding and a settled holding.
+        // Here we only arrange storage required by the calling convention.
+        let base = returns_place
+            .then(|| hir::addressor_place_base_argument_index(src, arguments))
+            .flatten();
         let mut result = Vec::with_capacity(arguments.len());
         let mut cleanup = Vec::new();
-        for (argument, plan) in arguments.iter().zip(plans) {
+        for (index, argument) in arguments.iter().enumerate() {
             let source = argument.value;
-            let source_node = &src[source];
+            let original = &src[source];
             let mut value = self.elaborate_node(src, source)?;
-            let drop = match plan {
-                ArgumentLifetimePlan::Direct => {
-                    // A place within a temporary of a call is used by this call: the temporary
-                    // lives as long as its own.
-                    value = self.take_place_cleanup(value, &mut cleanup);
-                    None
-                }
-                ArgumentLifetimePlan::Snapshot { clone, drop } => {
-                    let read = self.read_place(
-                        hir::CloneValue {
-                            source: value,
-                            clone,
-                        },
-                        source_node.ty,
-                        &source_node.effects,
-                        source_node.span,
+            if original.ty != Type::never()
+                && argument.passing.is_read_only()
+                && (!hir::node_is_place_reference(src, source)
+                    || matches!(original.kind, NodeKind::GetTraitMethod(_)))
+            {
+                let drop =
+                    resolve_local_drop(&mut self.generated, self.ctx, original.ty, node_span)?
+                        .into_elaborated();
+                if drop != ResolvedLocalDrop::Skip || base == Some(index) {
+                    let (materialized, local) = self.materialize_call_value(
+                        value,
+                        original.ty,
+                        &original.effects,
+                        original.span,
+                        node_span,
+                        ustr("$arg"),
+                        drop,
                     );
-                    value = self.alloc_elaborated_node(
-                        read,
-                        source_node.ty,
-                        source_node.effects.clone(),
-                        source_node.span,
-                    );
-                    drop
+                    value = materialized;
+                    cleanup.push(local);
                 }
-                ArgumentLifetimePlan::MaterializeOwned { drop } => Some(drop),
-            };
-
-            if let Some(drop) = drop {
-                let (materialized, local) = self.materialize_call_value(
-                    value,
-                    source_node.ty,
-                    &source_node.effects,
-                    source_node.span,
-                    node_span,
-                    if matches!(plan, ArgumentLifetimePlan::Snapshot { .. }) {
-                        ustr("$snapshot")
-                    } else {
-                        ustr("$arg")
-                    },
-                    drop,
-                );
-                value = materialized;
-                cleanup.push(local);
+            } else {
+                value = self.take_place_cleanup(value, &mut cleanup);
             }
-
             result.push(CallArgument {
                 value,
                 passing: argument.passing,
@@ -2682,44 +2574,283 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         NodeKind::Block(b(hir::Block::new(b(SVec2::from_vec(vec![call])), cleanup)))
     }
 
-    /// Makes the binding of `node` own a snapshot of its place, taken before its body runs.
-    fn snapshot_bound_place(
+    /// Binds `binding` to the place that the accessor of `node` yields, around what `body`
+    /// gives: the accessor is suspended meanwhile, and its slide runs after. The result has
+    /// the type `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn elaborate_yielded(
+        &mut self,
+        src: &UNodeArena,
+        node: &hir::WithYielded,
+        binding: LocalDeclId,
+        body: impl FnOnce(&mut Self) -> Result<ENodeId, InternalCompilationError>,
+        ty: Type,
+        effects: &EffType,
+        span: Location,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        let accessor = self.elaborate_node(src, node.accessor)?;
+        // Inference made an access whose accessor turned out to give a place a
+        // `WithPlace`, so this accessor yields.
+        assert!(
+            !elaborated_node_is_place_reference(self.dst, accessor),
+            "an access that yields once types are solved has an accessor that yields"
+        );
+        // The accessor's slide, the rest of its member, runs after the body. If it can
+        // fail, values leaving the body, as its result or through a transfer, stay owned
+        // until it has run.
+        let slide_may_fail = elaborated_final_call(self.dst, accessor)
+            .expect("an accessor that yields is a call")
+            .slide_may_fail();
+        if slide_may_fail {
+            self.failing_projections.push(FailingProjection::default());
+        }
+        let body = body(self);
+        let exits = slide_may_fail.then(|| self.failing_projections.pop().unwrap());
+        let mut body = body?;
+        // A place within what the accessor yields does not outlive it: its value is read.
+        // A receiver copy made inside the body also ends here. A place can
+        // pass through only if its owner survives the scope and closing cannot fail.
+        let passes_through = !slide_may_fail
+            && elaborated_place_root(self.dst, body, self.ctx.trait_solver.others).is_some_and(
+                |root| root != binding && !elaborated_node_declares_local(self.dst, body, root),
+            );
+        if elaborated_node_is_place_reference(self.dst, body) && !passes_through {
+            body = self.materialize_elaborated_place_value(body, ty, span)?;
+        }
+        let projection = hir::WithYielded {
+            accessor,
+            binding,
+            body,
+            access: node.access,
+        };
+        Ok(match exits {
+            Some(exits) => {
+                self.elaborate_failing_projection(projection, exits, ty, effects, span)?
+            }
+            None => NodeKind::WithYielded(projection),
+        })
+    }
+
+    /// Bind the place around its body. Copies are handled by `elaborate_with_chain`.
+    fn elaborate_bound_place(
         &mut self,
         src: &UNodeArena,
         node: &hir::WithPlace,
-        place: ENodeId,
+        body: impl FnOnce(&mut Self) -> Result<ENodeId, InternalCompilationError>,
+        ty: Type,
+        effects: &EffType,
         span: Location,
     ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
-        let place_node = &src[node.place];
-        let (ty, effects, place_span) =
-            (place_node.ty, place_node.effects.clone(), place_node.span);
-        let clone = resolve_local_clone(&mut self.generated, self.ctx, ty, span)?;
-        let drop = resolve_local_drop(&mut self.generated, self.ctx, ty, span)?;
-        self.locals[node.binding].set_owned_storage(drop);
-        let read = self.read_place(
-            hir::CloneValue {
-                source: place,
-                clone,
+        let place = self.elaborate_node(src, node.place)?;
+        debug_assert_ne!(self.locals[node.binding].holding, PlaceHolding::Copied);
+        let inlined = node.access == hir::PlaceAccess::Alias
+            && elaborated_place_names_storage(self.dst, place);
+        if inlined {
+            // Naming storage runs nothing: the binding is the place.
+            self.inlined_bindings.insert(node.binding, place);
+        }
+        let body = body(self)?;
+        if inlined {
+            return Ok(self.dst[body].kind.clone());
+        }
+        Ok(self.with_place_scope(
+            hir::WithPlace {
+                place,
+                binding: node.binding,
+                body,
+                access: node.access,
             },
             ty,
-            &effects,
-            place_span,
-        );
-        let value = self.alloc_elaborated_node(read, ty, effects.clone(), place_span);
+            effects,
+            span,
+        ))
+    }
+
+    /// Binds the place that the chain of `node` gives around what `body` gives, as inference
+    /// decided: with what the chain opens open around it, the binding being the place, or
+    /// ended where the chain gives the place, the binding then owning a copy of its value.
+    /// `around` is what the node is translated around, if it is itself on the way of a chain.
+    fn elaborate_with_chain(
+        &mut self,
+        src: &UNodeArena,
+        node: &hir::WithChain,
+        around: Option<AroundChain<'_>>,
+        body: impl FnOnce(&mut Self) -> Result<ENodeId, InternalCompilationError>,
+        ty: Type,
+        span: Location,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        let mut body = Some(body);
+        let place = node.place(src);
+        match self.locals[node.binding].holding {
+            PlaceHolding::InPlace => {
+                let bound = hir::WithPlace {
+                    place,
+                    binding: node.binding,
+                    body: node.body,
+                    access: hir::PlaceAccess::Alias,
+                };
+                let body_effects = match around {
+                    Some(around) => src[node.body].effects.union(around.effects),
+                    None => src[node.body].effects.clone(),
+                };
+                let around = AroundChain {
+                    ty,
+                    effects: &body_effects,
+                };
+                self.elaborate_chain(src, node.chain, place, Some(around), &mut |this| {
+                    let body = body.take().expect("a chain gives its place once");
+                    let effects = src[place].effects.union(&body_effects);
+                    this.elaborate_bound_place(src, &bound, body, ty, &effects, span)
+                })
+            }
+            PlaceHolding::Copied => {
+                let value = self.elaborate_chain(src, node.chain, place, None, &mut |this| {
+                    let place_node = &src[place];
+                    let (ty, effects, span) = (place_node.ty, &place_node.effects, place_node.span);
+                    let source = this.elaborate_node(src, place)?;
+                    let clone = resolve_local_clone(&mut this.generated, this.ctx, ty, span)?;
+                    Ok(this.read_place(hir::CloneValue { source, clone }, ty, effects, span))
+                })?;
+                let chain = &src[node.chain];
+                let value =
+                    self.alloc_elaborated_node(value, chain.ty, chain.effects.clone(), chain.span);
+                let body = body.take().expect("a chain gives its place once");
+                self.store_copy(node.binding, value, body)
+            }
+            PlaceHolding::Undecided => {
+                unreachable!("how the place that a chain gives is held is decided")
+            }
+        }
+    }
+
+    /// Translates `node`, on the way from an access chain to `place`, the place that the
+    /// chain gives, with what `at_place` gives where the place is. `around` tells what that
+    /// is if it is not the place: the nodes on the way then give it, and have its effects.
+    fn elaborate_chain(
+        &mut self,
+        src: &UNodeArena,
+        node: UNodeId,
+        place: UNodeId,
+        around: Option<AroundChain<'_>>,
+        at_place: &mut dyn FnMut(
+            &mut Self,
+        ) -> Result<NodeKind<Elaborated>, InternalCompilationError>,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        if node == place {
+            return at_place(self);
+        }
+        let (ty, effects, span) = Self::on_the_way_result(src, node, around);
+        let mut on_the_way = |this: &mut Self, node: UNodeId| {
+            let kind = this.elaborate_chain(src, node, place, around, at_place)?;
+            let (ty, effects, span) = Self::on_the_way_result(src, node, around);
+            Ok(this.alloc_elaborated_node(kind, ty, effects, span))
+        };
+        match &src[node].kind {
+            NodeKind::WithYielded(with) => self.elaborate_yielded(
+                src,
+                with,
+                with.binding,
+                |this| on_the_way(this, with.body),
+                ty,
+                &effects,
+                span,
+            ),
+            NodeKind::WithPlace(with) => self.elaborate_bound_place(
+                src,
+                with,
+                |this| on_the_way(this, with.body),
+                ty,
+                &effects,
+                span,
+            ),
+            NodeKind::WithChain(with) => self.elaborate_with_chain(
+                src,
+                with,
+                around,
+                |this| on_the_way(this, with.body),
+                ty,
+                span,
+            ),
+            NodeKind::Block(block) => self.elaborate_block(src, block, Some(on_the_way)),
+            _ => unreachable!("what an access chain opens is around its place"),
+        }
+    }
+
+    /// The type, the effects and the span of what `node`, on the way from an access chain to
+    /// its place, is translated to, around `around` if there is one.
+    fn on_the_way_result(
+        src: &UNodeArena,
+        node: UNodeId,
+        around: Option<AroundChain<'_>>,
+    ) -> (Type, EffType, Location) {
+        let node = &src[node];
+        match around {
+            Some(around) => (around.ty, node.effects.union(around.effects), node.span),
+            None => (node.ty, node.effects.clone(), node.span),
+        }
+    }
+
+    /// Makes `binding` own `value`, a copy of the value of its place, before what `body` gives
+    /// runs. What ends the scope of the binding drops the copy.
+    fn store_copy(
+        &mut self,
+        binding: LocalDeclId,
+        value: ENodeId,
+        body: impl FnOnce(&mut Self) -> Result<ENodeId, InternalCompilationError>,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        let (effects, span) = (self.dst[value].effects.clone(), self.dst[value].span);
         let store = self.alloc_elaborated_node(
-            NodeKind::StoreLocal(hir::StoreLocal {
-                value,
-                id: node.binding,
-            }),
+            NodeKind::StoreLocal(hir::StoreLocal { value, id: binding }),
             Type::unit(),
             effects,
-            place_span,
+            span,
         );
-        let body = self.elaborate_node(src, node.body)?;
+        let body = body(self)?;
         Ok(NodeKind::Block(b(hir::Block::new(
             b(SVec2::from_vec(vec![store, body])),
-            vec![node.binding],
+            vec![binding],
         ))))
+    }
+
+    /// Translates the statements of `block`, its last one with `tail` if there is one: so for
+    /// a block on the way from an access chain to its place.
+    fn elaborate_block(
+        &mut self,
+        src: &UNodeArena,
+        block: &hir::Block,
+        mut tail: Option<
+            impl FnOnce(&mut Self, UNodeId) -> Result<ENodeId, InternalCompilationError>,
+        >,
+    ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
+        let cleanup = block.cleanup.clone();
+        let mut body = Vec::with_capacity(block.body.len());
+        for (index, node) in block.body.iter().copied().enumerate() {
+            let last = index + 1 == block.body.len();
+            body.push(match tail.take_if(|_| last) {
+                Some(tail) => tail(self, node)?,
+                None => self.elaborate_node(src, node)?,
+            });
+            if src[node].ty == Type::never()
+                && !node_contains_yield(src, node)
+                && let Some(location) = Location::fuse(
+                    block
+                        .body
+                        .iter()
+                        .skip(index + 1)
+                        .map(|node| src[*node].span)
+                        .filter(|location| !location.is_synthesized()),
+                )
+            {
+                self.warnings
+                    .push(CompilationWarning::unreachable_code(location));
+                break;
+            }
+        }
+        Ok(NodeKind::Block(b(hir::Block {
+            body: b(SVec2::from_vec(body)),
+            cleanup,
+            effects_unsafe: block.effects_unsafe,
+        })))
     }
 
     /// Argument cleanup is introduced during elaboration. Keep it outside the consumer of an
@@ -2810,65 +2941,9 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             FunctionApply(app) => {
                 let function_source = app.function;
                 let ty = app.ty.clone();
-                let snapshot_function = hir::borrow_checker::callee_overlaps_argument_writes(
-                    src,
-                    function_source,
-                    &app.arguments,
-                    &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
-                );
-
-                // The function expression is evaluated before every argument. Preserve that
-                // observation when a later argument may modify the same storage by cloning the
-                // function value into an owned call temporary at its source position. Allocate
-                // this temporary before argument temporaries so reverse cleanup order remains
-                // argument(s), then function.
-                let function_node = &src[function_source];
-                let mut function = self.elaborate_node(src, function_source)?;
+                let function = self.elaborate_node(src, function_source)?;
                 let mut cleanup = Vec::new();
-                if snapshot_function {
-                    let clone = resolve_local_clone(
-                        &mut self.generated,
-                        self.ctx,
-                        function_node.ty,
-                        node_span,
-                    )?;
-                    let drop = resolve_local_drop(
-                        &mut self.generated,
-                        self.ctx,
-                        function_node.ty,
-                        node_span,
-                    )?
-                    .into_elaborated();
-                    let read = self.read_place(
-                        hir::CloneValue {
-                            source: function,
-                            clone,
-                        },
-                        function_node.ty,
-                        &function_node.effects,
-                        function_node.span,
-                    );
-                    function = self.alloc_elaborated_node(
-                        read,
-                        function_node.ty,
-                        function_node.effects.clone(),
-                        function_node.span,
-                    );
-                    let (materialized, local) = self.materialize_call_value(
-                        function,
-                        function_node.ty,
-                        &function_node.effects,
-                        function_node.span,
-                        node_span,
-                        ustr("$function_snapshot"),
-                        drop,
-                    );
-                    function = materialized;
-                    cleanup.push(local);
-                } else {
-                    // A function value within a temporary of a call is used by this call.
-                    function = self.take_place_cleanup(function, &mut cleanup);
-                }
+                let function = self.take_place_cleanup(function, &mut cleanup);
                 let arguments = self.elaborate_call_arguments(
                     src,
                     &app.arguments,
@@ -3412,31 +3487,12 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 self.transfer_value(value, TransferTarget::Return, 0, node_span)?
             }
             Block(block) => {
-                let cleanup = block.cleanup.clone();
-                let mut body = Vec::with_capacity(block.body.len());
-                for (index, node) in block.body.iter().copied().enumerate() {
-                    body.push(self.elaborate_node(src, node)?);
-                    if src[node].ty == Type::never()
-                        && !node_contains_yield(src, node)
-                        && let Some(location) = Location::fuse(
-                            block
-                                .body
-                                .iter()
-                                .skip(index + 1)
-                                .map(|node| src[*node].span)
-                                .filter(|location| !location.is_synthesized()),
-                        )
-                    {
-                        self.warnings
-                            .push(CompilationWarning::unreachable_code(location));
-                        break;
-                    }
-                }
-                Block(b(hir::Block {
-                    body: b(SVec2::from_vec(body)),
-                    cleanup,
-                    effects_unsafe: block.effects_unsafe,
-                }))
+                type Tail<'a, 'w, 'd, 'sr, 'sm> = fn(
+                    &mut HirElaboration<'a, 'w, 'd, 'sr, 'sm>,
+                    UNodeId,
+                )
+                    -> Result<ENodeId, InternalCompilationError>;
+                self.elaborate_block(src, block, None::<Tail>)?
             }
             Assign(assignment) => {
                 let place = assignment.place;
@@ -3454,8 +3510,14 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                     drop: drop.map(|drop| drop.into_elaborated()),
                 })
             }
-            PendingAssignment(_) => unreachable!("assignment preparation precedes HIR elaboration"),
-            PendingArgument(_) => unreachable!("arguments are placed once their modes are known"),
+            WithChain(node) => self.elaborate_with_chain(
+                src,
+                node,
+                None,
+                |this| this.elaborate_node(src, node.body),
+                node_ty,
+                node_span,
+            )?,
             Tuple(nodes) => {
                 self.ensure_product_layout_evidence(node_ty, node_span)?;
                 self.elaborate_construction(src, old, nodes, Tuple, ConstructionStorage::Inline)?
@@ -3621,101 +3683,24 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 label: self.loops[&node.label].label,
             }),
             Yield(node) => Yield(self.elaborate_node(src, *node)?),
-            WithYielded(node) => {
-                let accessor = self.elaborate_node(src, node.accessor)?;
-                // Inference made an access whose accessor turned out to give a place a
-                // `WithPlace`, so this accessor yields.
-                assert!(
-                    !elaborated_node_is_place_reference(self.dst, accessor),
-                    "an access that yields once types are solved has an accessor that yields"
-                );
-                // The accessor stays suspended around what its body computes, the call of a
-                // driven argument included.
-                if let Some(argument) = self.locals[node.binding].driven_argument {
-                    self.count_suspended_argument(argument)?;
-                }
-                // The accessor's slide, the rest of its member, runs after the body. If it can
-                // fail, values leaving the body, as its result or through a transfer, stay owned
-                // until it has run.
-                let slide_may_fail = !elaborated_final_call(self.dst, accessor)
-                    .expect("an accessor that yields is a call")
-                    .effects()
-                    .cannot_fail();
-                if slide_may_fail {
-                    self.failing_projections.push(FailingProjection::default());
-                }
-                let previous = self.place_aliases.insert(node.binding, node.accessor);
-                let body = self.elaborate_node(src, node.body);
-                let exits = slide_may_fail.then(|| self.failing_projections.pop().unwrap());
-                if let Some(previous) = previous {
-                    self.place_aliases.insert(node.binding, previous);
-                } else {
-                    self.place_aliases.remove(&node.binding);
-                }
-                let mut body = body?;
-                if elaborated_node_is_place_reference(self.dst, body) {
-                    body = self.materialize_elaborated_place_value(body, node_ty, node_span)?;
-                }
-                let projection = hir::WithYielded {
-                    accessor,
-                    binding: node.binding,
-                    body,
-                    access: node.access,
-                };
-                match exits {
-                    Some(exits) => self.elaborate_failing_projection(
-                        projection,
-                        exits,
-                        node_ty,
-                        node_effects,
-                        node_span,
-                    )?,
-                    None => WithYielded(projection),
-                }
-            }
-            WithPlace(node) => {
-                let place = self.elaborate_node(src, node.place)?;
-                if bound_place_needs_snapshot(
-                    src,
-                    node,
-                    self.locals[node.binding].mut_ty,
-                    &BorrowContext::new(self.ctx.trait_solver.others, &self.place_aliases),
-                ) {
-                    return self.snapshot_bound_place(src, node, place, node_span);
-                }
-                if node.access == hir::PlaceAccess::Alias
-                    && elaborated_place_names_storage(self.dst, place)
-                {
-                    // Naming storage runs nothing: the binding is the place.
-                    self.inlined_bindings.insert(node.binding, place);
-                    let previous = self.place_aliases.insert(node.binding, node.place);
-                    let body = self.elaborate_node(src, node.body);
-                    match previous {
-                        Some(previous) => self.place_aliases.insert(node.binding, previous),
-                        None => self.place_aliases.remove(&node.binding),
-                    };
-                    return Ok(self.dst[body?].kind.clone());
-                }
-                let previous = self.place_aliases.insert(node.binding, node.place);
-                let body = self.elaborate_node(src, node.body);
-                if let Some(previous) = previous {
-                    self.place_aliases.insert(node.binding, previous);
-                } else {
-                    self.place_aliases.remove(&node.binding);
-                }
-                let body = body?;
-                self.with_place_scope(
-                    hir::WithPlace {
-                        place,
-                        binding: node.binding,
-                        body,
-                        access: node.access,
-                    },
-                    node_ty,
-                    node_effects,
-                    node_span,
-                )
-            }
+            // Inference decided how each binding of a place holds it: nothing is decided here.
+            WithYielded(node) => self.elaborate_yielded(
+                src,
+                node,
+                node.binding,
+                |this| this.elaborate_node(src, node.body),
+                node_ty,
+                node_effects,
+                node_span,
+            )?,
+            WithPlace(node) => self.elaborate_bound_place(
+                src,
+                node,
+                |this| this.elaborate_node(src, node.body),
+                node_ty,
+                node_effects,
+                node_span,
+            )?,
             CheckCallDepth => CheckCallDepth,
             CheckFuel => CheckFuel,
         })

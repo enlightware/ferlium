@@ -1,123 +1,215 @@
 // Copyright 2026 Enlightware GmbH
 // SPDX-License-Identifier: Apache-2.0
 
-//! Place the access chain of an argument whose mode was not known where its access was built.
-//!
-//! An argument taken as a mutable place is that place: what its chain opens stays open
-//! around the access and what uses it. An argument taken by value is read where it is
-//! written: what its chain opens ends with that read, before the access.
+//! Decide how each operand is held once its mode and the members it calls are known.
+//! The scope of a frame and the lifetime of the values used by the member are distinct.
+//! In particular a quiet member may leave a frame open without retaining its arguments.
 
-use super::{self as hir, Node, NodeArena, NodeId, NodeKind, PendingArgument, assignment};
+use ustr::ustr;
+
+use super::{
+    NodeArena, NodeId, NodeKind, PendingLocalDrop,
+    borrow_checker::{BorrowContext, Path, call_arguments, do_paths_overlap, written_paths},
+};
 use crate::{
-    containers::{SVec2, b},
-    module::{LocalDeclId, LocalDecls},
+    FxHashMap, Modules,
+    compiler::error::InternalCompilationError,
+    internal_compilation_error,
+    module::{LocalDeclId, LocalDecls, PlaceHolding},
+    types::{mutability::MutType, r#type::CallResultConvention},
 };
 
-/// Places the pending arguments under `node` whose mode is known, and adds to `needs_value`
-/// the nodes whose values need their `Value` for it: a chain that ends with a read, whose
-/// value is cloned.
-pub(crate) fn place_arguments(
-    arena: &mut NodeArena,
-    node: NodeId,
-    locals: &mut LocalDecls,
-    needs_value: &mut Vec<NodeId>,
-) {
-    for child in arena[node].kind.child_node_ids() {
-        place_arguments(arena, child, locals, needs_value);
-    }
-    let NodeKind::PendingArgument(argument) = &arena[node].kind else {
-        return;
+/// A member with an observable slide can still read its inputs after yielding.
+/// A field without a concrete member is quiet only for a read.
+fn retains_inputs(kind: &NodeKind) -> bool {
+    let convention = match kind {
+        NodeKind::StaticApply(app) => app.ty.result_convention,
+        NodeKind::SubscriptApply(app) => app.ty.result_convention,
+        _ => return false,
     };
-    let argument = (**argument).clone();
-    let (chain, place, binding, body) = (
-        argument.chain,
-        argument.place,
-        argument.binding,
-        argument.body,
-    );
-    let local = &mut locals[binding];
-    if local.mut_ty.is_variable() {
-        return;
-    }
-    let kind = if local.mut_ty.is_mutable() {
-        let bound = rebuilt(arena, with_place(place, binding, body), body, place);
-        let chain = graft(arena, chain, place, bound);
-        arena[chain].kind.clone()
-    } else {
-        // What the chain opened is not open around the access.
-        let opened_for = local.driven_argument.take();
-        release(arena, &argument, locals, opened_for);
-        if chain == place && hir::node_is_place_reference(arena, place) {
-            // Nothing to end: the binding stands for the value that the place has here.
-            with_place(place, binding, body)
-        } else {
-            needs_value.push(chain);
-            let value = assignment::materialize(arena, chain);
-            let store = assignment::store_owned(arena, locals, binding, value);
-            NodeKind::Block(b(hir::Block::new(
-                b(SVec2::from_vec(vec![store, body])),
-                vec![binding],
-            )))
-        }
-    };
-    // A pending node is placed in place: its type and effects are those of what it becomes.
-    arena[node].kind = kind;
+    matches!(convention, CallResultConvention::Subscript(member) if !member.slide_is_quiet())
 }
 
-/// Binds `place` to `binding` for `body`.
-fn with_place(place: NodeId, binding: LocalDeclId, body: NodeId) -> NodeKind {
-    NodeKind::WithPlace(hir::WithPlace {
-        place,
-        binding,
-        body,
-        access: hir::PlaceAccess::Alias,
-    })
-}
-
-/// A node of `kind` that computes what `result` does, with the effects of its children.
-fn rebuilt(arena: &mut NodeArena, kind: NodeKind, result: NodeId, at: NodeId) -> NodeId {
-    let effects = kind
-        .child_node_ids()
-        .iter()
-        .flat_map(|id| arena[*id].effects.iter())
-        .collect();
-    arena.alloc(Node::new(kind, arena[result].ty, effects, arena[at].span))
-}
-
-/// Rebuilds `chain` with `body` where its place `place` was: what the chain opens is then
-/// open around `body`.
-fn graft(arena: &mut NodeArena, chain: NodeId, place: NodeId, body: NodeId) -> NodeId {
-    if chain == place {
-        return body;
-    }
-    let mut kind = arena[chain].kind.clone();
-    let tail = hir::tail_slot(&mut kind).expect("what an access chain opens is around its place");
-    *tail = graft(arena, *tail, place, body);
-    rebuilt(arena, kind, body, chain)
-}
-
-/// Unmarks the bindings that the chain of `pending` opens for `argument`: their accessors
-/// do not stay suspended around the access.
-fn release(
+pub(crate) fn settle_place_bindings(
     arena: &NodeArena,
-    pending: &PendingArgument,
+    root: NodeId,
     locals: &mut LocalDecls,
-    argument: Option<hir::DrivenArgument>,
-) {
-    let Some(argument) = argument else {
-        return;
-    };
-    for opener in pending.openers(arena) {
-        let binding = match &arena[opener].kind {
-            NodeKind::WithPlace(opener) => opener.binding,
-            NodeKind::WithYielded(opener) => opener.binding,
-            _ => unreachable!("an opener binds a place"),
-        };
-        let opened_for = &mut locals[binding].driven_argument;
-        if opened_for
-            .is_some_and(|other| other.call == argument.call && other.index == argument.index)
-        {
-            *opened_for = None;
+    modules: &Modules,
+    copied: &mut Vec<(LocalDeclId, NodeId)>,
+) -> Result<(), InternalCompilationError> {
+    PlaceBindings {
+        arena,
+        locals,
+        modules,
+        copied,
+        aliases: FxHashMap::default(),
+        reads: Vec::new(),
+    }
+    .visit(root, false)?;
+    Ok(())
+}
+
+/// What remains open when the tip of an operand is reached.
+#[derive(Default, Clone, Copy)]
+struct Open {
+    observable: bool,
+}
+
+struct PlaceBindings<'a> {
+    arena: &'a NodeArena,
+    locals: &'a mut LocalDecls,
+    modules: &'a Modules,
+    copied: &'a mut Vec<(LocalDeclId, NodeId)>,
+    // Local IDs are unique within a body. A copy has no alias and starts a new root.
+    aliases: FxHashMap<LocalDeclId, NodeId>,
+    // Scope boundaries are offsets into this stack. A member may finish using
+    // an earlier input while later operands still have live scopes above it.
+    reads: Vec<Option<LocalDeclId>>,
+}
+
+impl PlaceBindings<'_> {
+    /// A normal expression finishes its scopes here. A chain passes its open scopes
+    /// to the binding of its tip. Only the tail of a block can do so.
+    fn visit(&mut self, node: NodeId, chain: bool) -> Result<Open, InternalCompilationError> {
+        let start = self.reads.len();
+        let arena = self.arena;
+        let mut open = Open::default();
+        match &arena[node].kind {
+            NodeKind::WithYielded(with) => {
+                let call = super::result_tail(arena, with.accessor);
+                let observable = match &arena[call].kind {
+                    NodeKind::FieldAccess(_) => {
+                        self.locals[with.binding].mut_ty != MutType::constant()
+                    }
+                    kind => retains_inputs(kind),
+                };
+                self.visit(with.accessor, false)?;
+                self.consume(node);
+                self.alias(with.binding, with.accessor);
+                open = self.visit(with.body, chain)?;
+                open.observable |= observable;
+            }
+            NodeKind::WithPlace(with) => {
+                self.visit(with.place, false)?;
+                self.consume(node);
+                self.alias(with.binding, with.place);
+                open = self.visit(with.body, chain)?;
+            }
+            NodeKind::WithChain(with) => {
+                let binding = with.binding;
+                let place = with.place(arena);
+                let held = self.visit(with.chain, true)?;
+                let mode = self.locals[binding].mut_ty;
+                if mode.is_variable() {
+                    return Err(internal_compilation_error!(Unsupported {
+                        span: arena[place].span,
+                        reason: "unresolved operand mode after type inference".into(),
+                    }));
+                }
+                self.alias(binding, place);
+                if mode == MutType::constant() {
+                    // A value is observed at its tip. An observable release must
+                    // happen now, before the next operand. Quiet frames may stay.
+                    self.reads.truncate(start);
+                    if held.observable {
+                        self.copy(binding);
+                    } else {
+                        self.reads.push(Some(binding));
+                    }
+                }
+                open = self.visit(with.body, chain)?;
+                if mode.is_mutable() {
+                    open.observable |= held.observable;
+                }
+            }
+            NodeKind::Block(block) if chain => {
+                if let Some((tail, prefix)) = block.body.split_last() {
+                    for &child in prefix {
+                        self.visit(child, false)?;
+                    }
+                    open = self.visit(*tail, true)?;
+                }
+            }
+            kind => {
+                for child in kind.child_node_ids() {
+                    self.visit(child, false)?;
+                }
+                self.consume(node);
+            }
         }
+        if !chain {
+            self.reads.truncate(start);
+        }
+        Ok(open)
+    }
+
+    fn alias(&mut self, binding: LocalDeclId, source: NodeId) {
+        self.locals[binding].holding = PlaceHolding::InPlace;
+        self.aliases.insert(binding, source);
+    }
+
+    fn finish_read(&mut self, node: NodeId) {
+        if let NodeKind::LoadLocal(load) = &self.arena[node].kind
+            && let Some(slot) = self
+                .reads
+                .iter_mut()
+                .rev()
+                .find(|slot| **slot == Some(load.id))
+        {
+            *slot = None;
+        }
+    }
+
+    /// At each write, outstanding value operands that it could change must have
+    /// been copied at their observation. Recording this on the binding preserves
+    /// the original position, including bounds checks and effects.
+    fn consume(&mut self, node: NodeId) {
+        let arena = self.arena;
+        if self.reads.is_empty() {
+            return;
+        }
+        let context = BorrowContext::new(self.modules, &self.aliases);
+        let writes = written_paths(arena, node, &context);
+        let mut copies = Vec::new();
+        if !writes.is_empty() {
+            for slot in &mut self.reads {
+                if let Some(binding) = *slot
+                    && let Some(path) = Path::try_from_node(arena, self.aliases[&binding], &context)
+                    && writes
+                        .iter()
+                        .any(|written| do_paths_overlap(written, &path))
+                {
+                    *slot = None;
+                    copies.push(binding);
+                }
+            }
+        }
+        for binding in copies {
+            self.copy(binding);
+        }
+        // A call uses the values through its writes. After it returns or yields
+        // quietly, any storage still needed is reached through the result path.
+        let kind = &arena[node].kind;
+        if !retains_inputs(kind)
+            && let Some(arguments) = call_arguments(kind)
+        {
+            for argument in arguments {
+                self.finish_read(argument.value);
+            }
+            match kind {
+                NodeKind::SubscriptApply(app) => self.finish_read(app.subscript),
+                NodeKind::FunctionApply(app) => self.finish_read(app.function),
+                _ => {}
+            }
+        }
+    }
+
+    fn copy(&mut self, binding: LocalDeclId) {
+        let source = self.aliases.remove(&binding).expect("a copy has a source");
+        let local = &mut self.locals[binding];
+        local.holding = PlaceHolding::Copied;
+        local.name.0 = ustr("$snapshot");
+        local.set_owned_storage(PendingLocalDrop::Unknown);
+        self.copied.push((binding, source));
     }
 }

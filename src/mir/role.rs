@@ -181,7 +181,7 @@ impl ValueRole {
                 | Self::BorrowedCallable(_)
                 | Self::Place(_)
                 | Self::Materialized(MirType::Pointer(_))
-        )
+        ) || matches!(self, Self::OpenProjection { yielded, .. } if yielded.is_function())
     }
 
     /// Whether this value can be used where a place is expected.

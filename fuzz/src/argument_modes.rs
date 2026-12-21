@@ -9,10 +9,13 @@
 //! its modes are then known at once, late, or from a type. All that are accepted must behave alike on
 //! every backend, and all but the last, whose type says less than a body, be accepted alike.
 //!
+//! Mixed subscript values can select an element or yield a local. A later argument replaces
+//! either the selected array or a different array.
+//!
 //! Two shapes are left out, as they are open bugs: a subscript that takes its receiver as `&mut`
 //! after another member in a chain, and an argument that leaves the function.
 
-use crate::effect_oracle::{Report, check_source};
+use crate::effect_oracle::{Outcome, Report, check_source};
 use arbitrary::{Result, Unstructured};
 use std::{collections::BTreeSet, fmt::Write};
 
@@ -36,6 +39,13 @@ fn both(a: int, b: &mut int) -> int { b += 5; a }
 fn htob(a: &mut int, b: int) -> int { a += 5; b }
 fn two(a: &mut int, b: &mut int) -> int { a += 1; b += 2; a + b }
 fn mix(h: int, n: int) -> int { mod(h * 31 + n, 1000003) }
+"#;
+
+const ARRAY_MEMBERS: &str = r#"subscript at(v: &mut [int], i: int) -> int { ref mut { v[i] } }
+subscript local(v: &mut [int], i: int) -> int {
+    ref { let n = v[i]; yield n }
+    mut { let mut n = v[i]; yield n }
+}
 "#;
 
 /// How a parameter is passed.
@@ -115,6 +125,8 @@ pub const HOLDINGS: [Holding; 4] = [
 pub struct ArgumentModesProgram {
     statements: Vec<String>,
     used: BTreeSet<&'static str>,
+    /// Mixed cases have a known answer even if all four holdings agree on a mistake.
+    expect_overlap: Option<bool>,
 }
 
 struct Generator<'a, 'b> {
@@ -197,6 +209,15 @@ impl Generator<'_, '_> {
 
 impl ArgumentModesProgram {
     pub fn generate(u: &mut Unstructured) -> Result<Self> {
+        if u.ratio(1, 8)? {
+            Self::generate_mixed(u)
+        } else {
+            Self::generate_original(u)
+        }
+    }
+
+    /// Keep the original census stream reproducible for comparisons across revisions.
+    pub fn generate_original(u: &mut Unstructured) -> Result<Self> {
         let count = u.int_in_range(1..=3)?;
         let mut generator = Generator {
             u,
@@ -209,6 +230,30 @@ impl ArgumentModesProgram {
         Ok(Self {
             statements,
             used: generator.used,
+            expect_overlap: None,
+        })
+    }
+
+    pub fn generate_mixed(u: &mut Unstructured) -> Result<Self> {
+        let (first, second) = *u.choose(&[("at", "local"), ("local", "at")])?;
+        let switch = u.arbitrary::<bool>()?;
+        let receiver = *u.choose(&["values", "xs"])?;
+        let index = *u.choose(&["0", "1", "i"])?;
+        let replacement = *u.choose(&["[]", "[9]", "[9, 8]"])?;
+        let consumer = *u.choose(&["pair", "htob"])?;
+        // The binding must support both members, even if the assignment never runs.
+        // The addressor can still select an element through the yielded interface.
+        Ok(Self {
+            used: BTreeSet::from([first, second, consumer]),
+            statements: vec![
+                "let mut values = [3, 6];".into(),
+                format!("let mut member = @{first}; if {switch} {{ member = @{second} }};"),
+                format!(
+                    "h = @{consumer}({receiver}->[member]({index}), {{ values = {replacement}; 2 }});"
+                ),
+                "h = mix(h, len(values));".into(),
+            ],
+            expect_overlap: Some(receiver == "values" && consumer == "htob"),
         })
     }
 
@@ -249,8 +294,13 @@ impl ArgumentModesProgram {
         ] {
             writeln!(body, "\th = mix(h, {state});").unwrap();
         }
+        let members = if self.expect_overlap.is_some() {
+            ARRAY_MEMBERS
+        } else {
+            ""
+        };
         format!(
-            "{PRELUDE}fn run({}) -> int {{\n{body}\th\n}}\nrun({})\n",
+            "{PRELUDE}{members}fn run({}) -> int {{\n{body}\th\n}}\nrun({})\n",
             parameters.join(", "),
             arguments.join(", ")
         )
@@ -259,6 +309,9 @@ impl ArgumentModesProgram {
 
 /// The type of a function or subscript of the prelude.
 fn callable_type(name: &str) -> String {
+    if matches!(name, "at" | "local") {
+        return "subscript(&mut [int], int) -> int ref ! fallible mut ! fallible".into();
+    }
     let render = |params: &[Passing]| {
         let params: Vec<_> = params
             .iter()
@@ -286,11 +339,27 @@ fn callable_type(name: &str) -> String {
 /// Compiles and runs `program` with each holding; panics on a finding. Gives the report of the
 /// program that uses names.
 pub fn check_argument_modes(program: &ArgumentModesProgram) -> Report {
+    let check = |source: &str| {
+        let report = check_source(source);
+        if let Some(overlap) = program.expect_overlap {
+            let expected = match &report {
+                Report::Rejected { category, .. } => {
+                    overlap && category == "ExclusiveAccessOverlap"
+                }
+                Report::Ran { outcome, .. } => !overlap && matches!(outcome, Outcome::Value { .. }),
+            };
+            assert!(
+                expected,
+                "expected overlap = {overlap}, got {report:?}:\n{source}"
+            );
+        }
+        report
+    };
     let base_source = program.render(Holding::Name);
-    let base = check_source(&base_source);
+    let base = check(&base_source);
     for holding in &HOLDINGS[1..] {
         let source = program.render(*holding);
-        match (&base, &check_source(&source)) {
+        match (&base, &check(&source)) {
             (
                 Report::Ran {
                     outcome: expected, ..

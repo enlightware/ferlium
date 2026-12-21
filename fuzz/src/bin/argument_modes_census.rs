@@ -5,7 +5,8 @@
 //! run or are rejected, by error, with crashes recorded instead of stopping.
 //!
 //! Usage: `cargo run --release --manifest-path fuzz/Cargo.toml --bin argument_modes_census --
-//! [count] [seed]`
+//! [count] [seed] [--mixed]`. By default, reproduce the original census. Use `--mixed`
+//! for the separate stream of array replacement cases.
 
 use arbitrary::Unstructured;
 use ferlium_fuzz::{
@@ -21,6 +22,11 @@ fn main() {
     let mut state: u64 = args
         .next()
         .map_or(0x9e37_79b9_7f4a_7c15, |n| n.parse().expect("a seed"));
+    let generate = match args.next().as_deref() {
+        None => ArgumentModesProgram::generate_original,
+        Some("--mixed") => ArgumentModesProgram::generate_mixed,
+        Some(arg) => panic!("unknown option {arg}"),
+    };
     let (mut ran, mut crashes) = (0, 0);
     let mut rejected: BTreeMap<String, usize> = BTreeMap::new();
     for _ in 0..count {
@@ -33,7 +39,7 @@ fn main() {
                 (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
             })
             .collect();
-        let Ok(program) = ArgumentModesProgram::generate(&mut Unstructured::new(&data)) else {
+        let Ok(program) = generate(&mut Unstructured::new(&data)) else {
             continue;
         };
         match panic::catch_unwind(AssertUnwindSafe(|| check_argument_modes(&program))) {
