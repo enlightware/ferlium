@@ -436,13 +436,8 @@ impl TypeInference {
                 pattern_ty,
                 env.all_locals,
             );
-            self.set_local_owned_storage_from_value(
-                env,
-                l_match_condition,
-                condition_node_id,
-                pattern_ty,
-                match_span,
-            );
+            env.all_locals[l_match_condition].storage =
+                self.immutable_binding_storage(env, condition_node_id, pattern_ty, match_span);
             // It holds the condition's value under the view of its cases.
             env.all_locals[l_match_condition].viewed_value = Some(condition_node_id);
             let store_variant_node_id = env.ir_arena.alloc(N::new(
@@ -453,7 +448,7 @@ impl TypeInference {
             ));
             env.cur_locals.push(l_match_condition);
 
-            // Match the materialized variant directly. `VariantTag` alternatives are symbolic
+            // Match the bound variant directly. `VariantTag` alternatives are symbolic
             // pattern metadata; MIR lowering introduces its opaque semantic tag value at the
             // storage/CFG boundary.
 
@@ -561,13 +556,13 @@ impl TypeInference {
                                     no_effects(),
                                     sp(*expr),
                                 ));
-                                self.set_local_owned_storage_from_value(
-                                    env,
-                                    l_bindings[i],
-                                    project_inner_id,
-                                    inner_ty,
-                                    sp(*expr),
-                                );
+                                env.all_locals[l_bindings[i]].storage = self
+                                    .immutable_binding_storage(
+                                        env,
+                                        project_inner_id,
+                                        inner_ty,
+                                        sp(*expr),
+                                    );
                                 let store_projected_inner_id = env.ir_arena.alloc(N::new(
                                     K::StoreLocal(StoreLocal {
                                         value: project_inner_id,
@@ -589,7 +584,7 @@ impl TypeInference {
                             node_id = env.ir_arena.alloc(N::new(
                                 K::Block(b(hir::Block::new(
                                     b(SVec2::from_vec(project_node_ids)),
-                                    Vec::new(),
+                                    l_bindings,
                                 ))),
                                 return_ty,
                                 proj_effects,
@@ -680,8 +675,7 @@ impl TypeInference {
             let store_eff = &env.ir_arena[store_variant_node_id].effects;
             let case_node_eff = &env.ir_arena[case_node_id].effects;
             let effects = self.make_dependent_effect([store_eff, case_node_eff]);
-            // The materialized scrutinee is an owned local; drop it when the block exits or a
-            // resource-owning scrutinee leaks (a `Skip`-drop one resolves to no drop).
+            // A scrutinee that owns its storage lives through the selected arm.
             let node = K::Block(b(hir::Block::new(
                 b(SVec2::from_vec(vec![store_variant_node_id, case_node_id])),
                 vec![l_match_condition],

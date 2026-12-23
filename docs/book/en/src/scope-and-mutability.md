@@ -52,20 +52,7 @@ a
 ### Assignment order
 
 For both `=` and compound assignments such as `+=`, Ferlium evaluates the right-hand side first.
-It then evaluates the destination, including each index, once.
-
-```ferlium
-let mut values = [1, 2];
-let mut index = 0;
-values[index] = { index = 1; 9 };
-values // [1, 9]
-```
-
-The right-hand side sets `index` to `1` before the destination uses it.
-It can even replace the array before Ferlium checks the index.
-If the right-hand side fails or returns early, Ferlium skips the destination entirely.
-
-Compound assignment reads the destination's value **after** the right-hand side:
+It then evaluates the left-hand side once.
 
 ```ferlium
 let mut value = 1;
@@ -73,8 +60,8 @@ value += { value = 5; 2 };
 value // 7
 ```
 
-You can write `values[i] += values[j]`. However, replacing `+=` with an expanded assignment
-can change the result if the right-hand side also changes the value being updated.
+The block sets `value` to `5` and produces `2`.
+Only then does `+=` read `value`, so it adds `2` to `5`.
 
 ## Scope
 
@@ -182,23 +169,18 @@ add_n(5, 3)
 
 ## Mutable value semantics
 
-Think of a binding as a named cell that holds a value. With `let`, the cell is read-only. With `let mut`, the cell is writable. Reassigning a mutable binding replaces the value stored in that cell.
-
-In Ferlium, values are not implicitly shared between bindings. Reassigning a mutable binding replaces the value stored in that binding, and updates to compound values (such as tuples or arrays) affect only that binding unless the value was explicitly passed in a mutable way. This model avoids hidden aliasing: two separate bindings do not unexpectedly refer to the same mutable storage.
-
-Compound values can be updated through a mutable binding:
+When you bind a value to a second name, changing one binding leaves the other unchanged.
+This holds even when you update just one part of a value.
 
 ```ferlium
 let mut p = (1, 2);
+let original = p;
 p.0 = 3;
-
-let mut xs = [1, 2];
-xs[0] = 3;
-
-(p, xs)
+(original, p) // ((1, 2), (3, 2))
 ```
 
-If the binding is not mutable, these updates are rejected at compile time.
+You can update `p.0` because `p` is mutable.
+Trying to update `original.0` is a compile-time error.
 
 ## Destructuring bindings
 

@@ -22,8 +22,8 @@ Elaboration, which introduces this cleanup, keeps it after the consumer: what us
 Addressor-place call nodes are place-like nodes.
 Native addressors are registered as subscript members when they model projection, and source subscript members without `yield` infer `SubscriptMemberConvention::AddressorPlace` from their body shape.
 After HIR construction the selected call metadata is the source of truth: consumers handle any call node with `AddressorPlace` like a place when a place is required, or materialize it with `CloneValue` when an owned value is required.
-The returned place is an expression-local capability, not a storable reference value.
-HIR must not store a raw place in a local, aggregate, closure capture, or normal value return.
+A non-owning local may name the place while its storage lives.
+Aggregates, closure captures and normal value returns require owned values.
 
 ### Subscripts and Projection Evidence
 
@@ -47,9 +47,13 @@ Subscript members split by body shape.
 A member that contains `yield` uses `SubscriptMemberConvention::YieldedOnce`, or `YieldedQuietly` if nothing follows its `yield` but leaving its scopes; selected HIR calls carry the same convention, as `CallResultConvention::YIELDED_ONCE` or `YIELDED_QUIETLY`.
 Both are driven alike; what differs is that a quiet slide cannot fail and cannot be told apart from an earlier one.
 A member that serves reads, `ref` or `ref mut`, must yield quietly: reading a place has no "after", so only a `mut` member may act after its `yield`.
-The yielded place is valid only while the accessor frame is suspended, so HIR must consume the call through `WithYielded { accessor, binding, body }`.
+
+A `ref` member yields a value. If the yielded binding names storage outside the member, the binding takes a snapshot at initialization.
+A `mut` or shared `ref mut` body must yield a writable place.
+
+The yielded place is valid only while the accessor frame is suspended.
 `WithYielded` runs the accessor to its single `Yield(place)`, binds that place to an internal non-owning `binding`, evaluates `body`, then resumes the accessor epilogue.
-The binding is not source-visible storage and must not be captured, returned, or stored as a value.
+For an immutable local, `StoreLocal` can instead hold a quiet accessor until [block cleanup](#drops-and-cleanup).
 A member that acts after yielding retains exclusive access to its mutable arguments until it finishes.
 A quiet member releases those borrows at `yield`, but its frame stays alive.
 If the result selects part of the receiver, the caller must still keep that selection valid.
@@ -77,7 +81,7 @@ Calls and subscript chains prepare their operands in source order.
 In `x->[a](i)->[b](j)`, HIR prepares `x`, `a`, `i`, `b`, and `j` before opening `a` and then `b`.
 Each step reads its receiver when it opens.
 Even if `b` takes its receiver by value, `a` stays open through `b`.
-Writing `let y = x->[a](i)` ends the first chain before `y->[b](j)` begins.
+Writing `let y = x->[a](i)` finishes any writeback from the first chain before `y->[b](j)` begins.
 
 `WithChain` binds the place at the end of a chain to a local for its consumer.
 If the root is a temporary, its scope encloses the chain.
@@ -93,12 +97,18 @@ Once inference knows the argument modes and field projections, it records `Place
 
 ### Local Storage
 
+An immutable `let` can name its initializer's place directly.
+If a write could change the value before its last use, the binding takes a snapshot at initialization.
+The same rule applies to the scrutinee and payloads of a `match`.
+
+An alias follows its source for overlap checks. A snapshot starts a new root.
+
 `LocalDecl` is the ownership metadata for a local:
 
 | Field | MIR-facing meaning |
 |-------|--------------------|
 | `slot` | Frame slot offset within the local value frame. Extra dictionary/evidence parameters use a separate index space. |
-| `storage` | Whether this local is a non-owning alias, owns storage with lexical cleanup, or is temporarily deferred until final mutability facts are known. |
+| `storage` | `NonOwning` names storage, `Owned` holds a value, and `Accessor` holds a quiet projection. Inference resolves `Deferred` before elaboration. |
 | `clone` | If present, `StoreLocal` initializes the local by either a trivial copy or the returned result of `Value::clone(source)`. |
 | `assignment_mode` | Reserved local metadata for distinguishing overwrites from initialization; current source locals use `Overwrite`. |
 
@@ -130,23 +140,24 @@ They use the generic `Value` dictionary path.
 Current lowering applies these rules in the main ownership-sensitive contexts:
 
 - `let mut` initialized from a place owns a snapshot, using either trivial-copy mode or `Value::clone` mode.
-- A `let` initialized from a mutable place owns a snapshot.
-- A `let` initialized from a place whose mutability is not yet resolved records deferred local storage; after inference it resolves to either an owned snapshot or a non-owning alias.
-- A `let` initialized from a known immutable place may be non-owning.
+- An immutable `let` follows the by-value rule above. A use that needs ownership takes the value at that use.
 - Closure captures are materialized as owned values before `BuildClosure`.
   Inside the lambda, a capture is a read-only environment slot; the body names a capture of a mutable variable through a local initialized from that slot on entry, which owns a copy only if the body mutates it and otherwise aliases the slot.
 - Function returns use `TakeLocalValue` when returning a local out of the current scope.
 - Function calls use the explicit argument passing rules described below.
 - Assignment targets may consume projections and addressor-place calls directly as places, subject to the usual mutability checks.
 - Projections and addressor-place calls of non-place bases use explicit owned temporaries when consumed as places; if an owned result is needed, that place is then wrapped in `CloneValue`.
-- Subscript reads, assignments, and compound assignments use one projection driver: `WithYielded` for scoped members and `WithPlace` for addressor members.
+- An assignment opens its destination once with `WithYielded` or `WithPlace`.
   Compound assignment reads and writes the internal binding inside that single projection instead of duplicating the accessor.
 
 ## Drops and Cleanup
 
 Lexical cleanup is represented by `Block.cleanup`, a list of locals in declaration order.
 When a block is exited, cleanup runs in reverse order.
-After local storage resolution, cleanup is a no-op for non-owning locals.
+An immutable binding can keep a temporary or a quiet accessor alive after its last use.
+Elaboration puts the initializer's hidden locals at the binding's position in the cleanup list.
+An `Accessor` local resumes its member only if the call reached its yield.
+An ordinary alias needs no cleanup.
 For owned locals it applies the resolved `LocalDrop`: `Skip` reclaims only storage, while static and dictionary modes call `Value::drop` before discarding storage.
 Once a semantic-drop action starts, the target lifetime has ended even if a sandbox violation stops execution before or during the drop body; the target is invalidated and must not be observed or retried.
 
@@ -185,7 +196,7 @@ Direct scalar transport does not give the callee a semantic cleanup obligation.
 
 Blocks evaluate every node in `Block.body` in order.
 Only the tail node is the block's value, but non-tail nodes are still semantic evaluation steps and must not be skipped by HIR consumers.
-Inside a yielded-once accessor body, `Yield(place)` has type `never` because it suspends the accessor until the caller-side `WithYielded` driver resumes the epilogue.
+Inside a yielded-once accessor body, `Yield(place)` has type `never` because it suspends the accessor until the caller resumes the epilogue.
 HIR construction enforces a single reachable, block-structured yield for such bodies; consumers may rely on that invariant.
 
 HIR generation makes discard cleanup explicit for non-tail values that need semantic `Value::drop`.

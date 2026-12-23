@@ -11,7 +11,7 @@ use ferlium::{
         self, ENodeArena, ENodeId, NodeKind, function::ArgConvention, value::VariantPayloadStorage,
     },
     module::{
-        LocalDeclId, LocalStorage, ResolvedLocalClone, ResolvedLocalDrop,
+        LocalDeclId, LocalStorage, Module, ResolvedLocalClone, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, ShowModuleWithOptions,
     },
 };
@@ -1874,6 +1874,7 @@ fn mutable_concrete_trivial_copy_place_lowers_to_snapshot_copy() {
     let source = r#"
         fn snapshot(slot: &mut int) -> int {
             let copy = slot;
+            slot = 9;
             copy
         }
 
@@ -3126,6 +3127,26 @@ fn structural_record_trivial_copy_uses_representation_clone_and_skips_drop() {
     assert_val_eq!(run_session.run(source), tuple!(int(1), int(3)));
 }
 
+/// The immutable local names its source. Its return makes the owned copy.
+fn returned_clone(module: &Module, name: &str) -> ResolvedLocalClone {
+    let function = module.get_function(ustr(name)).unwrap();
+    let mut node = function.get_code_entry().unwrap();
+    loop {
+        match &module.hir_arena[node].kind {
+            NodeKind::Block(block) => node = *block.body.last().unwrap(),
+            NodeKind::Return(value) => node = *value,
+            NodeKind::TakeLocalValue(take) => {
+                assert_eq!(function.locals[take.id].name.0, ustr("copy"));
+                let ResolvedTakeLocalValueMode::CloneBorrowed(clone) = take.mode else {
+                    panic!("expected a borrowed return from {name}");
+                };
+                return clone;
+            }
+            other => panic!("unexpected return from {name}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn tuple_with_string_is_not_trivial_copy() {
@@ -3140,15 +3161,9 @@ fn tuple_with_string_is_not_trivial_copy() {
         snapshot(value)
         "#,
     );
-    let snapshot = module.get_function(ustr("snapshot")).unwrap();
-    let copy = snapshot
-        .locals
-        .iter()
-        .find(|local| local.name.0 == ustr("copy"))
-        .unwrap();
     assert!(matches!(
-        copy.clone,
-        Some(ResolvedLocalClone::Static(_) | ResolvedLocalClone::Dictionary(_))
+        returned_clone(module, "snapshot"),
+        ResolvedLocalClone::Static(_) | ResolvedLocalClone::Dictionary(_)
     ));
 }
 
@@ -3166,15 +3181,9 @@ fn array_is_not_trivial_copy_even_when_its_elements_are() {
         snapshot(value)
         "#,
     );
-    let snapshot = module.get_function(ustr("snapshot")).unwrap();
-    let copy = snapshot
-        .locals
-        .iter()
-        .find(|local| local.name.0 == ustr("copy"))
-        .unwrap();
     assert!(matches!(
-        copy.clone,
-        Some(ResolvedLocalClone::Static(_) | ResolvedLocalClone::Dictionary(_))
+        returned_clone(module, "snapshot"),
+        ResolvedLocalClone::Static(_) | ResolvedLocalClone::Dictionary(_)
     ));
 }
 
@@ -3252,16 +3261,9 @@ fn inline_variants_are_trivial_copy_but_recursive_named_types_are_not() {
             ..
         })
     )));
-    let list_copy = module
-        .get_function(ustr("snapshot_list"))
-        .unwrap()
-        .locals
-        .iter()
-        .find(|local| local.name.0 == ustr("copy"))
-        .unwrap();
     assert!(matches!(
-        list_copy.clone,
-        Some(ResolvedLocalClone::Dictionary(_))
+        returned_clone(module, "snapshot_list"),
+        ResolvedLocalClone::Dictionary(_)
     ));
     assert_eq!(
         module
@@ -3690,15 +3692,9 @@ fn custom_value_impl_remains_non_trivial_copy_across_modules() {
         )
         .unwrap();
     let module = session.session().expect_fresh_module(user.module_id);
-    let snapshot = module.get_function(ustr("snapshot")).unwrap();
-    let copy = snapshot
-        .locals
-        .iter()
-        .find(|local| local.name.0 == ustr("copy"))
-        .unwrap();
     assert!(matches!(
-        copy.clone,
-        Some(ResolvedLocalClone::Dictionary(_))
+        returned_clone(module, "snapshot"),
+        ResolvedLocalClone::Dictionary(_)
     ));
     assert!(!module.hir_arena.iter().any(|(_, node)| matches!(
         node.kind,

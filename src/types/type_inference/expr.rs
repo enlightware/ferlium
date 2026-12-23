@@ -48,10 +48,10 @@ use crate::{
     internal_compilation_error,
     module::{
         DeferredLocalStorage, FunctionId, LocalAssignmentMode, LocalDecl, LocalDeclId, LocalDecls,
-        LocalFunctionId, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody, PendingLocalClone,
-        PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode, ProjectionIndex,
-        ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId, SubscriptMemberKind,
-        TraitId, TypeDefLookupResult,
+        LocalFunctionId, LocalStorage, ModuleEnv, ModuleFunctionSpans, PendingFunctionBody,
+        PendingLocalClone, PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode,
+        ProjectionIndex, ProjectionKey, ResolvedLocalDrop, SubscriptDefinition, SubscriptId,
+        SubscriptMemberKind, TraitId, TypeDefLookupResult,
         id::{Id, IdVec},
     },
     parser::location::Location,
@@ -93,10 +93,21 @@ fn repr_trait_id(env: &TypingEnv<'_>) -> TraitId {
     env.module_env.expect_std_trait_id(REPR_TRAIT_NAME)
 }
 
-enum IdentifierUse {
-    Value,
+enum ExprUse {
+    Access(MutType),
+    Initializer { mutable: bool },
     Call(usize),
-    AssignmentTarget { needs_mut: bool },
+    AssignmentTarget { needs_mut: bool, access: MutType },
+}
+
+impl ExprUse {
+    /// The access the consumer requests, independent of what the source permits.
+    fn access(&self) -> MutType {
+        match self {
+            Self::Access(mode) | Self::AssignmentTarget { access: mode, .. } => *mode,
+            Self::Initializer { .. } | Self::Call(_) => MutType::constant(),
+        }
+    }
 }
 
 /// Only unresolved names used as values can introduce structural variants.
@@ -104,7 +115,7 @@ fn implicit_variant_tag(
     env: &mut TypingEnv,
     path: &ast::Path,
     path_span: Location,
-    usage: IdentifierUse,
+    usage: ExprUse,
 ) -> Result<Ustr, InternalCompilationError> {
     let &[(name, span)] = path.segments.as_slice() else {
         return Err(internal_compilation_error!(InvalidVariantConstructor {
@@ -112,7 +123,7 @@ fn implicit_variant_tag(
         }));
     };
     reject_reserved_name(name, span)?;
-    if let IdentifierUse::AssignmentTarget { needs_mut } = usage {
+    if let ExprUse::AssignmentTarget { needs_mut, .. } = usage {
         return Err(internal_compilation_error!(UndeclaredAssignment {
             name,
             span,
@@ -120,9 +131,7 @@ fn implicit_variant_tag(
         }));
     }
     let suggestion = match usage {
-        IdentifierUse::Call(arity)
-            if name.starts_with(char::is_lowercase) && !span.is_synthesized() =>
-        {
+        ExprUse::Call(arity) if name.starts_with(char::is_lowercase) && !span.is_synthesized() => {
             spelling::suggest_callable(env, name, arity)
         }
         _ => None,
@@ -1398,13 +1407,7 @@ impl TypeInference {
             no_effects(),
             span,
         ));
-        let copy = &mut locals[copy];
-        let binding_mut_ty = copy.mut_ty;
-        copy.set_deferred_storage(DeferredLocalStorage {
-            initializer,
-            initializer_mut_ty: MutType::constant(),
-            binding_mut_ty,
-        });
+        locals[copy].set_deferred_storage(DeferredLocalStorage::Capture);
         initializer
     }
 
@@ -1522,14 +1525,14 @@ impl TypeInference {
         env: &mut TypingEnv,
         expr_id: DExprId,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        self.infer_expr_for_use(env, expr_id, IdentifierUse::Value)
+        self.infer_expr_for_use(env, expr_id, ExprUse::Access(MutType::constant()))
     }
 
     fn infer_expr_for_use(
         &mut self,
         env: &mut TypingEnv,
         expr_id: DExprId,
-        usage: IdentifierUse,
+        usage: ExprUse,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         use ExprKind::*;
         use hir::{Node as N, NodeKind as K};
@@ -1540,6 +1543,11 @@ impl TypeInference {
         }
         let sp = |id: DExprId| env.ast_arena[id].span;
         if Self::is_access_chain_expr(&expr.kind) {
+            if matches!(usage, ExprUse::Initializer { mutable: false }) {
+                let (chain, _) =
+                    self.infer_chain_operand(env, expr_id, MutType::constant(), expr_span)?;
+                return Ok((chain, MutType::constant()));
+            }
             let plan = self.access_chain_for_expr(env, expr_id);
             return self.infer_access_chain_read(env, plan, expr_span);
         }
@@ -1755,58 +1763,10 @@ impl TypeInference {
             Let(data) => {
                 let name = data.pattern.kind.name;
                 let mut_val = data.pattern.kind.mut_val;
-                let (node_id, initializer_mut_ty) = self.infer_expr(env, data.expr)?;
+                let mutable = mut_val.is_mutable();
+                let (node_id, _) =
+                    self.infer_expr_for_use(env, data.expr, ExprUse::Initializer { mutable })?;
                 let node_ty = env.ir_arena[node_id].ty;
-                let initializer_is_scoped_place_value =
-                    Self::node_is_scoped_place_value(env.ir_arena, node_id);
-                let initializer_is_borrow = node_is_place_reference(env.ir_arena, node_id)
-                    || initializer_is_scoped_place_value;
-                let initializer_place_needs_temp = initializer_is_scoped_place_value
-                    || place_resolution_may_create_temp(env.ir_arena, node_id);
-                let initializer_depends_on_addressor_place =
-                    place_evaluation_depends_on_addressor_place(env.ir_arena, node_id);
-                let initializer_depends_on_projection_place =
-                    place_evaluation_depends_on_projection_place(env.ir_arena, node_id);
-                let initializer_is_known_immutable = matches!(
-                    initializer_mut_ty,
-                    MutType::Resolved(mut_ty) if !mut_ty.is_mutable()
-                );
-                let initializer_is_known_mutable = matches!(
-                    initializer_mut_ty,
-                    MutType::Resolved(mut_ty) if mut_ty.is_mutable()
-                );
-                let initializer_is_known_trivial_copy =
-                    self.type_has_concrete_trivial_copy_impl(env, node_ty);
-                let defer_storage = node_ty != Type::never()
-                    && initializer_is_borrow
-                    && !initializer_place_needs_temp
-                    && !mut_val.is_mutable()
-                    && !initializer_is_known_immutable
-                    && !initializer_is_known_mutable
-                    && !initializer_depends_on_projection_place
-                    && !initializer_is_known_trivial_copy;
-                let needs_owned_snapshot = initializer_place_needs_temp
-                    || mut_val.is_mutable()
-                    || initializer_is_known_mutable
-                    || initializer_is_known_trivial_copy
-                    || initializer_depends_on_projection_place
-                    || initializer_depends_on_addressor_place;
-                let needs_clone = needs_owned_snapshot
-                    && node_ty != Type::never()
-                    && initializer_is_borrow
-                    && !initializer_is_known_trivial_copy;
-                if needs_clone && !node_ty.is_function() {
-                    self.add_pub_constraint(PubTypeConstraint::new_have_trait(
-                        value_trait_id(env),
-                        vec![node_ty],
-                        vec![],
-                        vec![],
-                        expr_span,
-                    ));
-                }
-                let owns_storage = node_ty != Type::never()
-                    && !defer_storage
-                    && (needs_clone || !initializer_is_borrow || initializer_is_known_trivial_copy);
                 // A mutable local keeps the shape of its initializer, and each callable in it
                 // has the least type that fits everything written there.
                 let local_ty = if !mut_val.is_mutable() || data.ty_ascription.is_some() {
@@ -1825,35 +1785,18 @@ impl TypeInference {
                     data.ty_ascription,
                     expr_span,
                 );
-                if owns_storage {
+                let mut value_id = node_id;
+                if !mutable {
+                    local.storage =
+                        self.immutable_binding_storage(env, node_id, node_ty, expr_span);
+                } else if node_ty != Type::never() {
+                    if node_may_be_place_reference(env.ir_arena, node_id) {
+                        value_id = self.materialize_owned_value(env, node_id, expr_span);
+                    }
                     local.set_owned_storage(self.unresolved_or_skipped_drop_for_value(
-                        env,
-                        node_id,
-                        node_ty,
-                        mut_val.is_mutable(),
-                        expr_span,
+                        env, value_id, node_ty, true, expr_span,
                     ));
                 }
-                if defer_storage {
-                    local.set_deferred_storage(DeferredLocalStorage {
-                        initializer: node_id,
-                        initializer_mut_ty,
-                        binding_mut_ty: MutType::resolved(mut_val),
-                    });
-                }
-                if needs_clone && !initializer_place_needs_temp {
-                    local.clone = Some(PendingLocalClone::Unknown);
-                }
-                let store_clones_stable_place = needs_clone && !initializer_place_needs_temp;
-                let value_id = if node_ty != Type::never()
-                    && initializer_is_borrow
-                    && needs_owned_snapshot
-                    && !store_clones_stable_place
-                {
-                    self.materialize_owned_value(env, node_id, expr_span)
-                } else {
-                    node_id
-                };
                 let node_effects = env.ir_arena[value_id].effects.clone();
                 let id = env.push_local(local);
                 let node = K::StoreLocal(StoreLocal {
@@ -1868,7 +1811,7 @@ impl TypeInference {
                 (node, ty, MutType::constant(), node_effects)
             }
             PatternConstraint(data) => {
-                let (node_id, mut_type) = self.infer_expr(env, data.expr)?;
+                let (node_id, mut_type) = self.infer_expr_for_use(env, data.expr, usage)?;
                 // Destructuring never starts if evaluating its operand diverges.
                 if env.ir_arena[node_id].ty == Type::never() {
                     return Ok((node_id, mut_type));
@@ -2306,7 +2249,7 @@ impl TypeInference {
                         env,
                         &data.path,
                         data.path.segments[0].1,
-                        IdentifierUse::Value,
+                        ExprUse::Access(MutType::constant()),
                     )?;
                     // If it is not a known type def, assume it to be a variant constructor.
                     let (record_node, record_ty, effects) = self.infer_record(env, &fields)?;
@@ -2409,7 +2352,8 @@ impl TypeInference {
                     );
                 }
 
-                let (inner_node_id, inner_mut_ty) = self.infer_expr(env, *expr)?;
+                let (inner_node_id, inner_mut_ty) =
+                    self.infer_expr_for_use(env, *expr, ExprUse::Access(usage.access()))?;
                 return Ok((
                     self.effects_unsafe_node(env, inner_node_id, expr_span),
                     inner_mut_ty,
@@ -2560,12 +2504,16 @@ impl TypeInference {
                 )?
             }
             TypeAscription(data) => {
-                let (node_id, mut_type) = self.infer_expr(env, data.expr)?;
+                // A read may widen the value's type, even from a mutable local.
+                // A write must preserve the storage type. An unresolved argument
+                // mode defers the reverse check just as it does at the call.
+                let access = usage.access();
+                let (node_id, mut_type) = self.infer_expr_for_use(env, data.expr, usage)?;
                 let ty = data
                     .ty
                     .map(&mut AnnotationTypeMapper::new(self, env.annotation_subst));
                 let actual = env.ir_arena[node_id].ty;
-                if node_is_place_reference(env.ir_arena, node_id) {
+                if access.is_mutable() && node_is_place_reference(env.ir_arena, node_id) {
                     self.ty_constraints.push(TypeConstraint::SameType {
                         current: actual,
                         current_span: sp(data.expr),
@@ -2573,7 +2521,7 @@ impl TypeInference {
                         expected_span: data.span,
                     });
                 } else {
-                    self.add_sub_type_constraint(actual, sp(data.expr), ty, data.span);
+                    self.add_argument_type_constraint(actual, sp(data.expr), ty, access, data.span);
                     if actual != Type::never() {
                         env.ir_arena[node_id].ty = ty;
                     }
@@ -2631,13 +2579,13 @@ impl TypeInference {
         requires_mutable_place: bool,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
         let expr_span = env.ast_arena[expr].span;
+        let mode = if requires_mutable_place {
+            MutType::mutable()
+        } else {
+            MutType::constant()
+        };
         if Self::is_access_chain_expr(&env.ast_arena[expr].kind) {
             let chain = self.access_chain_for_expr(env, expr);
-            let mode = if requires_mutable_place {
-                MutType::mutable()
-            } else {
-                MutType::constant()
-            };
             // The chain requires each of its places to be as mutable as `mode`. The mutability
             // that it returns is not the place's when a field is read through projection
             // evidence, which wraps the place.
@@ -2714,7 +2662,7 @@ impl TypeInference {
                     .alloc(hir::Node::new(kind, ty, effects, expr_span));
                 Ok((node, mut_ty))
             }
-            _ => self.infer_expr(env, expr),
+            _ => self.infer_expr_for_use(env, expr, ExprUse::Access(mode)),
         }
     }
 
@@ -3992,8 +3940,9 @@ impl TypeInference {
             bool,
         ) -> Result<(NodeId, Type), InternalCompilationError>,
     ) -> Result<(NodeId, MutType), InternalCompilationError> {
-        // A named subscript can take its receiver by value. Only ordinary field,
-        // tuple and index assignments require a mutable binding at the root.
+        // Even in an assignment, a named subscript can read its receiver by
+        // value through earlier projections. Its mode determines root access.
+        let first_mode = self.segment_access(&place.steps, 0, mode);
         let usage = match (chain_use, place.steps.first()) {
             (
                 AccessChainUse::Destination,
@@ -4002,8 +3951,11 @@ impl TypeInference {
                     | AccessChainStep::Project { .. }
                     | AccessChainStep::Index { .. },
                 ),
-            ) => IdentifierUse::AssignmentTarget { needs_mut: true },
-            _ => IdentifierUse::Value,
+            ) => ExprUse::AssignmentTarget {
+                needs_mut: true,
+                access: first_mode,
+            },
+            _ => ExprUse::Access(first_mode),
         };
         let (root_node, root_mut) = self.infer_expr_for_use(env, place.root, usage)?;
         let root_ty = env.ir_arena[root_node].ty;
@@ -4018,7 +3970,6 @@ impl TypeInference {
         };
         // Do not open any step until every input is prepared. In particular a transfer
         // here cleans up earlier inputs but never enters a member of this chain.
-        let first_mode = self.segment_access(&place.steps, 0, mode);
         let mut receiver_mode = first_mode;
         let mut inputs = Vec::new();
         for (i, step) in place.steps.iter().enumerate() {
@@ -4544,8 +4495,9 @@ impl TypeInference {
             let (place, mode) = self.infer_expr_for_use(
                 env,
                 place,
-                IdentifierUse::AssignmentTarget {
+                ExprUse::AssignmentTarget {
                     needs_mut: operator.is_some(),
+                    access: MutType::mutable(),
                 },
             )?;
             let ty = env.ir_arena[place].ty;
@@ -5958,25 +5910,23 @@ impl TypeInference {
         }
     }
 
-    pub(crate) fn set_local_owned_storage_from_value(
+    /// A match binds its scrutinee and each payload just like an immutable let.
+    /// A write in the arm can reach a use of the payload alone.
+    pub(crate) fn immutable_binding_storage(
         &mut self,
         env: &mut TypingEnv,
-        local_id: LocalDeclId,
         value: NodeId,
         ty: Type,
         span: Location,
-    ) {
-        let owns_storage = !node_is_place_reference(env.ir_arena, value);
-        let binding_mutable = env.all_locals[local_id].mut_ty.is_mutable();
-        let drop = owns_storage.then(|| {
-            self.unresolved_or_skipped_drop_for_value(env, value, ty, binding_mutable, span)
-        });
-
-        let local = &mut env.all_locals[local_id];
-        if let Some(drop) = drop {
-            local.set_owned_storage(drop);
+    ) -> LocalStorage {
+        if ty == Type::never() {
+            LocalStorage::NonOwning
+        } else if node_may_be_place_reference(env.ir_arena, value) {
+            LocalStorage::Deferred(DeferredLocalStorage::Place)
         } else {
-            local.set_non_owning_storage();
+            LocalStorage::Owned {
+                drop: self.unresolved_or_skipped_drop_for_value(env, value, ty, false, span),
+            }
         }
     }
 
@@ -6281,7 +6231,8 @@ impl TypeInference {
             // A plain place — a local, or a field of one. Not the intended use, but meaningful and
             // cheaper to support than to reject, and it keeps the builtin's meaning independent of
             // the shape of its destination.
-            let (place_id, place_mut) = self.infer_expr(env, place)?;
+            let (place_id, place_mut) =
+                self.infer_expr_for_use(env, place, ExprUse::Access(MutType::mutable()))?;
             let place_span = env.ir_arena[place_id].span;
             self.add_mut_be_at_least_constraint(
                 place_mut,
@@ -6590,8 +6541,7 @@ impl TypeInference {
                     (node, ty, MutType::constant(), effects)
                 }
             } else {
-                let tag =
-                    implicit_variant_tag(env, path, path_span, IdentifierUse::Call(args.len()))?;
+                let tag = implicit_variant_tag(env, path, path_span, ExprUse::Call(args.len()))?;
                 // If it is not a known function or trait or type def, assume it to be a variant constructor.
                 let (payload_node_ids, payload_types, effects, diverges) =
                     self.infer_exprs_drop_mut_until_never(env, args)?;
@@ -6881,7 +6831,8 @@ impl TypeInference {
         }
 
         // Other cases, infer and add constraints
-        let (node_id, actual_mut) = self.infer_expr(env, expr_id)?;
+        let (node_id, actual_mut) =
+            self.infer_expr_for_use(env, expr_id, ExprUse::Access(expected_mut))?;
         let node_ty = env.ir_arena[node_id].ty;
         self.add_argument_type_constraint(
             node_ty,
@@ -7414,20 +7365,6 @@ fn place_evaluation_depends_on_addressor_place(arena: &NodeArena, node_id: NodeI
             .body
             .last()
             .is_some_and(|node| place_evaluation_depends_on_addressor_place(arena, *node)),
-        _ => false,
-    }
-}
-
-fn place_evaluation_depends_on_projection_place(arena: &NodeArena, node_id: NodeId) -> bool {
-    use NodeKind::*;
-
-    match &arena[node_id].kind {
-        Project(_) | FieldAccess(_) => true,
-        Block(block) => block
-            .body
-            .last()
-            .is_some_and(|node| place_evaluation_depends_on_projection_place(arena, *node)),
-        WithPlace(node) => place_evaluation_depends_on_projection_place(arena, node.body),
         _ => false,
     }
 }

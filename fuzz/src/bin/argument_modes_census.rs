@@ -5,8 +5,8 @@
 //! run or are rejected, by error, with crashes recorded instead of stopping.
 //!
 //! Usage: `cargo run --release --manifest-path fuzz/Cargo.toml --bin argument_modes_census --
-//! [count] [seed] [--mixed]`. By default, reproduce the original census. Use `--mixed`
-//! for the separate stream of array replacement cases.
+//! [count] [seed] [--mixed|--match]`. By default, reproduce the original census. Use `--mixed`
+//! for array replacement cases or `--match` for payloads read after a write.
 
 use arbitrary::Unstructured;
 use ferlium_fuzz::{
@@ -25,6 +25,7 @@ fn main() {
     let generate = match args.next().as_deref() {
         None => ArgumentModesProgram::generate_original,
         Some("--mixed") => ArgumentModesProgram::generate_mixed,
+        Some("--match") => ArgumentModesProgram::generate_match,
         Some(arg) => panic!("unknown option {arg}"),
     };
     let (mut ran, mut crashes) = (0, 0);

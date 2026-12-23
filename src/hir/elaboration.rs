@@ -25,8 +25,8 @@ use crate::{
     internal_compilation_error,
     module::{
         EvidenceBindingId, ExtraParameterId, FunctionId, GeneratedStructuralProjectionSpec,
-        LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, Module, ModuleEnv,
-        ModuleId, ParentAccessor, PendingGeneratedStructuralProjectionSubscripts,
+        LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, LocalImplId, LocalStorage, Module,
+        ModuleEnv, ModuleId, ParentAccessor, PendingGeneratedStructuralProjectionSubscripts,
         PendingLocalClone, PendingLocalDrop, PendingModuleFunction, PendingTakeLocalValueMode,
         PlaceHolding, ProjectionIndex, ProjectionKey, ResolvedLocalDrop,
         ResolvedTakeLocalValueMode, SubscriptId, SubscriptMemberKind, TraitDictionaryId, TraitId,
@@ -2704,16 +2704,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 })
             }
             PlaceHolding::Copied => {
-                let value = self.elaborate_chain(src, node.chain, place, None, &mut |this| {
-                    let place_node = &src[place];
-                    let (ty, effects, span) = (place_node.ty, &place_node.effects, place_node.span);
-                    let source = this.elaborate_node(src, place)?;
-                    let clone = resolve_local_clone(&mut this.generated, this.ctx, ty, span)?;
-                    Ok(this.read_place(hir::CloneValue { source, clone }, ty, effects, span))
-                })?;
-                let chain = &src[node.chain];
-                let value =
-                    self.alloc_elaborated_node(value, chain.ty, chain.effects.clone(), chain.span);
+                let value = self.copy_chain(src, node.chain)?;
                 let body = body.take().expect("a chain gives its place once");
                 self.store_copy(node.binding, value, body)
             }
@@ -2721,6 +2712,116 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
                 unreachable!("how the place that a chain gives is held is decided")
             }
         }
+    }
+
+    /// Copy at the tip, while every place and temporary in the chain is live.
+    fn copy_chain(
+        &mut self,
+        src: &UNodeArena,
+        chain: UNodeId,
+    ) -> Result<ENodeId, InternalCompilationError> {
+        let place = hir::result_tail(src, chain);
+        let value = self.elaborate_chain(src, chain, place, None, &mut |this| {
+            let node = &src[place];
+            let source = this.elaborate_node(src, place)?;
+            let clone = resolve_local_clone(&mut this.generated, this.ctx, node.ty, node.span)?;
+            Ok(this.read_place(
+                hir::CloneValue { source, clone },
+                node.ty,
+                &node.effects,
+                node.span,
+            ))
+        })?;
+        let chain = &src[chain];
+        Ok(self.alloc_elaborated_node(value, chain.ty, chain.effects.clone(), chain.span))
+    }
+
+    /// An immutable let that names its initializer takes over the scopes along
+    /// the chain. Emit their stores in the surrounding block. This keeps a
+    /// later yield directly in its block, even with several accessors open.
+    fn open_initializer(
+        &mut self,
+        src: &UNodeArena,
+        mut node: UNodeId,
+        body: &mut Vec<ENodeId>,
+        cleanup: &mut Vec<LocalDeclId>,
+    ) -> Result<ENodeId, InternalCompilationError> {
+        loop {
+            let (id, value, next) = match &src[node].kind {
+                NodeKind::Block(block) => {
+                    let (tail, prefix) = block.body.split_last().expect("a place block has a tail");
+                    debug_assert!(!block.effects_unsafe);
+                    cleanup.extend(&block.cleanup);
+                    body.extend(self.elaborate_node_iter(src, prefix.iter().copied())?);
+                    node = *tail;
+                    continue;
+                }
+                NodeKind::WithChain(with) => {
+                    let value = match self.locals[with.binding].holding {
+                        PlaceHolding::InPlace => {
+                            self.open_initializer(src, with.chain, body, cleanup)?
+                        }
+                        PlaceHolding::Copied => {
+                            cleanup.push(with.binding);
+                            self.copy_chain(src, with.chain)?
+                        }
+                        PlaceHolding::Undecided => unreachable!("operand was settled"),
+                    };
+                    (with.binding, value, with.body)
+                }
+                NodeKind::WithPlace(with) => {
+                    let value = self.elaborate_node(src, with.place)?;
+                    (
+                        with.binding,
+                        self.take_place_cleanup(value, cleanup),
+                        with.body,
+                    )
+                }
+                NodeKind::WithYielded(with) => {
+                    let value = self.elaborate_node(src, with.accessor)?;
+                    // Elaboration wraps calls with their argument temporaries.
+                    // They must outlive the accessor even if a later step fails.
+                    let mut call = value;
+                    while let NodeKind::Block(block) = &self.dst[call].kind {
+                        debug_assert!(!block.effects_unsafe);
+                        let (tail, prefix) =
+                            block.body.split_last().expect("an accessor ends in a call");
+                        cleanup.extend(&block.cleanup);
+                        body.extend_from_slice(prefix);
+                        call = *tail;
+                    }
+                    assert!(
+                        hir::elaborated_final_call(self.dst, call).is_some_and(|ty| ty
+                            .result_convention
+                            == CallResultConvention::YIELDED_QUIETLY)
+                    );
+                    self.locals[with.binding].storage = LocalStorage::Accessor;
+                    cleanup.push(with.binding);
+                    (with.binding, call, with.body)
+                }
+                _ => {
+                    let value = self.elaborate_node(src, node)?;
+                    return Ok(self.take_place_cleanup(value, cleanup));
+                }
+            };
+            if matches!(self.locals[id].storage, LocalStorage::NonOwning)
+                && elaborated_place_names_storage(self.dst, value)
+            {
+                self.inlined_bindings.insert(id, value);
+            } else {
+                body.push(self.initializer_store(id, value, self.dst[value].span));
+            }
+            node = next;
+        }
+    }
+
+    fn initializer_store(&mut self, id: LocalDeclId, value: ENodeId, span: Location) -> ENodeId {
+        self.alloc_elaborated_node(
+            NodeKind::StoreLocal(hir::StoreLocal { value, id }),
+            Type::unit(),
+            self.dst[value].effects.clone(),
+            span,
+        )
     }
 
     /// Translates `node`, on the way from an access chain to `place`, the place that the
@@ -2798,13 +2899,7 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
         value: ENodeId,
         body: impl FnOnce(&mut Self) -> Result<ENodeId, InternalCompilationError>,
     ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
-        let (effects, span) = (self.dst[value].effects.clone(), self.dst[value].span);
-        let store = self.alloc_elaborated_node(
-            NodeKind::StoreLocal(hir::StoreLocal { value, id: binding }),
-            Type::unit(),
-            effects,
-            span,
-        );
+        let store = self.initializer_store(binding, value, self.dst[value].span);
         let body = body(self)?;
         Ok(NodeKind::Block(b(hir::Block::new(
             b(SVec2::from_vec(vec![store, body])),
@@ -2822,9 +2917,29 @@ impl<'a, 'w, 'd, 'sr, 'sm> HirElaboration<'a, 'w, 'd, 'sr, 'sm> {
             impl FnOnce(&mut Self, UNodeId) -> Result<ENodeId, InternalCompilationError>,
         >,
     ) -> Result<NodeKind<Elaborated>, InternalCompilationError> {
-        let cleanup = block.cleanup.clone();
+        let mut cleanup = block.cleanup.clone();
         let mut body = Vec::with_capacity(block.body.len());
         for (index, node) in block.body.iter().copied().enumerate() {
+            if let NodeKind::StoreLocal(store) = &src[node].kind
+                && self.locals[store.id].holding != PlaceHolding::Undecided
+            {
+                let value = if self.locals[store.id].holding == PlaceHolding::Copied {
+                    self.copy_chain(src, store.value)?
+                } else {
+                    let mut held = Vec::new();
+                    let value = self.open_initializer(src, store.value, &mut body, &mut held)?;
+                    let index = cleanup
+                        .iter()
+                        .position(|id| *id == store.id)
+                        .expect("a deferred local has a cleanup position");
+                    cleanup.splice(index..=index, held);
+                    value
+                };
+                let statement = self.initializer_store(store.id, value, src[node].span);
+                self.remap.insert(node, statement);
+                body.push(statement);
+                continue;
+            }
             let last = index + 1 == block.body.len();
             body.push(match tail.take_if(|_| last) {
                 Some(tail) => tail(self, node)?,

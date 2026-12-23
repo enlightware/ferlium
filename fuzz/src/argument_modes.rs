@@ -10,7 +10,8 @@
 //! every backend, and all but the last, whose type says less than a body, be accepted alike.
 //!
 //! Mixed subscript values can select an element or yield a local. A later argument replaces
-//! either the selected array or a different array.
+//! either the selected array or a different array. Match cases read a payload after
+//! replacing the matched value. The original payload is known independently of the compiler.
 //!
 //! Two shapes are left out, as they are open bugs: a subscript that takes its receiver as `&mut`
 //! after another member in a chain, and an argument that leaves the function.
@@ -125,8 +126,15 @@ pub const HOLDINGS: [Holding; 4] = [
 pub struct ArgumentModesProgram {
     statements: Vec<String>,
     used: BTreeSet<&'static str>,
-    /// Mixed cases have a known answer even if all four holdings agree on a mistake.
-    expect_overlap: Option<bool>,
+    expected: Expected,
+}
+
+/// Some inputs have a known answer even if all four holdings agree on a mistake.
+#[derive(Clone, Copy, Debug)]
+enum Expected {
+    Agreement,
+    Overlap(bool),
+    Payload(isize),
 }
 
 struct Generator<'a, 'b> {
@@ -211,6 +219,8 @@ impl ArgumentModesProgram {
     pub fn generate(u: &mut Unstructured) -> Result<Self> {
         if u.ratio(1, 8)? {
             Self::generate_mixed(u)
+        } else if u.ratio(1, 7)? {
+            Self::generate_match(u)
         } else {
             Self::generate_original(u)
         }
@@ -230,7 +240,7 @@ impl ArgumentModesProgram {
         Ok(Self {
             statements,
             used: generator.used,
-            expect_overlap: None,
+            expected: Expected::Agreement,
         })
     }
 
@@ -253,7 +263,43 @@ impl ArgumentModesProgram {
                 ),
                 "h = mix(h, len(values));".into(),
             ],
-            expect_overlap: Some(receiver == "values" && consumer == "htob"),
+            expected: Expected::Overlap(receiver == "values" && consumer == "htob"),
+        })
+    }
+
+    pub fn generate_match(u: &mut Unstructured) -> Result<Self> {
+        let n = u.int_in_range(1..=100)?;
+        let (ty, initial, replacement, index) = *u.choose(&[
+            ("int", "n", "Some(0)", ""),
+            ("[int]", "[n]", "Some([0])", "[0]"),
+            ("[int]", "[n]", "None", "[0]"),
+        ])?;
+        let (setup, source) = *u.choose(&[
+            ("", "v"),
+            ("let mut vs = [v];", "vs[0]"),
+            ("let mut vs = [v, v];", "vs[i]"),
+        ])?;
+        let alias = u.arbitrary::<bool>()?;
+        let bind = if alias {
+            format!("let w = {source};")
+        } else {
+            String::new()
+        };
+        let scrutinee = if alias { "w" } else { source };
+        let (bind_payload, read) = *u.choose(&[("", "x"), ("let y = x;", "y")])?;
+        // Do not read the scrutinee again. Such a read can force a snapshot
+        // and hide a missing dependency from the payload to its source.
+        Ok(Self {
+            used: BTreeSet::from(["rd"]),
+            statements: vec![
+                format!("let n = {n}; let mut v: Option<{ty}> = Some({initial});"),
+                format!("{setup} {bind}"),
+                format!(
+                    "h = match {scrutinee} {{ Some(x) => {{ {bind_payload} {source} = {replacement}; \
+                     @rd({read}{index}) }}, None => 0 }};"
+                ),
+            ],
+            expected: Expected::Payload(n),
         })
     }
 
@@ -287,14 +333,17 @@ impl ArgumentModesProgram {
         for statement in &self.statements {
             writeln!(body, "\t{}", statement.replace('@', prefix)).unwrap();
         }
-        // The result depends on all the state.
-        for state in [
-            "xs[0]", "xs[1]", "a", "b", "i", "q.a", "q.b", "o.p.a", "o.p.b", "o.c", "ps[0].a",
-            "ps[0].b", "ps[1].a", "ps[1].b",
-        ] {
-            writeln!(body, "\th = mix(h, {state});").unwrap();
+        // Match cases return only the observed payload. For other programs
+        // the result depends on all the state.
+        if !matches!(self.expected, Expected::Payload(_)) {
+            for state in [
+                "xs[0]", "xs[1]", "a", "b", "i", "q.a", "q.b", "o.p.a", "o.p.b", "o.c", "ps[0].a",
+                "ps[0].b", "ps[1].a", "ps[1].b",
+            ] {
+                writeln!(body, "\th = mix(h, {state});").unwrap();
+            }
         }
-        let members = if self.expect_overlap.is_some() {
+        let members = if matches!(self.expected, Expected::Overlap(_)) {
             ARRAY_MEMBERS
         } else {
             ""
@@ -341,18 +390,29 @@ fn callable_type(name: &str) -> String {
 pub fn check_argument_modes(program: &ArgumentModesProgram) -> Report {
     let check = |source: &str| {
         let report = check_source(source);
-        if let Some(overlap) = program.expect_overlap {
-            let expected = match &report {
-                Report::Rejected { category, .. } => {
-                    overlap && category == "ExclusiveAccessOverlap"
-                }
-                Report::Ran { outcome, .. } => !overlap && matches!(outcome, Outcome::Value { .. }),
-            };
-            assert!(
-                expected,
-                "expected overlap = {overlap}, got {report:?}:\n{source}"
-            );
-        }
+        let expected = match (program.expected, &report) {
+            (Expected::Agreement, _) => true,
+            (Expected::Overlap(true), Report::Rejected { category, .. }) => {
+                category == "ExclusiveAccessOverlap"
+            }
+            (
+                expectation,
+                Report::Ran {
+                    outcome: Outcome::Value { value, .. },
+                    ..
+                },
+            ) => match expectation {
+                Expected::Overlap(false) => true,
+                Expected::Payload(n) => *value == n,
+                _ => false,
+            },
+            _ => false,
+        };
+        assert!(
+            expected,
+            "expected {:?}, got {report:?}:\n{source}",
+            program.expected
+        );
         report
     };
     let base_source = program.render(Holding::Name);

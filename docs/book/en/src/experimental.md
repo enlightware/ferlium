@@ -141,7 +141,9 @@ To finish a writeback sooner, bind the first part of the chain in a separate `le
 
 Scoped members must contain exactly one reachable `yield`, and that `yield` must yield a place.
 That place must belong to a local that the member owns and that lives until the end of the member.
+In a `ref` member, `let local = slot; yield local` yields the value that `slot` had at the `let`.
 A `mut` member must yield a mutable place.
+In `cell`, the caller updates `local`. The epilogue copies its new value back to `slot`.
 For now, the `yield` path must be block-structured: the `yield` may be nested in blocks, but not inside conditionals, matches, or loops.
 
 Only a `mut` member can have an epilogue.

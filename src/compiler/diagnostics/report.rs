@@ -9,8 +9,8 @@ use crate::{
     compiler::error::{
         CALLABLE_ARGUMENT_HINT, CompilationErrorImpl, FieldAccessSite, INVALID_FORMAT_BRACES,
         ImportKind, InfiniteTypeKind, InvalidFieldCallKind, InvalidRecordFieldContext,
-        InvalidSubscriptDefinitionKind, MUTABILITY_BY_DEFAULT_HINT, MutabilityMustBeWhat,
-        ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT, ProductShape,
+        InvalidSubscriptDefinitionKind, InvalidYieldKind, MUTABILITY_BY_DEFAULT_HINT,
+        MutabilityMustBeWhat, ORPHAN_RULE_HINT, PRIVATE_IMPL_HINT, PRIVATE_NAME_HINT, ProductShape,
         READ_ACTS_AFTER_YIELD_HINT, UNBOUND_INDEX_ELEMENT, WRITE_IMPL_INTERFACE_ADVICE,
         WhatIsNotAProductType, applying_impl_unknown_message, effect_arguments_message,
         format_output_effect_mismatches, generic_fixed_by_impl_message,
@@ -925,7 +925,14 @@ impl CompilationError {
                 }
             }
             InvalidSubscriptUse { name, kind, span } => error(span, kind.message(*name)),
-            InvalidYield { kind, span } => error(span, kind.message().to_string()),
+            InvalidYield { kind, span } => {
+                let diagnostic = error(span, kind.message().to_string());
+                if *kind == InvalidYieldKind::NotAccessorOwned {
+                    diagnostic.with_help("To yield a copy of `v`, write `let n = v; yield n`, or `let mut n = v; yield n` in a `mut` member")
+                } else {
+                    diagnostic
+                }
+            }
             UnsupportedSubscriptFeature { kind, span } => error(span, kind.message().to_string()),
             Unsupported { span, reason } => error(span, reason.to_string()),
             CircularImportDependency {

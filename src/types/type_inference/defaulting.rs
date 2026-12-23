@@ -462,8 +462,7 @@ impl UnifiedTypeInference {
             // storage whose size is not statically known — lowering passes the dictionary as the
             // `alloca` operand supplying that size. A local that aliases existing storage allocates
             // nothing and needs neither, whatever its type.
-            let deferred_storage_became_owned =
-                hir::resolve_deferred_local_storage_shape(arena, local);
+            let deferred_storage_became_owned = hir::resolve_capture_storage(local);
             let allocates_dynamically_sized_storage = local.owns_storage()
                 && value_type_needs_layout_witness(self.substitute_in_type(local.ty)?);
             if (deferred_storage_became_owned || allocates_dynamically_sized_storage)

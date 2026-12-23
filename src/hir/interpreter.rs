@@ -21,9 +21,10 @@ use crate::{
         },
     },
     module::{
-        EvidenceBindingId, FunctionId, LocalDeclId, LocalDecls, LocalFunctionId, ModuleFunction,
-        ModuleId, ParentAccessor, ProjectionIndex, ResolvedLocalClone, ResolvedLocalDrop,
-        ResolvedTakeLocalValueMode, ResolvedValueLayout, TraitDictionaryEntry, TraitDictionaryId,
+        EvidenceBindingId, FunctionId, LocalDeclId, LocalDecls, LocalFunctionId, LocalStorage,
+        ModuleFunction, ModuleId, ParentAccessor, ProjectionIndex, ResolvedLocalClone,
+        ResolvedLocalDrop, ResolvedTakeLocalValueMode, ResolvedValueLayout, TraitDictionaryEntry,
+        TraitDictionaryId,
         id::{Id, IdVec},
     },
     place::Place,
@@ -43,6 +44,8 @@ struct HirFrame {
     environment_base: usize,
     evidence: IdVec<EvidenceBindingId, HiddenEvidenceArgValue>,
     returns_place: bool,
+    /// Quiet accessors held by immutable bindings, in opening order.
+    held: Vec<(LocalDeclId, AccessorEpilogue)>,
 }
 
 impl HirFrame {
@@ -68,6 +71,7 @@ impl HirFrame {
             environment_base,
             evidence: materialize_evidence_bindings(&metadata.evidence_bindings, incoming, runtime),
             returns_place: metadata.definition.returns_place(),
+            held: Vec::new(),
         }
     }
 }
@@ -223,6 +227,7 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
                 environment_base: 0,
                 evidence: IdVec::new(),
                 returns_place: false,
+                held: Vec::new(),
             },
         )
     }
@@ -335,13 +340,20 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
         cleanup: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> RuntimeError {
         let initial = self.observed_error(initial);
-        if !matches!(initial, RuntimeError::SourceFailure(_)) {
-            return self.runtime.record_poisoning_error(initial);
+        let error = if matches!(initial, RuntimeError::SourceFailure(_)) {
+            match cleanup(self) {
+                Ok(()) => initial,
+                Err(error) => self.runtime.poison(initial, error),
+            }
+        } else {
+            self.runtime.record_poisoning_error(initial)
+        };
+        if error.is_poisoning() {
+            while let Some((_, epilogue)) = self.frame.held.pop() {
+                self.abandon_epilogue(epilogue);
+            }
         }
-        match cleanup(self) {
-            Ok(()) => initial,
-            Err(error) => self.runtime.poison(initial, error),
-        }
+        error
     }
 
     fn call_resolved_accessor_until_yield_with_extra(
@@ -439,11 +451,17 @@ impl<'run, 'session> HirInterpreter<'run, 'session> {
             .map_err(|err| err.with_frame(function, location))
     }
 
-    /// Reclaims a suspended frame's storage after poisoning, without running any more guest cleanup.
-    fn abandon_suspended_accessor(&mut self, suspension: SuspendedAccessor) {
-        self.runtime.call_depth -= 1;
-        self.runtime
-            .truncate_environment_storage(suspension.frame.environment_base);
+    /// A poisoned frame may itself be suspended with quiet accessors open.
+    /// Reclaim the nested frames without running guest code.
+    fn abandon_epilogue(&mut self, epilogue: AccessorEpilogue) {
+        if let AccessorMemberEpilogue::Suspended(suspension) = epilogue.member {
+            for (_, inner) in suspension.frame.held.into_iter().rev() {
+                self.abandon_epilogue(inner);
+            }
+            self.runtime.call_depth -= 1;
+            self.runtime
+                .truncate_environment_storage(suspension.frame.environment_base);
+        }
     }
 
     fn resume_suspended_accessor_epilogue_inner(
@@ -1984,7 +2002,15 @@ fn eval_store_local(
     let target_index = local_environment_index(ctx, locals, node.id);
     ctx.runtime
         .check_environment_cell_limit(target_index, Some(span))?;
-    if let Some(clone) = &local.clone {
+    if matches!(local.storage, LocalStorage::Accessor) {
+        ctx.reserve_current_frame_slots(locals);
+        let (epilogue, place) = eval_or_return!(eval_accessor_until_yield(
+            arena, node.value, span, ctx, locals,
+        ));
+        ctx.runtime
+            .set_environment_entry(target_index, ValOrMut::Mut(place));
+        ctx.frame.held.push((node.id, epilogue));
+    } else if let Some(clone) = &local.clone {
         ctx.runtime.ensure_environment_slot(target_index);
         let clone = resolved_local_clone(clone);
         if let ResolvedLocalClone::TrivialCopy = clone {
@@ -2023,10 +2049,6 @@ fn eval_store_local(
             Some(place) => {
                 if let Some(dictionary) = try_dictionary_from_place(&place, ctx) {
                     ValOrMut::Dictionary(dictionary)
-                } else if let Some(value) =
-                    try_copy_trivial_copy_value_from_place(&place, ctx, span)?
-                {
-                    ValOrMut::Val(value)
                 } else {
                     ValOrMut::Mut(place)
                 }
@@ -2317,23 +2339,21 @@ fn eval_with_yielded_binding<T: Discard>(
         .set_environment_entry(binding_index, ValOrMut::Val(Value::uninit()));
 
     let body_poisoned_executor = body_result.as_ref().is_err_and(RuntimeError::is_poisoning);
-    let mut epilogue_result = if body_poisoned_executor {
-        if let AccessorMemberEpilogue::Suspended(suspension) = epilogue.member {
-            ctx.abandon_suspended_accessor(suspension);
+    if body_poisoned_executor {
+        ctx.abandon_epilogue(epilogue);
+        ctx.runtime.truncate_environment_storage(temp_start);
+        return body_result;
+    }
+    let mut epilogue_result = match epilogue.member {
+        AccessorMemberEpilogue::Suspended(suspension) => {
+            ctx.resume_suspended_accessor_epilogue(suspension, span)
         }
-        cont(Value::unit())
-    } else {
-        match epilogue.member {
-            AccessorMemberEpilogue::Suspended(suspension) => {
-                ctx.resume_suspended_accessor_epilogue(suspension, span)
-            }
-            AccessorMemberEpilogue::None => cont(Value::unit()),
-        }
+        AccessorMemberEpilogue::None => cont(Value::unit()),
     };
     let cleanup_scopes = epilogue.cleanup_scopes;
     epilogue_result = match epilogue_result {
         // The accessor argument temporaries are pending cleanup after a successful slide.
-        Ok(result) if !body_poisoned_executor => {
+        Ok(result) => {
             drop_accessor_cleanup_scopes(ctx, locals, &cleanup_scopes, span).map(|()| result)
         }
         // A slide failure after a successful body is the primary source failure. Continue its
@@ -2819,6 +2839,26 @@ fn drop_cleanup_locals(
 ) -> Result<(), RuntimeError> {
     for id in drops.iter().rev() {
         let local = &locals[*id];
+        if matches!(local.storage, LocalStorage::Accessor) {
+            // A failed initializer may have stopped before this ramp.
+            if ctx
+                .frame
+                .held
+                .last()
+                .is_some_and(|(binding, _)| binding == id)
+            {
+                let (_, epilogue) = ctx.frame.held.pop().unwrap();
+                let index = local_environment_index(ctx, locals, *id);
+                ctx.runtime
+                    .set_environment_entry(index, ValOrMut::Val(Value::uninit()));
+                if let AccessorMemberEpilogue::Suspended(suspension) = epilogue.member {
+                    let result = ctx.resume_suspended_accessor_epilogue(suspension, span)?;
+                    discard_control_flow_value(result);
+                }
+                drop_accessor_cleanup_scopes(ctx, locals, &epilogue.cleanup_scopes, span)?;
+            }
+            continue;
+        }
         let Some(drop) = local.local_drop() else {
             continue;
         };
@@ -3320,14 +3360,22 @@ fn try_eval_node_as_place(
         }
         Block(block) => {
             return ctx.within_effects_unsafe(block.effects_unsafe, |ctx| {
-                let place =
-                    eval_or_return!(try_eval_nodes_as_place(arena, &block.body, ctx, locals));
-                if !block.cleanup.is_empty() {
-                    // Addressor-place helpers may need temporaries to compute the final place.
-                    // The returned place must not point into these cleanup locals.
-                    drop_cleanup_locals(ctx, locals, &block.cleanup, node.span)?;
-                }
-                Ok(ControlFlow::Continue(place))
+                // Resolve aliases before discarding the block's local slots.
+                // Only the storage outside this block can back its result.
+                let base = ctx.runtime.environment.len();
+                let result = try_eval_nodes_as_place(arena, &block.body, ctx, locals);
+                let result = match result {
+                    Ok(flow) => {
+                        let flow =
+                            flow.map_continue(|place| place.map(|p| p.resolved(ctx.runtime)));
+                        drop_cleanup_locals(ctx, locals, &block.cleanup, node.span).map(|()| flow)
+                    }
+                    Err(err) => Err(ctx.cleanup_after_error(err, |ctx| {
+                        drop_cleanup_locals(ctx, locals, &block.cleanup, node.span)
+                    })),
+                };
+                ctx.runtime.truncate_environment_storage(base);
+                result
             });
         }
         WithPlace(node) if node_may_resolve_to_place(arena, node.body) => {

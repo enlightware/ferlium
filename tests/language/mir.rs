@@ -1659,8 +1659,7 @@ fn place_call_value_in_branches() {
 
 #[test]
 fn place_call_into_alias_local() {
-    // `let x = a[0]` binds the immutable scalar `x` to the element's value, read once through
-    // the place the subscript yields; returning `x` stores that value, with no cell for `x`.
+    // The local names the element. Only the return copies it into the result.
     let mut session = TestSession::new();
     assert_eq_sans_flake!(
         session.emit_mir("fn f(a: [int]) -> int { let x = a[0]; x }"),
@@ -1671,8 +1670,7 @@ fn place_call_into_alias_local() {
     invoke call std::array_index::ref#subscript:88fcbda4(dict(std::Value<std::int>), %p0, @c0, %r0) -> b1 error b2
   b1:
     %r1: *int = load %r0
-    %r2: int = load %r1
-    store %r2 to %p1
+    memcpy %r1 to %p1
     ret
   b2:
     propagate_error
@@ -3172,9 +3170,8 @@ fn f(%p0: @arg value int) -> int:
 fn yielded_subscript_scalar_arguments_are_values() {
     // A `project` passes a read-only scalar argument as a value, as a call does: a value parameter as
     // it arrived and a computed one as its register, without a cell. The accessor reads its value
-    // parameter directly. What the accessor yields is itself a value where it is only read: a
-    // `let` copies it out, and as an argument of `+` it is read in place, the accessor ending
-    // after the call, which cannot be told apart as nothing follows its `yield`.
+    // parameter directly. Both lets read in place, and their quiet accessors end in
+    // reverse order after the call's own accessor.
     let mut session = TestSession::new();
     session.allow_experimental();
     assert_eq_sans_flake!(
@@ -3192,25 +3189,21 @@ fn yielded_subscript_scalar_arguments_are_values() {
   @c0: int = 2
   @c1: int = 3
   b0:
-    %r2: place int = alloca int
-    %r0: place int = alloca int
-    %r1: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %p1)
-    memcpy %r1 to %r0
-    end_project %r1
-    %r3: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c0)
-    %r4: int = call std::Num<std::int>::mul#impl:a3604103(%p1, %r3)
-    %r5: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r4)
-    memcpy %r5 to %r2
-    end_project %r5
-    %r6: int = load %r0
-    %r7: int = load %r2
-    %r8: int = call std::Num<std::int>::add#impl:7665d3ee(%r6, %r7)
-    %r9: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c1)
-    %r10: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r9)
-    %r11: int = load %r10
-    %r12: int = call std::Num<std::int>::add#impl:7665d3ee(%r8, %r11)
-    end_project %r10
-    ret %r12
+    %r0: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %p1)
+    %r1: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c0)
+    %r2: int = call std::Num<std::int>::mul#impl:a3604103(%p1, %r1)
+    %r3: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r2)
+    %r4: int = load %r0
+    %r5: int = load %r3
+    %r6: int = call std::Num<std::int>::add#impl:7665d3ee(%r4, %r5)
+    %r7: int = call std::Num<std::int>::from_int#impl:25eabc6b(@c1)
+    %r8: open place int = project <test>::shifted::ref#subscript:b4907477(%p0, %r7)
+    %r9: int = load %r8
+    %r10: int = call std::Num<std::int>::add#impl:7665d3ee(%r6, %r9)
+    end_project %r8
+    end_project %r3
+    end_project %r0
+    ret %r10
 
 fn shifted::ref#subscript:b4907477(%p0: @arg value int, %p1: @arg value int, %p2: @ret int):
   b0:

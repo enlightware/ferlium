@@ -260,12 +260,9 @@ fn the_value_of_a_type_variable_is_implicit_and_published_if_used() {
             published
         );
     }
-    for name in ["field", "ascribed"] {
-        assert!(
-            signature(&mut TestSession::new(), src, name).contains("B: Value"),
-            "{name} publishes the `Value` of the field's type"
-        );
-    }
+    // Returning the field takes its value. An annotation alone does not.
+    assert!(signature(&mut TestSession::new(), src, "field").contains("B: Value"));
+    assert!(!signature(&mut TestSession::new(), src, "ascribed").contains("B: Value"));
     // A `Value` that a recursive sibling uses is published by its caller too.
     let src = indoc! { r#"
         fn even<T>(n: int, x: T) -> [T] where nothing {

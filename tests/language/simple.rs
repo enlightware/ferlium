@@ -1026,6 +1026,180 @@ fn if_expr() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_survives_replacing_the_scrutinee() {
+    // Only the payload is read after the write. A later use of the
+    // scrutinee would force a copy on its own and hide the bug.
+    for (binding, scrutinee) in [("", "v"), ("let w = v;", "w"), ("let mut w = v;", "w")] {
+        for arm in ["v = Some(2); x", "let y = x; v = Some(2); y", "set(v, x)"] {
+            let source = format!(
+                r#"
+                fn set(a: &mut Option<int>, b: int) -> int {{ a = Some(2); b }}
+                let mut v: Option<int> = Some(1);
+                {binding}
+                let r = match {scrutinee} {{ Some(x) => {{ {arm} }}, None => 0 }};
+                (r, v)
+            "#
+            );
+            assert_val_eq!(
+                TestSession::new().run(&source),
+                tuple!(int(1), variant_t1("Some", int(2))),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_follows_fields_elements_and_nested_patterns() {
+    for source in [
+        r#"struct P { o: Option<int> }
+           let mut p = P { o: Some(1) };
+           let w = p.o;
+           match w { Some(x) => { p.o = Some(2); x }, None => 0 }"#,
+        r#"let mut p: [Option<int>] = [Some(1)];
+           let w = p[0];
+           match w { Some(x) => { p[0] = Some(2); x }, None => 0 }"#,
+        r#"let mut v: Option<Option<int>> = Some(Some(1));
+           let w = v;
+           match w { Some(x) => match x { Some(y) => { v = None; y }, None => 5 }, None => 6 }"#,
+        r#"let mut v = 1; let w = v;
+           match w { 1 => { v = 2; w }, _ => 0 }"#,
+        r#"let mut v = (1, 2); let w = v;
+           match w { (1, 2) => { v = (3, 4); w.0 }, _ => 0 }"#,
+    ] {
+        assert_val_eq!(TestSession::new().run(source), int(1), "{source}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_keeps_owned_values_alive_across_writes() {
+    let source = indoc! {r#"
+        fn read(v: &mut Option<string>) -> string {
+            let w = v;
+            match w { Some(x) => { v = Some("b"); x }, None => "" }
+        }
+        fn count(v: &mut Option<[int]>) -> int {
+            let w = v;
+            match w { Some(x) => { v = None; len(x) }, None => 0 }
+        }
+        let mut v: Option<string> = Some("a");
+        let a = read(v);
+        let b = match v { Some(x) => { let y = x; v = Some("c"); y }, None => "" };
+        let mut xs: Option<[int]> = Some([1, 2]);
+        (a, b, count(xs))
+    "#};
+    assert_val_eq!(
+        TestSession::new().run(source),
+        tuple!(string("a"), string("b"), int(2))
+    );
+    let source = indoc! {r#"
+        enum State { Idle, Name(string), Pair { s: string, n: int } }
+        let mut v = State::Pair { s: "a", n: 1 };
+        let w = v;
+        let a = match w {
+            State::Pair { s, n } => { v = State::Name("a long enough heap allocated string"); (s, n) },
+            _ => ("", 0)
+        };
+        let cur = v;
+        let b = match cur {
+            State::Name(n) => { v = State::Idle; let mut junk = [1, 2, 3, 4, 5, 6, 7, 8]; f"{n}" },
+            _ => ""
+        };
+        (a, b)
+    "#};
+    assert_val_eq!(
+        TestSession::new().run(source),
+        tuple!(
+            tuple!(string("a"), int(1)),
+            string("a long enough heap allocated string")
+        )
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_is_bound_anew_on_each_iteration() {
+    let source = indoc! {r#"
+        let mut v: Option<string> = Some("a");
+        let mut out = "";
+        let mut i = 0;
+        loop {
+            let w = v;
+            match w { Some(x) => { v = Some(f"{x}{x}"); out = f"{out}{x}," }, None => break };
+            i += 1;
+            if i == 3 { v = None };
+        };
+        out
+    "#};
+    assert_val_eq!(TestSession::new().run(source), string("a,aa,aaaa,"));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_survives_a_state_transition() {
+    let source = indoc! {r#"
+        enum State { Idle, Run(int), Done(string) }
+        struct M { s: State, log: [int] }
+        fn step(m: &mut M) {
+            let s = m.s;
+            match s {
+                State::Idle => { m.s = State::Run(1) },
+                State::Run(n) => {
+                    m.s = if n > 2 { State::Done("ok") } else { State::Run(n + 1) };
+                    array_append(m.log, n)
+                },
+                State::Done(t) => ()
+            }
+        }
+        let mut m = M { s: State::Idle, log: [] };
+        step(m); step(m); step(m); step(m); step(m);
+        m.log
+    "#};
+    assert_val_eq!(
+        TestSession::new().run(source),
+        array![int(1), int(2), int(3)]
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn match_payload_survives_replacing_a_recursive_variant() {
+    let source = indoc! {r#"
+        enum Tree { Leaf(int), Node([Tree]) }
+        fn flat(t: &mut Tree) -> int {
+            let cur = t;
+            match cur {
+                Tree::Leaf(n) => { t = Tree::Node([]); n },
+                Tree::Node(k) => { t = Tree::Leaf(0); len(k) }
+            }
+        }
+        let mut t = Tree::Node([Tree::Leaf(1), Tree::Leaf(2)]);
+        let a = flat(t);
+        let mut u = Tree::Leaf(7);
+        (a, flat(u))
+    "#};
+    assert_val_eq!(TestSession::new().run(source), int_tuple!(2, 7));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn nested_loops_reuse_writes_to_immutable_bindings() {
+    // The innermost write reaches a read around every loop's back edge.
+    // Restarting each inner loop from scratch takes exponentially many visits.
+    let depth = 23;
+    let mut body = String::from("x += 1;");
+    for i in 0..depth {
+        body = format!("let d{i} = x; loop {{ g += d{i}; {body} if b {{ break }}; }};");
+    }
+    TestSession::new().compile(&format!(
+        "fn f(x: &mut int, b: bool) -> int {{ let mut g = 0; {body} g }} 1"
+    ));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn match_expr() {
     let mut session = TestSession::new();
     session

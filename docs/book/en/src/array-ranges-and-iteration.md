@@ -47,6 +47,9 @@ xs[1] = 25;
 xs
 ```
 
+In `xs[i] = expr`, Ferlium [evaluates the right-hand side first](./scope-and-mutability.md#assignment-order).
+If `expr` changes `i`, the assignment uses the new index.
+
 Negative indices count from the end:
 
 ```ferlium

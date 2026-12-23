@@ -297,6 +297,55 @@ fn read_only_callable_coercions_preserve_heap_arguments() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn reading_an_ascribed_callback_accepts_a_subtype() {
+    let source = indoc! { r#"
+        fn one() -> int { 1 }
+        fn read(f: () -> int ! fallible) -> int { f() }
+        let f = one;
+        let mut g: () -> int ! () = one;
+        let a = (one: () -> int ! fallible);
+        let b = (f: () -> int ! fallible);
+        let c = (g: () -> int ! fallible);
+        let mut k = read;
+        (a(), b(), c(), read((g: () -> int ! fallible)), k((g: () -> int ! fallible)))
+    "# };
+    assert_val_eq!(
+        TestSession::new().run(source),
+        expected_tuple([1; 5].map(int))
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writing_through_an_ascription_preserves_callback_effects() {
+    for write in [
+        "(f: () -> int ! fallible) = bad",
+        "set((f: () -> int ! fallible))",
+        "let mut k = set; k((f: () -> int ! fallible))",
+        "set(((f: () -> int ! fallible): () -> int ! fallible))",
+        "(p: (() -> int ! fallible, int)).0 = bad",
+        "set((p: (() -> int ! fallible, int)).0)",
+    ] {
+        let source = formatdoc! { r#"
+            fn one() -> int {{ 1 }}
+            fn bad() -> int {{ panic("oops") }}
+            fn set(f: &mut (() -> int ! fallible)) {{ f = bad }}
+            let mut f: () -> int ! () = one;
+            let mut p: (() -> int ! (), int) = (one, 0);
+            {write}
+        "# };
+        TestSession::new()
+            .fail_compilation(&source)
+            .expect_invalid_effect_inclusion(effect(PrimitiveEffect::Fallible), no_effects());
+    }
+    assert_val_eq!(
+        TestSession::new().run("let mut p = (1, 2); (p: (int, int)).0 = 3; p.0"),
+        int(3)
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn writing_callable_coercions_preserve_argument_invariance() {
     let source = "fn replace(f: &mut (() -> int ! fallible)) { f = || [1][1]; }
                   fn invoke(f: (&mut (() -> int ! ())) -> (),

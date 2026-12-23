@@ -12,7 +12,7 @@ use crate::{
     containers,
     format::FormatWith,
     hir::{
-        self, CallArgument, Case, ENode, ENodeArena, Elaborated, GetDictionary, LoopId,
+        self, CallArgument, Case, ENode, ENodeArena, ENodeId, Elaborated, GetDictionary, LoopId,
         dictionary::{DictionaryReq, EvidenceBinding, EvidenceBindingSource, StaticEvidence},
         elaborated_node_is_place_reference,
         function::ArgConvention,
@@ -30,9 +30,9 @@ use crate::{
     },
     module::{
         self, EvidenceBindingId, ExtraParameterId, FunctionId, LocalDeclId, LocalFunctionId,
-        Module, ModuleEnv, ModuleId, ParentAccessor, ResolvedLocalClone, ResolvedLocalDrop,
-        ResolvedTakeLocalValueMode, TraitDictionaryEntry, TraitDictionaryId, TraitId, TraitImpl,
-        TraitImplId,
+        LocalStorage, Module, ModuleEnv, ModuleId, ParentAccessor, ResolvedLocalClone,
+        ResolvedLocalDrop, ResolvedTakeLocalValueMode, TraitDictionaryEntry, TraitDictionaryId,
+        TraitId, TraitImpl, TraitImplId,
         id::{Id, IdVec},
     },
     std::{
@@ -1042,6 +1042,10 @@ impl<'a> Emitter<'a> {
         let mut actions = Vec::new();
         for &local in cleanup {
             let decl = self.local_declaration(local);
+            if matches!(decl.storage, LocalStorage::Accessor) {
+                actions.push(CleanupAction::PendingProject(local));
+                continue;
+            }
             if !decl.owns_storage() {
                 continue;
             }
@@ -1073,6 +1077,7 @@ impl<'a> Emitter<'a> {
     /// nothing if the current block is already terminated, mirroring `emit_drop`.
     fn emit_cleanup(&mut self, span: Location, action: CleanupAction) {
         match action {
+            CleanupAction::PendingProject(_) => {}
             CleanupAction::Drop(o) => self.emit_drop(span, o.place, o.dropped_ty, o.spec),
             CleanupAction::EndProject { place, call_ty } => {
                 if !self.current_block_is_terminated() {
@@ -2207,7 +2212,7 @@ impl<'a> Emitter<'a> {
             K::WithPlace(n) => {
                 // An addressor subscript site: bind the accessor's place, then the body (a
                 // `LoadLocal` of the binding, possibly projected) is itself a place.
-                self.bind_local_for_with_place(n);
+                self.bind_local_to_place(n.binding, n.place);
                 self.lower_as_place(&self.hir_arena[n.body])
             }
 
@@ -2317,6 +2322,17 @@ impl<'a> Emitter<'a> {
             return;
         }
 
+        let end = self.lower_project(accessor, n.binding);
+        self.end_effects_unsafe(effects_unsafe);
+        self.context
+            .scopes
+            .last_mut()
+            .expect("open accessor scope")
+            .push_action(end);
+    }
+
+    /// Only a successful ramp installs the obligation to end the projection.
+    fn lower_project(&mut self, accessor: &ENode, binding: LocalDeclId) -> CleanupAction {
         let (callee, extra_arguments, visible_arguments, call_ty) = match &accessor.kind {
             // A statically known member: a constant function callee plus its evidence arguments.
             hir::NodeKind::StaticApply(app) => (
@@ -2350,7 +2366,7 @@ impl<'a> Emitter<'a> {
         //
         // A fallible `project` becomes an `invoke` whose explicit error successor drops the
         // caller's live temporaries before propagating.
-        let element_ty = self.local_declaration(n.binding).ty;
+        let element_ty = self.local_declaration(binding).ty;
         let place = self
             .insert(Operation::project(
                 accessor.span,
@@ -2360,32 +2376,20 @@ impl<'a> Emitter<'a> {
                 call_ty.clone(),
             ))
             .unwrap();
-        self.end_effects_unsafe(effects_unsafe);
-        self.context.locals.insert(n.binding, place.clone());
-        let scope = self
-            .context
-            .scopes
-            .last_mut()
-            .expect("the accessor-ramp temporary scope must be active");
-        scope.push_action(CleanupAction::EndProject { place, call_ty });
+        self.context.locals.insert(binding, place.clone());
+        CleanupAction::EndProject { place, call_ty }
     }
 
-    /// Lowers the addressor `place` of a [`hir::WithPlace`] and binds its non-owning `binding`
-    /// local to that place, so the driver `body` can read it through `LoadLocal(binding)`.
-    ///
-    /// Mirrors the interpreter's `eval_with_place`: the binding aliases existing caller-rooted
-    /// storage, so no store is emitted (the same shape as a non-owning `StoreLocal` alias).
-    ///
-    /// A binding to a local, as a compound assignment `y += 1` makes, stands for that local itself,
-    /// so a tracked mutable local stays tracked through it.
-    fn bind_local_for_with_place(&mut self, n: &hir::WithPlace<Elaborated>) {
-        if let hir::NodeKind::LoadLocal(local) = &self.hir_arena[n.place].kind {
+    /// A binding to a local stands for that local itself. This keeps a
+    /// scalar in a register until a consumer actually needs its address.
+    fn bind_local_to_place(&mut self, binding: LocalDeclId, source: ENodeId) {
+        if let hir::NodeKind::LoadLocal(local) = &self.hir_arena[source].kind {
             let local = self.aliased_local(local.id);
-            self.context.local_aliases.insert(n.binding, local);
+            self.context.local_aliases.insert(binding, local);
             return;
         }
-        let place = self.lower_as_place(&self.hir_arena[n.place]);
-        self.context.locals.insert(n.binding, place);
+        let place = self.lower_as_place(&self.hir_arena[source]);
+        self.context.locals.insert(binding, place);
     }
 
     /// Lowers a `Case` scrutinee to the operand its dispatch reads *non-consumingly*, and reports
@@ -3074,7 +3078,7 @@ impl<'a> Emitter<'a> {
             // A subscript site returns its body's value; returning runs the scoped accessor's
             // slide, as it drops the enclosing scopes' locals.
             K::WithPlace(n) => {
-                self.bind_local_for_with_place(n);
+                self.bind_local_to_place(n.binding, n.place);
                 self.lower_return(&self.hir_arena[n.body]);
             }
             K::WithYielded(n) => {
@@ -3353,14 +3357,33 @@ impl<'a> Emitter<'a> {
             }
 
             K::StoreLocal(n) => {
+                if matches!(self.local_declaration(n.id).storage, LocalStorage::Accessor) {
+                    let end = self.lower_project(&self.hir_arena[n.value], n.id);
+                    let scope = self
+                        .context
+                        .scopes
+                        .last_mut()
+                        .expect("accessor belongs to a block");
+                    // The block registered all drops up front. Keep this end
+                    // between the drops declared before and after the let.
+                    let slot = scope.actions.iter_mut().find(|action|
+                        matches!(action, CleanupAction::PendingProject(id) if *id == n.id)
+                    ).expect("accessor has a cleanup position");
+                    *slot = end;
+                    scope.pad = None;
+                    self.store_unit_result(node.span, destination);
+                    return;
+                }
                 // Initialize the local's storage. A non-owning local is an alias: bind it to the
                 // place of its initializer (no store). Otherwise the local's `clone` dispatch
                 // decides how the value is produced: `None`/`TrivialCopy` stores the produced
                 // value directly; `Static`/`Dictionary` perform `Value::clone` into the target
                 // (deferred).
                 if !self.local_declaration(n.id).owns_storage() {
-                    let aliasee = self.lower_as_place(&self.hir_arena[n.value]);
-                    self.context.locals.insert(n.id, aliasee);
+                    self.bind_local_to_place(n.id, n.value);
+                    if node.ty != Type::never() {
+                        self.store_unit_result(node.span, destination);
+                    }
                     return;
                 }
                 // A deferred local binds the value its initializer produces; one needing its place
@@ -3915,7 +3938,7 @@ impl<'a> Emitter<'a> {
             K::WithPlace(n) => {
                 // An addressor subscript site: bind the accessor's place, then lower the body
                 // (which reads the binding) into the destination.
-                self.bind_local_for_with_place(n);
+                self.bind_local_to_place(n.binding, n.place);
                 self.lower_value_into(&self.hir_arena[n.body], destination);
             }
 
@@ -4179,7 +4202,7 @@ struct InsertionContext {
     variables: Variables<LocalDeclId>,
 
     /// The non-owning locals bound to another local, which they stand for (see
-    /// `bind_local_for_with_place`).
+    /// `bind_local_to_place`).
     local_aliases: FxHashMap<LocalDeclId, LocalDeclId>,
 
     /// The MIR values bound to extra parameters of the function.
@@ -4314,6 +4337,8 @@ impl Scope {
 /// A single deferred cleanup action run on scope exit, transfer, and the error pad.
 #[derive(Clone)]
 enum CleanupAction {
+    /// Before the initializer reaches its yield there is nothing to resume.
+    PendingProject(LocalDeclId),
     /// Drop an owned local (init-guarded `Value::drop`).
     Drop(DropObligation),
 
@@ -4330,7 +4355,7 @@ impl CleanupAction {
     /// not participate in the MIR source-error CFG.
     fn is_source_fallible(&self) -> bool {
         match self {
-            Self::Drop(_) => false,
+            Self::Drop(_) | Self::PendingProject(_) => false,
             Self::EndProject { call_ty, .. } => call_ty.slide_may_fail(),
         }
     }

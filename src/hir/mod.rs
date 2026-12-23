@@ -394,41 +394,22 @@ pub(crate) fn node_is_stable_storage_place_reference(arena: &NodeArena, node_id:
         && !matches!(arena[node_id].kind, NodeKind::GetTraitMethod(_))
 }
 
-/// Resolve a deferred let-binding storage decision once the mutability of the binding and of
-/// its initializer are known, and return whether the local then owns its storage.
-pub(crate) fn resolve_deferred_local_storage_shape(
-    arena: &NodeArena,
-    local: &mut LocalDecl<Unelaborated>,
-) -> bool {
-    let LocalStorage::Deferred(deferred) = local.storage.clone() else {
-        return false;
-    };
-    // A mode that is still open can change the decision, which is taken once it is known.
-    if deferred.initializer_mut_ty.is_variable() || deferred.binding_mut_ty.is_variable() {
+/// A closure copies a captured slot only if its body mutates the copy.
+pub(crate) fn resolve_capture_storage(local: &mut LocalDecl<Unelaborated>) -> bool {
+    if !matches!(
+        local.storage,
+        LocalStorage::Deferred(DeferredLocalStorage::Capture)
+    ) || local.mut_ty.is_variable()
+    {
         return false;
     }
-
-    let initializer_is_known_immutable = deferred
-        .initializer_mut_ty
-        .as_resolved()
-        .is_some_and(|mut_ty| !mut_ty.is_mutable());
-    let binding_is_mutable = deferred
-        .binding_mut_ty
-        .as_resolved()
-        .is_some_and(|mut_ty| mut_ty.is_mutable());
-    let can_alias_initializer = !binding_is_mutable
-        && initializer_is_known_immutable
-        && node_is_stable_place_reference(arena, deferred.initializer);
-
-    if local.ty == Type::never() || can_alias_initializer {
-        local.set_non_owning_storage();
-        false
-    } else {
-        if node_is_stable_place_reference(arena, deferred.initializer) {
-            local.clone = Some(PendingLocalClone::Unknown);
-        }
+    if local.mut_ty.is_mutable() && local.ty != Type::never() {
+        local.clone = Some(PendingLocalClone::Unknown);
         local.set_owned_storage(PendingLocalDrop::Unknown);
         true
+    } else {
+        local.set_non_owning_storage();
+        false
     }
 }
 
@@ -2020,7 +2001,12 @@ impl<P: HirPhase> Node<P> {
                         let local = &locals[*id];
                         writeln!(
                             f,
-                            "{indent_str}⎸ drop {} at {} as \"{}\"",
+                            "{indent_str}⎸ {} {} at {} as \"{}\"",
+                            if matches!(local.storage, LocalStorage::Accessor) {
+                                "end accessor"
+                            } else {
+                                "drop"
+                            },
                             local.ty.format_with(env),
                             local.slot,
                             local.name.0,

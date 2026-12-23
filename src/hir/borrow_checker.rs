@@ -21,7 +21,7 @@ use crate::{
         value::LiteralValue,
     },
     internal_compilation_error,
-    module::{FunctionId, LocalDeclId, LocalDecls, id::Id},
+    module::{FunctionId, LocalDeclId, LocalDecls, LocalStorage, id::Id},
     std::{
         STD_MODULE_ID,
         string::{StaticStr, string_type},
@@ -181,6 +181,10 @@ where
 }
 
 impl Path {
+    pub(super) fn root(&self) -> Option<LocalDeclId> {
+        self.variable
+    }
+
     fn from_local(id: LocalDeclId) -> Self {
         Self {
             variable: Some(id),
@@ -274,6 +278,8 @@ impl Path {
                 },
                 None => Provenance::Path(Self::from_local(node.id)),
             },
+            // An immutable dictionary entry cannot be changed by a caller write.
+            GetTraitMethod(_) => Provenance::Fresh,
             // Storage still to be initialized supplies no provenance.
             Uninit => Provenance::Unknown,
             // A place of a form that this traversal does not follow has missing provenance; any
@@ -350,6 +356,8 @@ pub(super) fn written_paths(
             Path::try_from_node(arena, with.accessor, context)
         }
         NodeKind::Assign(assign) => place(assign.place),
+        NodeKind::Yield(value) => place(*value),
+        NodeKind::DropValue(drop) => place(drop.target),
         NodeKind::StoreLocal(store) => Some(Path::from_local(store.id)),
         NodeKind::TakeLocalValue(take) => Some(Path::from_local(take.id)),
         NodeKind::DropClosureEnv(drop) => place(drop.target),
@@ -625,6 +633,18 @@ fn write_moves_selection(selected: &Path, written: &Path) -> bool {
     false
 }
 
+/// A diverging argument can only invalidate an earlier selection if it
+/// reaches its use, or transfers to a loop that can still reach the use.
+fn may_reach_selection(arena: &ENodeArena, node: ENodeId, binding: Option<LocalDeclId>) -> bool {
+    match &arena[node].kind {
+        NodeKind::Break(_) | NodeKind::Continue(_) => true,
+        NodeKind::LoadLocal(load) => Some(load.id) == binding,
+        kind => elaborated_child_node_ids(kind)
+            .into_iter()
+            .any(|child| may_reach_selection(arena, child, binding)),
+    }
+}
+
 /// The first write, while `node_id` is evaluated, that may move the place `selected`, which is
 /// selected before `node_id` is evaluated and used after. `binding` is what stands for the
 /// selection, if a binding does: the call that takes it is checked with its other arguments.
@@ -636,6 +656,9 @@ fn evaluation_moves_selection(
     context: &BorrowContext<'_, Elaborated>,
 ) -> Option<Location> {
     let node = &arena[node_id];
+    if node.ty == Type::never() && !may_reach_selection(arena, node_id, binding) {
+        return None;
+    }
     let is_selection = |place: ENodeId, context: &BorrowContext<'_, Elaborated>| {
         binding.is_some_and(|binding| place_is_rooted_in_binding(arena, place, binding, context))
     };
@@ -1092,6 +1115,36 @@ fn evaluation_overlaps_reserved(
     }
 }
 
+enum AliasUse {
+    Overlap,
+    ReturnRoot,
+}
+
+/// An indirect accessor may give a place in its receiver or in its own frame.
+/// Account for the former when checking overlap. The latter prevents the place
+/// from escaping the frame through an addressor or a yield.
+fn stored_aliases(
+    arena: &ENodeArena,
+    root: ENodeId,
+    locals: &LocalDecls<Elaborated>,
+    usage: AliasUse,
+) -> FxHashMap<LocalDeclId, ENodeId> {
+    let mut aliases = FxHashMap::default();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let kind = &arena[node].kind;
+        if let NodeKind::StoreLocal(store) = kind
+            && (matches!(locals[store.id].storage, LocalStorage::NonOwning)
+                || (matches!(usage, AliasUse::Overlap)
+                    && matches!(locals[store.id].storage, LocalStorage::Accessor)))
+        {
+            aliases.insert(store.id, store.value);
+        }
+        pending.extend(elaborated_child_node_ids(kind));
+    }
+    aliases
+}
+
 pub fn check_elaborated_borrows(
     arena: &ENodeArena,
     node_id: ENodeId,
@@ -1103,7 +1156,7 @@ pub fn check_elaborated_borrows(
         node_id,
         locals,
         array_index_members(modules),
-        &mut FxHashMap::default(),
+        &mut stored_aliases(arena, node_id, locals, AliasUse::Overlap),
     )
 }
 
@@ -1395,7 +1448,7 @@ pub fn check_elaborated_yield_roots(
     locals: &LocalDecls<Elaborated>,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    let aliases = FxHashMap::default();
+    let aliases = stored_aliases(arena, node_id, locals, AliasUse::ReturnRoot);
     try_for_each_in_place_scopes(
         arena,
         node_id,
@@ -1505,11 +1558,12 @@ pub(super) fn elaborated_node_declares_local(
 pub fn check_elaborated_place_return_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
+    locals: &LocalDecls<Elaborated>,
     base_parameter: Option<LocalDeclId>,
     subject: SubscriptDefinitionSubject,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    let aliases = FxHashMap::default();
+    let aliases = stored_aliases(arena, node_id, locals, AliasUse::ReturnRoot);
     try_for_each_in_place_scopes(
         arena,
         node_id,

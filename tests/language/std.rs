@@ -591,9 +591,9 @@ fn mutable_let_clone_does_not_clone_more_than_needed() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn array_index_uses_value_clone() {
+fn immutable_binding_reads_array_element_in_place() {
     let mut session = TestSession::new();
-    // Exact clone counts test dispatch in unoptimized modes; ownership rewrites may remove clones.
+    // No clone is needed while the array stays unchanged.
     session.without_optimized_mode();
     assert_val_eq!(
         session.run(
@@ -605,7 +605,7 @@ fn array_index_uses_value_clone() {
             testing::clone_tracked_payload(item) * 10 + testing::clone_tracked_clone_count()
             "#
         ),
-        int(71)
+        int(70)
     );
 }
 
@@ -832,7 +832,7 @@ fn temporary_array_index_shared_ref_call_does_not_clone() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn temporary_array_index_let_uses_value_clone() {
+fn temporary_array_index_let_borrows_the_temporary() {
     let mut session = TestSession::new();
     // Exact lifecycle counts are instrumentation, not observable Value semantics.
     session.without_optimized_mode();
@@ -846,7 +846,7 @@ fn temporary_array_index_let_uses_value_clone() {
                 + testing::clone_tracked_clone_count()
             "#
         ),
-        int(72)
+        int(71)
     );
 }
 
@@ -873,7 +873,7 @@ fn temporary_tuple_projection_shared_ref_call_does_not_clone() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn temporary_tuple_projection_let_uses_value_clone() {
+fn temporary_tuple_projection_let_borrows_the_temporary() {
     let mut session = TestSession::new();
     // Optimization may borrow instead of cloning, so only the interpreters count clones.
     session.without_optimized_mode();
@@ -889,7 +889,7 @@ fn temporary_tuple_projection_let_uses_value_clone() {
             observed + testing::clone_tracked_payload(value) * 100
             "#
         ),
-        int(772)
+        int(771)
     );
 }
 
@@ -916,7 +916,7 @@ fn temporary_record_projection_shared_ref_call_does_not_clone() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn temporary_record_projection_let_uses_value_clone() {
+fn temporary_record_projection_let_borrows_the_temporary() {
     let mut session = TestSession::new();
     // Optimization may borrow instead of cloning, so only the interpreters count clones.
     session.without_optimized_mode();
@@ -932,7 +932,7 @@ fn temporary_record_projection_let_uses_value_clone() {
             observed + testing::clone_tracked_payload(value) * 100
             "#
         ),
-        int(772)
+        int(771)
     );
 }
 

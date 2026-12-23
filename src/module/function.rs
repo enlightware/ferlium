@@ -24,7 +24,7 @@ use crate::{
     define_id_type,
     format::FormatWith,
     hir::{
-        ENodeArena, ENodeId, Elaborated, HirPhase, NodeId, UNodeArena, UNodeId, Unelaborated,
+        ENodeArena, ENodeId, Elaborated, HirPhase, UNodeArena, UNodeId, Unelaborated,
         borrow_checker::{
             check_elaborated_borrows, check_elaborated_literal_invariants,
             check_elaborated_place_return_roots, check_elaborated_yield_roots,
@@ -244,14 +244,14 @@ impl<P: HirPhase> LocalDecl<P> {
     pub fn local_drop(&self) -> Option<&P::LocalDrop> {
         match &self.storage {
             LocalStorage::Owned { drop } => Some(drop),
-            LocalStorage::NonOwning | LocalStorage::Deferred(_) => None,
+            LocalStorage::NonOwning | LocalStorage::Accessor | LocalStorage::Deferred(_) => None,
         }
     }
 
     pub fn local_drop_mut(&mut self) -> Option<&mut P::LocalDrop> {
         match &mut self.storage {
             LocalStorage::Owned { drop } => Some(drop),
-            LocalStorage::NonOwning | LocalStorage::Deferred(_) => None,
+            LocalStorage::NonOwning | LocalStorage::Accessor | LocalStorage::Deferred(_) => None,
         }
     }
 
@@ -311,9 +311,11 @@ pub enum LocalStorage<P: HirPhase = Unelaborated> {
     /// The local aliases existing storage and does not need lexical cleanup.
     #[default]
     NonOwning,
+    /// A non-owning place whose quiet accessor ends at lexical cleanup.
+    Accessor,
     /// The local owns storage that is released with the given drop mode.
     Owned { drop: P::LocalDrop },
-    /// The local's storage mode depends on final inferred mutability.
+    /// Inference has not yet decided whether this local needs a copy.
     Deferred(P::DeferredLocalStorage),
 }
 
@@ -321,6 +323,7 @@ impl LocalStorage<Unelaborated> {
     pub fn into_elaborated(self) -> LocalStorage<Elaborated> {
         match self {
             LocalStorage::NonOwning => LocalStorage::NonOwning,
+            LocalStorage::Accessor => LocalStorage::Accessor,
             LocalStorage::Owned { drop } => LocalStorage::Owned {
                 drop: drop.into_elaborated(),
             },
@@ -333,11 +336,11 @@ impl LocalStorage<Unelaborated> {
 
 /// Deferred storage decision for a `let` binding initialized from a place.
 #[derive(Debug, Clone, Copy)]
-pub struct DeferredLocalStorage {
-    pub initializer: NodeId,
-    pub initializer_mut_ty: MutType,
-    /// The binding's mutability, which may be resolved only by inference of its uses.
-    pub binding_mut_ty: MutType,
+pub enum DeferredLocalStorage {
+    /// An immutable binding borrows its initializer until a use requires a snapshot.
+    Place,
+    /// A closure needs a private copy of a captured slot only if it mutates it.
+    Capture,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -799,6 +802,7 @@ impl PendingModuleFunction {
             check_elaborated_place_return_roots(
                 dst_arena,
                 elaborated.root,
+                &elaborated.locals,
                 base_parameter,
                 subject,
                 ctx.trait_solver.others,

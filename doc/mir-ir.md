@@ -169,6 +169,10 @@ bridges the two.
   A place formed while a projection is open may be used after its `end_project` if it is rooted
   outside what the projection exposes, which HIR checks.
 
+A quiet projection held by a local ends at block exit, in reverse order with the other cleanups.
+Lowering reserves its position when entering the block and fills it after a successful `project`.
+A failure before the yield uses the earlier cleanup pad, which has no `end_project` for that call.
+
 Native member addressors use `AddressorPlace` with explicit native result metadata recording the
 receiver root, pointee layout, and access permission; see [abi.md](abi.md#native-member-addressors).
 The receiver, including a temporary, must remain live throughout every use of the returned place.

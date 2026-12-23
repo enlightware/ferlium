@@ -290,8 +290,14 @@ callable effects, must match exactly. A coercion may discard mutable access and 
 result. This depends on the expected result capability, whereas argument write-back depends on the
 actual callee's access.
 
-Value ascriptions check subtyping and expose the annotated value type; place ascriptions require
-exact equality so writes preserve storage identity. In an annotation, each `_` is inferred on its
+An annotation on `let` or `let mut` gives the new binding's type.
+The initializer may have a subtype.
+An expression ascription `(x: T)` also accepts a subtype when reading `x`, even if `x` is mutable.
+If the consumer can write through the ascription, the storage type must match `T` exactly.
+Currently, only an ascription on a variable preserves write access.
+For example, `(p: P).a[0] = 7` works, but `(p.a: [int])[0] = 7` reads `p.a` as a value and is refused.
+
+In an annotation, each `_` is inferred on its
 own, and so is each effect that a function type leaves unwritten; one that a type alias repeats
 stays one unknown. Mutable call arguments require the reverse compatibility check whenever the
 actual callee can write.
@@ -423,12 +429,15 @@ from these decisions and takes no part in them.
 Once what an access takes is known to give a place, the access binds that place, as one known at
 once does, so that what is decided on it afterwards sees one form.
 
-At publication, inference visits [access chains and call arguments](hir-ownership.md#access-chains-and-call-arguments)
-in evaluation order. It tracks each by-value read until the consumer finishes using it.
-For a member's extra arguments, that can be as early as a quiet yield or as late as writeback.
-If a write overlaps a pending read or keeping the accessor open would delay an effect,
-inference records `PlaceHolding::Copied` on the binding and asks for `Value` at the read.
-Otherwise it records `PlaceHolding::InPlace`. Elaboration follows that decision.
+At publication, inference visits [operands](hir-ownership.md#access-chains-and-call-arguments)
+and [immutable bindings](hir-ownership.md#local-storage) in evaluation order.
+It tracks which sources may have been written since each read, joins paths at branches and
+iterates loops until the incoming facts stop changing.
+A nested loop keeps the writes found on earlier passes through the outer loop.
+A use reached by such a write or an observable slide requires a copy.
+Inference settles the bindings in order so a copy can protect later aliases.
+It records `PlaceHolding` and asks for `Value` for each required copy.
+Elaboration follows that decision.
 
 By value is the default because a mode, unlike an effect, decides what runs: through a subscript it
 selects the member, so a mutable default would change which member a reader gets and add the

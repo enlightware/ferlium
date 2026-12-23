@@ -115,6 +115,7 @@ impl SnapshotWrittenType {
 enum SnapshotLocalStorage {
     NonOwning,
     Owned { drop: ResolvedLocalDrop },
+    Accessor,
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -328,6 +329,7 @@ impl SnapshotLocalDecl {
     ) -> Result<Self, SnapshotError> {
         let storage = match value.storage {
             LocalStorage::NonOwning => SnapshotLocalStorage::NonOwning,
+            LocalStorage::Accessor => SnapshotLocalStorage::Accessor,
             LocalStorage::Owned { drop } => SnapshotLocalStorage::Owned { drop },
             LocalStorage::Deferred(value) => match value {},
         };
@@ -361,6 +363,7 @@ impl SnapshotLocalDecl {
             scope: self.scope,
             storage: match self.storage {
                 SnapshotLocalStorage::NonOwning => LocalStorage::NonOwning,
+                SnapshotLocalStorage::Accessor => LocalStorage::Accessor,
                 SnapshotLocalStorage::Owned { drop } => LocalStorage::Owned { drop },
             },
             slot: self.slot,
