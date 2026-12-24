@@ -861,7 +861,7 @@ impl<E: EntryFunction> Callable for NativeCallable<E> {
 
 // A C entry has no context argument in which to carry a Rust callback. Function items and
 // captureless closures encode their behavior entirely in their zero-sized type.
-fn check_stateless_rust_function<F: Copy + 'static>(_: F) {
+pub(super) fn check_stateless_rust_function<F: Copy + 'static>(_: F) {
     const {
         assert!(
             size_of::<F>() == 0,
@@ -875,7 +875,7 @@ fn check_stateless_rust_function<F: Copy + 'static>(_: F) {
 /// # Safety
 /// F must have been supplied as a live value to check_stateless_rust_function before the
 /// entry became callable. This proves F is inhabited and zero-sized; Copy rules out drop glue.
-unsafe fn stateless_rust_function<F: Copy>() -> F {
+pub(super) unsafe fn stateless_rust_function<F: Copy>() -> F {
     // SAFETY: the caller proves F is inhabited and has no representation bytes. Reconstructing
     // those zero bytes reproduces the supplied value, including any type-encoded function identity.
     unsafe { MaybeUninit::<F>::zeroed().assume_init() }

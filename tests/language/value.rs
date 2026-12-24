@@ -64,6 +64,28 @@ fn native_member_owned_replacement_drops_detached_value_once() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn native_member_checked_read_and_write_propagate_failures() {
+    let mut session = TestSession::new();
+    assert_val_eq!(
+        session.run(
+            "let mut v = testing::make_clone_tracked();
+             v.checked_payload = 12;
+             v.checked_payload"
+        ),
+        int(12)
+    );
+    for access in ["v.checked_payload", "v.checked_payload = 12"] {
+        assert_eq!(
+            session.fail_run(&format!(
+                "let mut v = testing::make_clone_tracked(); v.payload = -1; {access}"
+            )),
+            SourceFailureKind::InvalidArgument("negative native member".into())
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn native_member_failure_preserves_owner_and_cleans_up() {
     for mode in RunMode::UNOPTIMIZED_INTERPRETERS {
         let mut session = TestSession::new();

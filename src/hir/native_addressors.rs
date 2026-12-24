@@ -26,7 +26,7 @@ fn receiver_place(arg: &ValOrMut, ctx: &EvalCtx) -> Result<Place, RuntimeError> 
 }
 
 macro_rules! addressor {
-    ($name:ident, $fallible:ident, $pointer:ty, $result:ty, $parameter:ident, $mutable:expr) => {
+    ($name:ident, $fallible:ident, $pointer:ty, $result:ty, $borrowed:ty, $parameter:ident, $mutable:expr) => {
         /// A rooted native member entry. Registration is unsafe because Rust cannot check
         /// pointer rooting, stability, or the enclosing value's mutation invariants.
         pub struct $name<T: NativeValue, M: NativeValue>(unsafe extern "C" fn($pointer) -> $result);
@@ -45,6 +45,30 @@ macro_rules! addressor {
                 entry: unsafe extern "C" fn($pointer) -> $result,
             ) -> NativeCallable<Self> {
                 NativeCallable::new(Self(entry))
+            }
+
+            /// Adapt a stateless Rust function that borrows the receiver and returns a member pointer.
+            ///
+            /// # Safety
+            /// The function must uphold the same member and receiver invariants as [`Self::new`].
+            pub unsafe fn from_rust<F>(function: F) -> NativeCallable<Self>
+            where
+                F: Fn($borrowed) -> $result + Copy + 'static,
+            {
+                check_stateless_rust_function(function);
+                unsafe extern "C" fn entry<T: NativeValue, M: NativeValue, F>(
+                    mut receiver: $pointer,
+                ) -> $result
+                where
+                    F: Fn($borrowed) -> $result + Copy,
+                {
+                    // SAFETY: from_rust validated F. The executor supplies a live receiver
+                    // with the registered access for this call.
+                    let function = unsafe { stateless_rust_function::<F>() };
+                    function(unsafe { $parameter::<T>::borrow(&mut receiver) })
+                }
+                // SAFETY: the caller guarantees the rooted member contract.
+                unsafe { Self::new(entry::<T, M, F>) }
             }
         }
         impl<T: NativeValue, M: NativeValue> sealed::Entry for $name<T, M> {}
@@ -128,6 +152,33 @@ macro_rules! addressor {
             ) -> NativeCallable<Self> {
                 NativeCallable::new(Self(entry))
             }
+
+            /// Adapt a stateless Rust function returning a member pointer or a source failure.
+            ///
+            /// # Safety
+            /// The function must uphold the same member and receiver invariants as [`Self::new`].
+            pub unsafe fn from_rust<F>(function: F) -> NativeCallable<Self>
+            where
+                F: Fn($borrowed) -> Result<$result, SourceFailureKind> + Copy + 'static,
+            {
+                check_stateless_rust_function(function);
+                unsafe extern "C" fn entry<T: NativeValue, M: NativeValue, F>(
+                    failure: &mut NativeFailureState,
+                    mut receiver: $pointer,
+                    output: &mut MaybeUninit<$result>,
+                ) -> u32
+                where
+                    F: Fn($borrowed) -> Result<$result, SourceFailureKind> + Copy,
+                {
+                    // SAFETY: from_rust validated F. The executor supplies a live receiver
+                    // with the registered access for this call.
+                    let function = unsafe { stateless_rust_function::<F>() };
+                    let receiver = unsafe { $parameter::<T>::borrow(&mut receiver) };
+                    failure.write_result(function(receiver), output)
+                }
+                // SAFETY: the caller guarantees the member contract. Only success writes output.
+                unsafe { Self::new(entry::<T, M, F>) }
+            }
         }
         impl<T: NativeValue, M: NativeValue> sealed::Entry for $fallible<T, M> {}
         impl<T: NativeValue, M: NativeValue> EntryFunction for $fallible<T, M> {
@@ -199,6 +250,7 @@ addressor!(
     NativeFallibleAddressorRef,
     *const T,
     *const M,
+    &T,
     Shared,
     false
 );
@@ -207,6 +259,7 @@ addressor!(
     NativeFallibleAddressorMut,
     *mut T,
     *mut M,
+    &mut T,
     Mutable,
     true
 );

@@ -34,7 +34,7 @@ use ferlium::{
 use regex::Regex;
 use std::{
     cell::{Cell, RefCell},
-    fmt,
+    fmt, ptr,
     sync::LazyLock,
     sync::atomic::AtomicIsize,
 };
@@ -830,37 +830,21 @@ fn make_clone_tracked() -> CloneTrackedNative {
     CloneTrackedNative(7)
 }
 
-unsafe extern "C" fn tracked_member_ref(value: *const CloneTrackedNative) -> *const isize {
-    unsafe { &raw const (*value).0 }
-}
-unsafe extern "C" fn tracked_member_mut(value: *mut CloneTrackedNative) -> *mut isize {
-    unsafe { &raw mut (*value).0 }
-}
-unsafe extern "C" fn tracked_self_ref(
-    value: *const CloneTrackedNative,
-) -> *const CloneTrackedNative {
-    value
-}
-unsafe extern "C" fn tracked_self_mut(value: *mut CloneTrackedNative) -> *mut CloneTrackedNative {
-    value
+fn tracked_member_ref(value: &CloneTrackedNative) -> *const isize {
+    &value.0
 }
 
-unsafe extern "C" fn int_self_ref(value: *const isize) -> *const isize {
-    value
+fn tracked_member_mut(value: &mut CloneTrackedNative) -> *mut isize {
+    &mut value.0
 }
 
-unsafe extern "C" fn tracked_failing_member(
-    failure: &mut ferlium::hir::native_functions::NativeFailureState,
-    value: *mut CloneTrackedNative,
-    output: &mut std::mem::MaybeUninit<*mut isize>,
-) -> u32 {
-    if unsafe { (*value).0 } < 0 {
-        failure.fail(SourceFailureKind::InvalidArgument(
+fn check_member(value: &CloneTrackedNative) -> Result<(), SourceFailureKind> {
+    if value.0 < 0 {
+        Err(SourceFailureKind::InvalidArgument(
             "negative native member".into(),
         ))
     } else {
-        output.write(unsafe { &raw mut (*value).0 });
-        0
+        Ok(())
     }
 }
 
@@ -924,63 +908,84 @@ extern "C" fn tracked_drop_log() -> isize {
 fn add_tracked_members(module: &mut Module) {
     use ferlium::hir::native_functions::{
         NativeAddressorMut, NativeAddressorRef, NativeFallibleAddressorMut,
+        NativeFallibleAddressorRef,
     };
     // SAFETY: this addressor returns its initialized scalar receiver unchanged.
     module.add_function(
         ustr("int_self"),
-        unsafe { NativeAddressorRef::new(int_self_ref) }.description(
+        unsafe { NativeAddressorRef::from_rust(ptr::from_ref::<isize>) }.description(
             ["value"],
             "A rooted scalar addressor.",
             no_effects(),
         ),
     );
     // SAFETY: these entries expose initialized fields (or the receiver itself), with no guard
-    // or extra Rust invariants; the failure entry writes output only on success.
+    // or extra Rust invariants. Both checked entries leave the receiver intact on failure.
     unsafe {
         module.add_native_member(
             ustr("payload"),
-            Some(NativeAddressorRef::new(tracked_member_ref).description(
-                ["self"],
-                "Native payload",
-                no_effects(),
-            )),
-            Some(NativeAddressorMut::new(tracked_member_mut).description(
-                ["self"],
-                "Native payload",
-                no_effects(),
-            )),
+            Some(
+                NativeAddressorRef::from_rust(tracked_member_ref).description(
+                    ["self"],
+                    "Native payload",
+                    no_effects(),
+                ),
+            ),
+            Some(
+                NativeAddressorMut::from_rust(tracked_member_mut).description(
+                    ["self"],
+                    "Native payload",
+                    no_effects(),
+                ),
+            ),
         );
         module.add_native_member(
             ustr("readonly"),
-            Some(NativeAddressorRef::new(tracked_member_ref).description(
-                ["self"],
-                "Read-only payload",
-                no_effects(),
-            )),
+            Some(
+                NativeAddressorRef::from_rust(tracked_member_ref).description(
+                    ["self"],
+                    "Read-only payload",
+                    no_effects(),
+                ),
+            ),
             None,
         );
         module.add_native_member(
             ustr("self_member"),
-            Some(NativeAddressorRef::new(tracked_self_ref).description(
-                ["self"],
-                "Rooted native value",
-                no_effects(),
-            )),
-            Some(NativeAddressorMut::new(tracked_self_mut).description(
-                ["self"],
-                "Rooted native value",
-                no_effects(),
-            )),
+            Some(
+                NativeAddressorRef::from_rust(ptr::from_ref::<CloneTrackedNative>).description(
+                    ["self"],
+                    "Rooted native value",
+                    no_effects(),
+                ),
+            ),
+            Some(
+                NativeAddressorMut::from_rust(ptr::from_mut::<CloneTrackedNative>).description(
+                    ["self"],
+                    "Rooted native value",
+                    no_effects(),
+                ),
+            ),
         );
         module.add_native_member(
             ustr("checked_payload"),
-            Some(NativeAddressorRef::new(tracked_member_ref).description(
-                ["self"],
-                "Read payload",
-                no_effects(),
-            )),
             Some(
-                NativeFallibleAddressorMut::new(tracked_failing_member).description(
+                NativeFallibleAddressorRef::from_rust(|value: &CloneTrackedNative| {
+                    check_member(value)?;
+                    Ok(tracked_member_ref(value))
+                })
+                .description(
+                    ["self"],
+                    "Checked payload",
+                    effect(PrimitiveEffect::Fallible),
+                ),
+            ),
+            Some(
+                NativeFallibleAddressorMut::from_rust(|value: &mut CloneTrackedNative| {
+                    check_member(value)?;
+                    Ok(tracked_member_mut(value))
+                })
+                .description(
                     ["self"],
                     "Checked payload",
                     effect(PrimitiveEffect::Fallible),
