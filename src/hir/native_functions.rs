@@ -1222,6 +1222,26 @@ impl<T: 'static> NativeDropFn<T> {
     pub unsafe fn new(function: unsafe extern "C" fn(*mut T)) -> NativeCallable<Self> {
         NativeCallable::new(Self(function))
     }
+
+    /// Generate a consuming C entry for a stateless Rust function that takes ownership of `T`.
+    /// Use `drop::<T>` to run the ordinary Rust destructor.
+    ///
+    /// # Safety
+    /// Register this only as `Value::drop` for `T`. The callback must not panic.
+    pub unsafe fn from_rust<F>(function: F) -> NativeCallable<Self>
+    where
+        F: Fn(T) + Copy + 'static,
+    {
+        check_stateless_rust_function(function);
+        unsafe extern "C" fn entry<T, F: Fn(T) + Copy>(target: *mut T) {
+            // SAFETY: from_rust validated a live, stateless F before exposing this entry.
+            let function = unsafe { stateless_rust_function::<F>() };
+            // SAFETY: the consuming entry owns one initialized T and leaves its slot empty.
+            function(unsafe { target.read() });
+        }
+        // SAFETY: the entry moves out exactly once. The caller guarantees drop-only use.
+        unsafe { Self::new(entry::<T, F>) }
+    }
 }
 
 impl<T: 'static> sealed::Entry for NativeDropFn<T> {}
@@ -1233,8 +1253,8 @@ impl<T: 'static> EntryFunction for NativeDropFn<T> {
             _: *mut u8,
             _: &mut NativeFailureState,
         ) -> Result<NativeCallOutcome, RuntimeError> {
-            // SAFETY: this adapter is paired with exactly native_value_drop<T>'s entry type;
-            // the executor provides an initialized, exclusively accessible T.
+            // SAFETY: this adapter is paired with the consuming C entry for T.
+            // The executor provides an initialized, exclusively accessible T.
             unsafe {
                 let function: unsafe extern "C" fn(*mut T) = mem::transmute(address);
                 function(inputs[0].cast::<T>());
@@ -1659,6 +1679,20 @@ pub(crate) mod tests {
         );
         ctx.environment.pop().unwrap().discard_storage();
         assert_eq!(count.get(), 1, "storage reclamation must not destroy twice");
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn native_drop_from_rust_transfers_ownership_to_the_callback() {
+        let calls = Rc::new(Cell::new(0usize));
+        let mut slot = MaybeUninit::new(calls.clone());
+        // SAFETY: invoked only as a consuming destructor below.
+        let destructor =
+            unsafe { NativeDropFn::from_rust(|calls: Rc<Cell<usize>>| calls.set(calls.get() + 1)) };
+        // SAFETY: the slot owns one initialized Rc and is left uninitialized by the call.
+        unsafe { (destructor.function.0)(slot.as_mut_ptr()) };
+        assert_eq!(calls.get(), 1);
+        assert_eq!(Rc::strong_count(&calls), 1);
     }
 
     #[test]

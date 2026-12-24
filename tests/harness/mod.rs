@@ -891,11 +891,6 @@ extern "C" fn hash_clone_tracked(
     state.write_isize(value.0);
 }
 
-unsafe extern "C" fn drop_clone_tracked(target: *mut CloneTrackedNative) {
-    // SAFETY: the destructor adapter supplies one exclusively owned, initialized native value.
-    unsafe { target.drop_in_place() };
-}
-
 pub(crate) extern "C" fn reset_native_drops() {
     TRACKED_NATIVE_DROPS.set(0);
 }
@@ -909,8 +904,8 @@ fn clone_tracked_value_clone_function() -> Function {
 }
 
 fn clone_tracked_value_drop_function() -> Function {
-    // SAFETY: this Value::drop entry destroys its native pointee exactly once without freeing it.
-    Box::new(unsafe { NativeDropFn::new(drop_clone_tracked) }) as Function
+    // SAFETY: registered only as Value::drop for CloneTrackedNative.
+    Box::new(unsafe { NativeDropFn::from_rust(drop::<CloneTrackedNative>) }) as Function
 }
 
 extern "C" fn record_tracked_drop(value: isize) {
