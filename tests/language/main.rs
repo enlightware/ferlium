@@ -14,6 +14,7 @@ mod complete_clauses;
 mod complex;
 mod effect_inference;
 mod effects;
+mod host_data;
 mod impl_order;
 mod math;
 mod mir;

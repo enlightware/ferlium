@@ -1,0 +1,16 @@
+// Copyright 2026 Enlightware GmbH
+// SPDX-License-Identifier: Apache-2.0
+
+struct Label;
+
+subscript Label.text(self) -> string {
+    ref {
+        let guard = host::acquire();
+        yield guard.text
+    }
+    mut {
+        let mut guard = host::acquire();
+        yield guard.text;
+        host::changed()
+    }
+}
