@@ -9,10 +9,12 @@ The playground enables them.
 
 ## Custom projections
 
-Custom projections let a named type decide how a field-like access such as `.x` is implemented.
-This is useful when the public projection should not be the same as the type's stored representation.
+A custom projection lets you use field syntax to read or update part of a value.
+For example, `Pixel` stores its coordinates in an array and exposes them as `pixel.x` and `pixel.y`.
 
-For example, `Pixel` stores its coordinates in an array, but exposes `x` and `y` as ordinary projections:
+Use `subscript` to define each projection.
+The `ref` body handles reads and the `mut` body handles writes.
+When reads and writes use the same code, you can combine them in a single `ref mut` body.
 
 ```ferlium,experimental
 struct Pixel {
@@ -37,36 +39,28 @@ pixel.x += 1;
 (pixel.x, pixel.y)
 ```
 
-After these declarations, `pixel.x` and `pixel.y` can be used like ordinary field access.
-The `self` parameter names the value being projected; its type is already given by `Pixel`, so it is not written again.
+`self` is the pixel being accessed.
+The last expression in each body identifies a **place**, a location where a value is stored.
+Here `pixel.x += 1` updates `pixel.coords[0]`, so the example produces `(6, 12)`.
 
-In these projection bodies, the final expression is the stored place that should be exposed.
-That is why reads and assignments through `pixel.x` affect `pixel.coords[0]`.
-
-Define custom projections in the same module as their receiver type.
+Define a custom projection in the same module as the type it belongs to.
 A custom projection cannot have the name of a stored field of its type.
 For types whose representation is private, a custom projection can expose a public field-like view without exposing the stored fields directly.
 
 ## Direct subscript access
 
-Custom projections are used through dot syntax.
-A subscript can also be used directly with the current receiver-first syntax:
+You can also name a subscript directly.
+The value before `->` is its first argument, called the **receiver**.
 
 ```text
 value->[name]
 value->[name](arg)
 ```
 
-This means: use the subscript named `name`, passing `value` as the first argument.
-The syntax is provisional, and is useful when experimenting with subscripts outside of dot projection syntax.
-
-A subscript declaration has one shared signature and one or two access bodies.
-`ref` is used for reads.
-`mut` is used for writes and compound assignment.
-If the same body supports both, write `ref mut`:
+For example, `values->[first]` gives access to the first element of `values`.
 
 ```ferlium,experimental
-subscript first(values: &mut [int]) -> int {
+subscript first(values: &access [int]) -> int {
     ref mut {
         values[0]
     }
@@ -77,42 +71,27 @@ values->[first] += 1;
 values->[first]
 ```
 
-When reads and writes need different implementations, write separate `ref` and `mut` bodies.
-As with functions, ordinary subscript parameter and result types may be inferred, and `_` can be used as a placeholder annotation.
+With `&access`, a read takes the array by value and a write takes it by mutable reference.
+Using `&mut` instead would require a mutable array even for reads.
+The `self` parameter of a custom projection works like `&access`.
 
-A parameter of a subscript can also be passed according to the access, written `&access`.
-A read then takes it by value, and a write takes it as `&mut`:
+As with functions, Ferlium can infer subscript parameter and result types.
+You can use `_` as a placeholder.
 
-```ferlium,experimental
-subscript first(values: &access [int]) -> int {
-    ref mut {
-        values[0]
-    }
-}
+### Access order
 
-fn read(values: [int]) -> int {
-    values->[first]
-}
+Array indexing is itself a subscript.
+In `values->[rows](key)[i]`, both `key` and `i` are subscript arguments.
+Ferlium first identifies the receiver `values`, then evaluates `key` and `i` in that order.
+Only then does it run the code in `rows` and index the result.
 
-let mut values = [10, 20];
-values->[first] += 1;
-read(values)
-```
-
-The `self` parameter of a custom projection is passed so.
-
-Array indexing is implemented through the same subscript mechanism, and it composes with custom and named subscripts.
-
-In a chain such as `values->[rows](key)[i]`, Ferlium evaluates the root, then the arguments and indices in order.
-It then opens the accesses from left to right, so the code in `rows` (the subscript function) runs after the expression for `i`.
 This order applies to reads, writes and mutable arguments.
-In an assignment, Ferlium evaluates the right-hand side before any part of the destination.
+In an assignment, the [right-hand side comes first](./scope-and-mutability.md#assignment-order), before any part of the destination.
 
 ## Scoped subscripts
 
-Some projections cannot return a place directly.
-They need to acquire a resource, expose a temporary place, then release or commit after the access.
-Those subscripts use `yield`:
+Use `yield` when a subscript needs to pause while the caller reads or updates a value.
+For example, `cell` lets the caller update a local copy and then writes it back.
 
 ```ferlium,experimental
 subscript cell(slot: &mut int) -> int {
@@ -128,28 +107,18 @@ value->[cell] += 2;
 value
 ```
 
-The code before `yield` is the prologue.
-The code after `yield` is the epilogue.
-Here, `value->[cell] += 2` adds 2 to `local` before the epilogue writes it back to `slot`.
+At `yield local`, `cell` pauses.
+The caller adds `2` to `local`, then `cell` resumes and writes `3` back to `slot`.
+The code that runs when the subscript resumes is called the **epilogue**.
 
-The epilogue runs after the write for an assignment destination and after the call returns for a `&mut` argument.
-Several mutable arguments can keep accessors open during the same call if their exclusive accesses are disjoint.
-For example, in `swap(a->[cell], b->[cell])`, the epilogue for `b` runs before the epilogue for `a`.
-A chain closes its accesses in reverse order once the whole chain has been used.
-A later step that takes its receiver by value still runs before earlier steps write back.
-To finish a writeback sooner, bind the first part of the chain in a separate `let`.
-
-A scoped member must contain exactly one reachable `yield`.
+A scoped body must have exactly one reachable `yield`.
 It can be nested in blocks, but not in a conditional, a match or a loop.
 
-A `ref` body yields a value, as in `yield slot` or `yield slot + 1`.
-A `mut` or `ref mut` body must yield a mutable place, such as `local` in `cell`.
-If the first parameter is passed as `&mut`, the body can also yield that parameter or part of it.
-For now, a writable member cannot use `yield value->[cell]` because `cell` itself yields.
+### Reading and writing
 
-A body used for reads (`ref` or `ref mut`) must end at `yield`.
-This makes `f(value->[s])` equivalent to `let v = value->[s]; f(v)`.
-If writes need an epilogue, define a separate `mut` body, as in this custom projection.
+A `ref` body yields a value, which can be the result of a calculation.
+A `mut` body yields a place the caller can update.
+For example, this projection lets you read and set a temperature in degrees Celsius while storing it in kelvin.
 
 ```ferlium,experimental
 struct Celsius { kelvin: float }
@@ -168,7 +137,30 @@ t.degrees = 20.0;
 t.degrees
 ```
 
-What must happen after a read, for example recording it, is written as a call after the read.
+For a read, `yield` must be the last operation.
+Here the `ref` body yields the temperature in degrees Celsius and stops.
+If you need to record the read, make an explicit call afterwards.
+
+For a write, `yield` must give the caller a mutable place.
+The caller sets the local variable `degrees` to `20.0`.
+The epilogue converts that temperature back to kelvin.
+
+The mutable place can be a local variable, the first parameter if passed as `&mut`, or part of either.
+For now, `yield value->[cell]` is rejected for writes because `cell` itself yields.
+
+A shared `ref mut` body must satisfy both rules.
+If a write needs an epilogue, as in this example, use a separate `mut` body.
+
+### When writes finish
+
+For an assignment, the epilogue runs after the write.
+For a mutable argument, it runs when the call ends.
+Several disjoint mutable arguments can keep subscripts open during the same call.
+If `swap` takes two mutable arguments, `swap(a->[cell], b->[cell])` runs the epilogue for `b` before the one for `a`.
+
+A chain also closes in reverse order.
+Even a step that takes its receiver by value runs before earlier steps write back.
+If the next step only needs a value, you can split the chain with a `let` to finish the first step sooner.
 
 ## First-class subscripts
 
@@ -176,13 +168,13 @@ Subscripts can be stored in variables and passed around as values.
 The receiving code can then decide which place to access:
 
 ```ferlium,experimental
-subscript first(values: &mut [int]) -> int {
+subscript first(values: &access [int]) -> int {
     ref mut {
         values[0]
     }
 }
 
-subscript second(values: &mut [int]) -> int {
+subscript second(values: &access [int]) -> int {
     ref mut {
         values[1]
     }
@@ -211,17 +203,17 @@ The type of a subscript is written like its declaration, without the names and t
 The members are `ref`, `mut`, or `ref mut` for both:
 
 ```ferlium,experimental
-subscript first(values: &mut [int]) -> int {
+subscript first(values: &access [int]) -> int {
     ref mut {
         values[0]
     }
 }
 
 struct Lens {
-    slot: subscript(&mut [int]) -> int ref mut ! fallible,
+    slot: subscript(&access [int]) -> int ref mut ! fallible,
 }
 
-fn get(values: &mut [int], slot: subscript(&mut [int]) -> int ref) -> int {
+fn get(values: [int], slot: subscript(&access [int]) -> int ref) -> int {
     values->[slot]
 }
 
@@ -238,16 +230,14 @@ get(values, first)
 A subscript type asks for the members it lists, and a subscript with more members is accepted: `get` only reads through `slot`, and takes `first`, which can also write.
 Writing through `slot` in `get` would be rejected, as its type has no `mut` member.
 
-A parameter passed according to the access is written `&access` in a subscript type too, as `subscript(&access [int]) -> int ref mut`.
-
-If nothing in the function says more about the type of a subscript parameter, its receiver is taken as `&access`, and every other argument by value.
-Write the type when the subscript asks for something else: `get` needs it, because this `first` takes its receiver as `&mut` even to read.
+When inferring a subscript parameter’s type, Ferlium defaults to `&access` for the receiver and passes the other arguments by value.
+Write the type explicitly if the subscript needs different access.
 
 Each member can be followed by its effects, as a function type can: `ref ! (fallible) mut ! (read, write)` gives each member its own, and `ref mut ! fallible` gives the same to both.
 Effects that are not written are inferred in annotations, and absent in type definitions, as for function types.
 
-If the place itself holds a function or a subscript, put its type in parentheses: `subscript(&mut [int]) -> ((int) -> int) ref`.
+If the place itself holds a function or a subscript, put its type in parentheses: `subscript(&access [int]) -> ((int) -> int) ref`.
 Without them, `ref` would look like it belongs to the inner type.
 
 The same goes for the effects of the members.
-In the return type of a function or in a type argument, an effect written last belongs to the enclosing function or type, so wrap the whole subscript type in parentheses to keep it: `fn pick() -> (subscript(&mut [int]) -> int ref mut ! fallible)`.
+In the return type of a function or in a type argument, an effect written last belongs to the enclosing function or type, so wrap the whole subscript type in parentheses to keep it: `fn pick() -> (subscript(&access [int]) -> int ref mut ! fallible)`.

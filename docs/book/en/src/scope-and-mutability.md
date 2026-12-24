@@ -49,20 +49,6 @@ a = 2;   // value is ()
 a
 ```
 
-### Assignment order
-
-For both `=` and compound assignments such as `+=`, Ferlium evaluates the right-hand side first.
-It then evaluates the left-hand side once.
-
-```ferlium
-let mut value = 1;
-value += { value = 5; 2 };
-value // 7
-```
-
-The block sets `value` to `5` and produces `2`.
-Only then does `+=` read `value`, so it adds `2` to `5`.
-
 ## Scope
 
 Every block introduces a new [scope](https://en.wikipedia.org/wiki/Scope_(computer_science)).
@@ -76,7 +62,23 @@ let x = 1;
 }
 ```
 
-Here, `y` exists only inside the block. The value of the block is the value of its last expression.
+Here, `y` exists only inside the block.
+The block produces the value of its last expression, `3`.
+
+## Assignment order
+
+You can add to a variable with `+=`, as in `counter += 2`.
+For both `=` and compound assignments such as `+=`, Ferlium evaluates the right-hand side first.
+It then evaluates the left-hand side once.
+
+```ferlium
+let mut value = 1;
+value += { value = 5; 2 };
+value // 7
+```
+
+The block sets `value` to `5` and produces `2`.
+Only then does `+=` read `value`, so it adds `2` to `5`.
 
 ## Shadowing
 
@@ -155,7 +157,8 @@ fn add_one(n) {
 add_one(10)
 ```
 
-The `mut` notation is purely a convenience: the function signature is unchanged, and the caller's value is never affected.
+With `mut n`, the function changes its own local copy of `n`.
+The caller’s value stays the same.
 You can mix `mut` and non-`mut` parameters freely:
 
 ```ferlium

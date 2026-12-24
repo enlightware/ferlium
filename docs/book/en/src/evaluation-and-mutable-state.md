@@ -1,19 +1,14 @@
 # Evaluation and Mutable State
 
-This chapter builds the runtime mental model for mutation in Ferlium.
-The key idea is simple: arguments are passed by value unless a function requires mutable access, in which case a mutable reference is passed and checked for safety.
+When you pass a variable to a function, can the function change its value?
+That depends on how the function takes its argument.
 
 ## Values vs mutable references
 
-Ferlium calls can behave in two different ways, depending on the callee’s parameter mutability:
+- **By value**, the function receives the value of the argument and cannot change the caller’s variable.
+- **By mutable reference**, the function can read and modify the caller’s variable.
 
-- **By value**: the callee receives a value and cannot update the caller’s binding through that parameter.
-- **By mutable reference**: the callee receives mutable access to the caller’s place, and assignments in the callee update the caller’s value.
-
-A practical way to read this is:
-
-- if the function only reads its parameter, treat it as value passing;
-- if the function writes to its parameter, the call requires mutable passing.
+Ferlium usually infers which of the two is needed from the function body.
 
 ```ferlium
 fn plus_one(x) {
@@ -33,16 +28,13 @@ set_1(n);
 
 The function `plus_one` computes a new value and does not mutate `n`.
 On the contrary, because `set_1` assigns to its parameter, the call requires mutable passing.
+To change only a local copy, write [`mut` before the parameter name](./scope-and-mutability.md#mutable-function-parameters).
 
 ## Creating and using a mutable reference
 
-Short reminder: only mutable bindings can be updated. For call passing, this means mutable references are created from mutable bindings when needed.
-
-In Ferlium today, you do not write a separate expression like `&mut x` at the call site. Instead:
-
-- the callee’s parameter mutability (inferred or annotated as `&mut` in function types) determines that mutable passing is required;
-- passing a mutable binding supplies that mutable reference;
-- passing an immutable binding is rejected.
+A function that needs mutable access takes its argument by **mutable reference**.
+At the call site, write the argument as usual.
+For example, `array_append` needs to modify the array you give it.
 
 ```ferlium
 let mut a = [1];
@@ -56,10 +48,10 @@ array_append(a, 2);
 a
 ```
 
-The first program works; the second is rejected because `a` is not mutable.
-The same mutable-passing rule applies to other in-place builders such as `array_prepend` and `string_push_str`.
+The first call updates `a` to `[1, 2]`.
+The second is rejected because `a` is immutable.
 
-You can also see mutable references in function type syntax. `&mut` is supported in function argument positions:
+In a function signature, `&mut` before the type makes the need for mutable access explicit.
 
 ```ferlium
 fn push_zero(xs: &mut [int]) {
@@ -71,9 +63,29 @@ push_zero(data);
 data
 ```
 
+## Argument order
+
+Ferlium first determines which function to call, then evaluates its arguments from left to right, and finally calls the function.
+Each argument passed by value keeps the value it had when it was evaluated.
+
+```ferlium
+fn pair(a: int, b: int) { (a, b) }
+
+fn advance(n: &mut int) {
+    n += 1;
+    n
+}
+
+let mut n = 4;
+pair(n, advance(n)) // (4, 5)
+```
+
+The call reads `4` for the first argument, then `advance` changes `n` to `5`.
+This works just like writing `let first = n;` followed by `pair(first, advance(n))`.
+
 ## Passing mutable references through helper functions
 
-A mutable reference can be forwarded through multiple calls. This is what makes in-place helper-function design work, including recursive call chains.
+A helper can pass the same mutable access on to another function.
 
 ```ferlium
 fn set_1(a) {
@@ -89,12 +101,10 @@ call_set_1(a);
 a
 ```
 
-`call_set_1` does not copy `a`; it forwards the same mutable access, so `set_1` still updates the original binding.
+Ferlium infers that `call_set_1` needs mutable access to `a` because `set_1` does.
 
-This forwarding model is exactly what recursive in-place algorithms rely on: each recursive step receives mutable access to the same underlying structure (or a non-overlapping part of it).
-
-A function received as a parameter is different: its body is not known, so it takes its arguments by value.
-To let it change one, annotate the parameter:
+If you pass a function `f` to a helper, Ferlium assumes by default that `f` takes its arguments by value.
+To let `f` change an argument, annotate its type.
 
 ```ferlium
 fn set_1(a) {
@@ -111,11 +121,10 @@ a
 ```
 
 Without the annotation, `apply(set_1, a)` is rejected, because `f` would take a value and `set_1` needs a mutable reference.
-A mutable binding that holds functions takes an argument as mutable if one of the functions written to it does.
 
 ## Quicksort example
 
-Here is the canonical in-place quicksort algorithm, implemented in Ferlium using mutable references:
+Quicksort uses mutable references to sort an array in place.
 
 ```ferlium
 fn swap(a, i, j) {
@@ -155,25 +164,19 @@ quicksort(a, 0, len(a) - 1);
 a
 ```
 
-How to read this operationally:
+`quicksort`, `partition` and `swap` all update the original array.
+In `swap`, `temp` keeps the old value of `a[i]` even after the next line overwrites that element.
 
-- `a` is mutable in the caller (`let mut a = ...`).
-- `quicksort` and `partition` receive mutable access to that array through calls.
-- `swap` performs writes (`a[i] = ...`) that are visible to all callers in the current call chain.
-- No intermediate copies of the array are created; all updates apply to the original binding.
+## Overlapping arguments
 
-### Aliasing rules enforced today
+A call can read a value and update the same variable.
+For example, `array_append(a, a[0])` reads the first element before appending it.
+Two arguments that both need mutable access must be disjoint.
+Passing the same array twice by mutable reference is a compile-time error.
 
-Ferlium enforces rules to avoid confusing mutable aliasing:
-
-- mutable passing requires mutable places (not immutable bindings);
-- overlapping mutable paths in the same call are rejected;
-- an argument cannot replace the storage that an earlier mutable argument points into.
-
-In other words, a single call cannot pass two mutable arguments that point to the same storage region.
-This is checked by the compiler and reported as an overlap error.
-For example, passing the same array twice as two mutable parameters to a function is rejected.
-So is `set(a[0], shrink(a))` if `shrink` takes `a` mutably: `a[0]` is chosen before `shrink` runs, and might no longer exist after it.
+A mutable argument also has to stay valid until the call finishes.
+Suppose `set` updates its first argument and `shrink` takes an array by mutable reference.
+Ferlium rejects `set(a[0], shrink(a))` because it selects `a[0]` first, and `shrink` could remove it.
 
 ## Mutation is independent of effects
 
