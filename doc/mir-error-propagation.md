@@ -47,7 +47,7 @@ leaves no live result. When a slide may fail, HIR elaboration therefore holds su
 of the block around the projection and re-issues the transfer after it; a failing slide drops them
 like any other local. Type inference requires such held values to implement `Value` before effects
 are final, so conservatively for every slide that might fail. When that is known only once types
-are solved, the requirement waits for it, as `inference.md` describes under argument modes.
+are solved, the requirement waits for it, as described in [inference](inference.md#when-snapshots-and-cleanup-require-value).
 Partial results are likewise built in temporaries, so a failed result holds at most a variant
 shell, which owns nothing and is cleared.
 

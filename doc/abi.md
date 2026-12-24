@@ -96,17 +96,17 @@ or mutation inside the callee. If these accesses overlap, the caller supplies a 
 value at the argument's evaluation point. Two `Let` arguments may share storage; overlapping
 mutable arguments are invalid.
 
-A callable that returns a place returns one within its first visible argument, its base: a
-`MutableRef` if the callable may write it, and otherwise a `Base`, immutable access to the caller's
-storage for as long as the returned place is used. A `Base` argument is never snapshotted: it
-observes what later arguments write to it, and must not overlap a mutable argument.
+An addressor returns a place within its first visible argument, the receiver.
+A writable receiver uses `MutableRef` and a read-only receiver uses `Base`.
+If the source of a `Base` receiver overlaps a mutable argument, the caller passes a snapshot of the receiver.
+The caller keeps the receiver or its snapshot alive through the last use of the returned place.
 
 Physical argument passing is derived from the lowered parameter type:
 
 | Semantic convention and representation | Physical ABI form |
 |-----------------------------------|-------------------|
 | `MutableRef` | Mutable reference/pointer to caller storage |
-| `Base` | Shared reference/pointer to caller storage |
+| `Base` | Shared reference/pointer to the receiver or its snapshot |
 | `Let` with a scalar ABI representation | Direct scalar value |
 | Other concrete `Let` | Shared reference/pointer to storage containing the observed value |
 | Generic `Let` | Shared reference/pointer to storage containing the observed value |
@@ -764,7 +764,7 @@ are memory offsets on Wasm32. [MIR result storage](mir-ir.md#function-boundaries
 these native return forms.
 
 The host guarantees that the pointer is rooted in the receiver, remains valid throughout its
-borrow, and requires no suspended Rust guard or access epilogue. The caller keeps the receiver live
+borrow, and requires no suspended Rust guard or slide. The caller keeps the receiver live
 through every use of the member, including when the receiver is a temporary.
 Entries must not retain input pointers or unwind. A mutable entry additionally guarantees that
 arbitrary valid member mutation and replacement preserve the enclosing Rust value's invariants.

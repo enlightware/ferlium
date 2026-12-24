@@ -7,23 +7,17 @@ why. The binary contracts are in [abi.md](abi.md), the sandbox rules in
 
 ## What Ferlium guarantees
 
-Within a script, Ferlium protects data statically: while a binding or an access may still read a
-place, nothing in the script writes it. That protection replaces run-time borrow flags for
-everything that the script itself does. It covers host data under two conditions:
+A binding such as `let p = a.pose` keeps the value it reads.
+Ferlium can read the pose in place or copy it at the binding if a later write would change what `p` sees.
+It rejects overlapping mutable arguments.
+These checks extend to host data under two conditions.
 
-- **Changes are visible.** Every host operation that changes host data says so in its Ferlium
-  signature: it takes what it changes as a `&mut` parameter, or its data is not reachable through
-  any place that a script holds.
-- **Roots do not alias.** Ferlium treats two values (two locals, two parameters) as independent
-  roots: writing one never changes the other. So two values that a script holds must never expose
-  the same mutable host storage. Two handles to one engine entity break this: with
-  `let p = a.pose; update_pose(b); consume(p)`, where `a` and `b` name the same body, `p` would
-  change under the script. Expose host data through one root, such as a world value that the
-  script indexes (`world->[body](id).pose`), so that Ferlium sees the overlap; or make each handle
-  the only one that reaches its data.
+- **Changes are visible.** A host operation that changes data reachable by the script must take that data through a `&mut` parameter.
+- **Independent roots stay independent.** Writing through one root must never change data reachable through another.
 
-A member that serves reads can fetch host data before `yield`.
-Only a `mut` member may run code after `yield`, for example to notify the host of a write.
+For example, suppose `a` and `b` are separate handles to the same body.
+In `let p = a.pose; update_pose(b); consume(p)`, Ferlium cannot see that updating `b` changes `a.pose`.
+Expose the bodies through a single root, as in `world->[body](id).pose`, or give each body a unique handle.
 
 ## Recommended: stable storage and native member addressors
 
@@ -103,19 +97,14 @@ subscript Body.pose(self) -> Matrix {
 body.pose[0] = 1.0
 ```
 
-The `ref` and `mut` bodies are separate here because the `mut` body acts after its `yield`; a
-shared `ref mut` body must be quiet, as it also serves reads. Elements of the matrix are reached in
-place through its own addressors, or through its Ferlium layout if it is structurally exposed
-([abi.md](abi.md#rust-structural-interoperability)). During the write, Ferlium's exclusivity
-refuses or copies any other access to the same root, so the conditions above (visible changes,
-roots that do not alias) cover writes too.
+Only the `mut` body can notify the host after the write.
+A shared `ref mut` body also serves reads and must end quietly.
+The script can reach individual elements through the matrix's addressors or its [structural layout](abi.md#rust-structural-interoperability).
 
 ## When something must happen right after a read
 
-An action that must happen at a precise point after a read, such as releasing a resource that
-the next statement needs, or logging the access, is not part of a read. Write it as an explicit
-call after the read. A member that serves reads, of a field projection or of a named subscript,
-is refused if it acts after its `yield`: a read is a value, and has no "after".
+If you need to log a read or release a resource before the next statement, make an explicit call after the read.
+A guard can stay alive until block exit, and a member that serves reads cannot run code after `yield`.
 
 ## What to avoid
 

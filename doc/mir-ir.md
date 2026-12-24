@@ -125,15 +125,14 @@ a private callee variant which must consume it on every exit. Raw semantic MIR u
 three conventions; an optimized `owned` argument requires proof that the caller relinquishes
 ownership.
 
-A `Let` parameter of a concrete scalar type (`int`, `float`, `bool`, the compiler-internal
-`raw_float`, or a closed variant whose cases all carry unit) is a value, as the ABI passes it, and
-its signature says so (`@arg value`): a value's role is read from MIR, never from its type, and the
-verifier checks the type. A generic `Let` parameter is a place, so specializing it to a scalar
-turns it into a value. A `Let` argument of such a type is a value whatever the callee takes, read where the
-argument is evaluated; the verifier rejects the place form. This holds for the visible arguments of
-a `project` too, such as a scoped subscript's index. A substitution that makes an argument's type
-such a scalar reads it before its call, which is equivalent to the callee reading it, since
-overlapping mutable arguments are invalid.
+A concrete scalar passed by `Let` is a value (`@arg value`).
+This applies to `int`, `float`, `bool`, the internal `raw_float` and closed variants whose cases all carry unit.
+MIR records the role explicitly and the verifier checks its type.
+A generic `Let` parameter is a place until specialization makes it a scalar.
+
+A concrete scalar argument passed by `Let` is read when evaluated, even for a generic callee.
+This also applies to the visible arguments of a `project`, such as a scoped subscript's index.
+If specialization makes the argument a scalar, it can be read just before the call because [HIR](hir-ownership.md#access-chains-and-call-arguments) has already protected its value against intervening writes.
 
 A non-fallible call whose result has such a concrete scalar type defines that result as a register,
 and has no result place. A function of such a type returns its result as a value: it has no `@ret`,
@@ -160,18 +159,23 @@ generic parameter or result, a dictionary entry's result, a stored callable, or 
 subscript. An entry taking a place may lead to a body whose parameter is a value; the backend
 bridges the two.
 
-`CallResultConvention` determines the result storage shape:
+The result convention determines what storage the caller needs.
 
-- `Value`: the callee initializes `*T` through `@ret`, or returns its scalar result as a value;
-- `AddressorPlace`: the callee writes a caller-rooted `*T` through an `@ret` of shape `**T`; and
-- `YieldedOnce` and `YieldedQuietly`: `project` exposes a place in the receiver or a suspended
-  frame until `end_project` resumes the member. A quiet slide only leaves scopes and cannot fail.
-  A place formed while a projection is open may be used after its `end_project` if it is rooted
-  outside what the projection exposes, which HIR checks.
+- `Value` uses caller-provided storage through `@ret` or returns a scalar directly.
+- `NoValue` needs neither storage nor a register.
+- `AddressorPlace` returns a pointer into the receiver through an `@ret` of shape `**T`.
+- `YieldedOnce` and `YieldedQuietly` expose a place in the receiver or a suspended frame.
+  A successful `project` opens the access and `end_project` resumes the member.
+  With `YieldedOnce`, the slide may run arbitrary code and can fail.
+  With `YieldedQuietly`, it only leaves scopes and cannot fail.
 
-A quiet projection held by a local ends at block exit, in reverse order with the other cleanups.
-Lowering reserves its position when entering the block and fills it after a successful `project`.
-A failure before the yield uses the earlier cleanup pad, which has no `end_project` for that call.
+The caller can change a writable place while the member is suspended.
+Reads after resumption must see those writes.
+For example, if the caller replaces an array, an element address computed before `yield` may no longer be valid.
+
+A quiet projection held by a local closes at block exit in reverse order with the other cleanups.
+If the member fails before yielding, there is no `end_project` for that call.
+A place formed during the access can remain in use after `end_project` only if HIR proves it is rooted outside the exposed storage.
 
 Native member addressors use `AddressorPlace` with explicit native result metadata recording the
 receiver root, pointee layout, and access permission; see [abi.md](abi.md#native-member-addressors).
@@ -185,10 +189,10 @@ Every `Call` and `Project` retains its instantiated `CallImplType`. It is the so
 result types, the result convention, and source fallibility. A native entry's machine return form
 does not change this MIR result-storage contract.
 
-Call operands are `[callee, hidden evidence..., visible arguments..., ret-out]`, without `ret-out`
-for a call defining its result register. Project operands omit the trailing result place because
-the operation itself yields the scoped place. A dynamic callee is
-read through the place of its function value, so calling a closure never moves its environment.
+Call operands are `[callee, hidden evidence..., visible arguments..., ret-out]`.
+Calls with a result register or a `NoValue` result omit `ret-out`.
+A `project` also omits it because the operation itself yields the scoped place.
+Calling a closure reads its function value without moving its environment.
 
 A direct call to a lambda passes its value captures between the hidden evidence and the visible
 arguments, as invoking its closure would; the call's metadata counts them. Captures are read-only

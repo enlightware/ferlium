@@ -159,21 +159,17 @@ The representation of a type is told by its head alone, whatever its arguments a
 in a body: an impl that reads through a type, or an element of a tuple, applies to that type with a
 generic inside.
 
-The access bodies of a subscript are bodies of one signature, so they are inferred together, also
-when neither names the other, and are published with the same types and requirements. They differ
-by the effect that each performs, and by how each takes an `&access` parameter: by value in `ref`,
-as a mutable place in `mut`. A `ref mut` body with such a parameter is built and checked once for
-each member. A subscript used as a value has that one signature, and gives its evidence to
-whichever body the use then takes.
-A field that a type declares as a subscript is a use of that subscript, with its requirements and
-its effects, also when the type of the receiver is found after the access: the access is then
-what it would be with the receiver known, and it keeps the instance of the subscript that
-inference made for it, as a use by name does. Its receiver is `&access`, as that of a structural
-field is.
-While its bodies are inferred, a subscript has the types of that inference: a use of it by the
-group that its bodies are of, by name, as a field or as a value, takes the types of its signature
-as they are, as a use of a function of the group does, and gets its evidence once the group is
-final. Its effects are those of a [recursive group](#where-constraints-come-from).
+The members of a subscript share one signature and one set of requirements.
+Inference checks them together, even if neither calls the other.
+Each member has its own effects.
+The `ref` member takes an `&access` parameter by value and the `mut` member takes it by mutable reference.
+A shared `ref mut` body must type-check for both uses.
+A first-class subscript carries the evidence needed by either member.
+
+A declared field projection has the requirements and effects of its subscript.
+Its receiver is `&access`, as for a stored field.
+Each access keeps its own instantiation, even if inference only discovers the receiver type later.
+Within a [recursive group](#where-constraints-come-from), named, field and first-class uses share the group's type instance and receive evidence when the group is complete.
 
 ### Public requirements
 
@@ -389,61 +385,48 @@ comparisons know which arguments require invariance, [open modes](#argument-mode
 saves the first error from these constraints and reports it only if solving types succeeds or
 reports a mutability error. Mutability is not abstracted over in type schemes.
 
-Returning a value and exposing a place have different typing requirements. A value may be widened
-by subtyping, while an exposed place preserves its referent type so writes remain valid.
-`TypingEnv::return_requires_place()` exposes this semantic requirement to expression inference;
-callers do not inspect the result transport convention. A diverging expression supplies neither
-a value nor a place, but its effects and control-flow behavior must still be preserved.
+An ordinary return accepts a subtype of the declared result.
+For a subscript member, the [type relation](#type-relations) depends on what the caller can do with the result.
+A read permits narrower callable effects (`SameTypeWithSubEffects`).
+A write requires the exact type (`SameType`) because the caller can replace the value.
+This applies both to a place returned directly and to a result supplied by `yield`.
 
 ### Argument modes
 
-A callee of known type tells how it takes each argument: by value, or as a mutable place. A
-callee whose type is not known where it is called, such as a parameter or a mutable local, takes
-each argument by value unless a function written to it mutates it or an annotation says so; a
-lambda takes each parameter as its body uses it. The argument does not decide: a mutable variable
-passed to an unannotated function parameter is read. A subscript value follows the same rule for
-each argument but its receiver, which is taken as `&access`: by value where the access reads and as
-`&mut` where it writes, unless what is known of the subscript says otherwise. The place of the
-receiver does not decide either. An access through a named subscript takes an argument that its
-members take differently as `&access`: by the mode of the member that the access selects.
+The callee determines whether an argument is passed by value or by mutable reference.
+Passing a mutable variable to `f` does not by itself make `f` a writer.
+Inference uses the body of a lambda, the types of functions assigned to a mutable local and any annotations to determine the modes.
 
-Such a mode is open while types are solved, and what reads it waits, relating nothing before the
-mode is known, so that it cannot decide that mode: the write-back check of callable subtyping, a
-join or a meet of two callables, a trait selection whose choice of implementation depends on it,
-and the member of a subscript on the way to an argument. At publication, an open mode that
-nothing waiting can decide becomes by value, and what waited for it is solved before more is
-published. The receiver of a write is the exception: its mode becomes mutable, unless a subscript
-known to be given or asked for takes it by value. Modes that only depend on each other are decided
-together; what contradicts that is an ordinary error, which an annotation resolves. Some open mode
-can always be decided this way, so no mode is open once types are published.
+A mode is open until inference knows how the callee takes that argument.
+Checks that depend on it must wait, including write-back compatibility, callable joins and meets, and any trait or subscript member selection that depends on the mode.
+Otherwise the check could decide the very mode it needs to know.
 
-How a call through a value passes its arguments, where the access chain of an argument of a
-subscript closes, and the `Value` that snapshots need, are decided once modes are known. An
-access whose member waits gives its result as the members of its subscript do if they agree, and
-otherwise is built as one that yields, which fits either member. So is an access through a field
-of a type not known yet: once its own requirement is answered, it becomes a projection of the
-stored field or a call of the declared subscript with the instance made for that requirement.
-When whether a slide may fail depends on a mode or on what a field access takes, the `Value` of
-what it holds is asked once these are known, at the latest when types are published: it follows
-from these decisions and takes no part in them.
-Once what an access takes is known to give a place, the access binds that place, as one known at
-once does, so that what is decided on it afterwards sees one form.
+Before publishing a signature, inference defaults each mode that no pending constraint can determine.
+It defaults mutually dependent modes together and solves the constraints they release before continuing.
+The default is by value, except for a subscript receiver on a write, which defaults to mutable.
+This gives an unconstrained receiver the behavior of `&access`.
+Defaulting a read to mutable could select a different member and change the effects of the program.
+It could also introduce an overlap in a call such as `g(q, q)`, where either argument can be mutable but the two cannot both be mutable.
+An annotation can resolve a conflict between the defaults and the required modes.
 
-At publication, inference visits [operands](hir-ownership.md#access-chains-and-call-arguments)
-and [immutable bindings](hir-ownership.md#local-storage) in evaluation order.
-It tracks which sources may have been written since each read, joins paths at branches and
-iterates loops until the incoming facts stop changing.
-A nested loop keeps the writes found on earlier passes through the outer loop.
-A use reached by such a write or an observable slide requires a copy.
-Inference settles the bindings in order so a copy can protect later aliases.
-It records `PlaceHolding` and asks for `Value` for each required copy.
-Elaboration follows that decision.
+### When snapshots and cleanup require `Value`
 
-By value is the default because a mode, unlike an effect, decides what runs: through a subscript it
-selects the member, so a mutable default would change which member a reader gets and add the
-effects of the `mut` member. A signature is inferred from its body, not from its callers. No
-direction gives one answer for all programs either: `g(q, q)` has no greatest choice of modes, and
-modes that depend on each other can have no least one.
+Binding a value does not by itself require a copy.
+For example, `fn count(v) { len(v.data) }` and `fn count(v) { let d = v.data; len(d) }` have the same signature.
+
+Once argument modes and field projections are known, inference decides which [operands](hir-ownership.md#access-chains-and-call-arguments) and [immutable bindings](hir-ownership.md#local-storage) need snapshots.
+It considers writes on every path that can reach a later use, including across loop iterations.
+An earlier snapshot can protect later aliases from those writes.
+A read through a chain with an observable [slide](hir-ownership.md#subscripts-and-projection-evidence) also needs a snapshot so the chain can close before the next operand.
+A `ref` member needs a snapshot if it yields a value borrowed from a parameter other than the receiver.
+Inference includes the resulting `Value` requirements in the signature.
+
+Cleanup can require `Value` independently of copying.
+If a slide fails, the caller must drop the pending result of the access or the value carried by a `return` or `break`.
+Inference therefore requires `Value` for these values whenever the slide might fail.
+When this depends on the access mode or the field selected, the requirement waits for that decision.
+A `ref` member cannot fail after yielding, so it adds no such requirement.
+See [source failure cleanup](mir-error-propagation.md#cleanup-and-escalation).
 
 ### Mutable locals
 
