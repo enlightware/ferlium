@@ -2263,6 +2263,10 @@ fn eval_yield(
     ctx: &mut HirInterpreter<'_, '_>,
     locals: &LocalDecls<Elaborated>,
 ) -> EvalControlFlowResult {
+    // A diverging operand runs for its effects and never suspends the member.
+    if arena[node].ty == Type::never() {
+        return eval_node_with_ctx(arena, node, ctx, locals);
+    }
     let place = match eval_node_as_place(arena, node, ctx, locals)? {
         ControlFlow::Continue(place) => place.resolved(ctx.runtime),
         transfer => return Ok(transfer.map_continue(unreachable_continue)),

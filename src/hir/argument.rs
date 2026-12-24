@@ -75,8 +75,6 @@ pub(crate) fn settle_place_bindings(
         bindings: Vec::new(),
         forced: FxHashSet::default(),
         snapshots: FxHashSet::default(),
-        yields: FxHashSet::default(),
-        accessed: FxHashSet::default(),
         flow: Flow {
             reachable: true,
             ..Flow::default()
@@ -130,9 +128,6 @@ struct PlaceBindings<'a> {
     bindings: Vec<LocalDeclId>,
     forced: FxHashSet<LocalDeclId>,
     snapshots: FxHashSet<LocalDeclId>,
-    // Immutable bindings that the member yields, and what the accessors it opens yield to it.
-    yields: FxHashSet<LocalDeclId>,
-    accessed: FxHashSet<LocalDeclId>,
     flow: Flow,
     loops: FxHashMap<LoopId, LoopEdges>,
     loop_heads: FxHashMap<LoopId, FxHashSet<LocalDeclId>>,
@@ -162,7 +157,6 @@ impl PlaceBindings<'_> {
                 }
                 self.consume(node);
                 self.alias(with.binding, with.accessor);
-                self.accessed.insert(with.binding);
                 open = self.visit(with.body, chain)?;
                 open.observable |= observable;
             }
@@ -199,7 +193,9 @@ impl PlaceBindings<'_> {
             NodeKind::StoreLocal(store)
                 if matches!(
                     self.locals[store.id].storage,
-                    LocalStorage::Deferred(DeferredLocalStorage::Place)
+                    LocalStorage::Deferred(
+                        DeferredLocalStorage::Place | DeferredLocalStorage::Yield { .. }
+                    )
                 ) =>
             {
                 let held = self.visit(store.value, true)?;
@@ -277,8 +273,6 @@ impl PlaceBindings<'_> {
             }
             NodeKind::Yield(value) => {
                 self.visit(*value, false)?;
-                let no_aliases = FxHashMap::default();
-                self.yields.extend(self.root(*value, &no_aliases));
                 // A yield resumes after the caller has used its place.
                 self.consume(node);
             }
@@ -314,11 +308,6 @@ impl PlaceBindings<'_> {
         }
     }
 
-    fn root(&self, place: NodeId, aliases: &FxHashMap<LocalDeclId, NodeId>) -> Option<LocalDeclId> {
-        let context = BorrowContext::new(self.modules, aliases);
-        Path::try_from_node(self.arena, place, &context)?.root()
-    }
-
     fn read(&mut self, binding: LocalDeclId) {
         if self.flow.written.contains(&binding) {
             self.snapshots.insert(binding);
@@ -336,7 +325,7 @@ impl PlaceBindings<'_> {
             NodeKind::TakeLocalValue(take) => self.read(take.id),
             _ => {}
         }
-        let context = BorrowContext::new(self.modules, &self.aliases);
+        let context = BorrowContext::new(self.modules, &self.aliases, self.locals);
         let writes = written_paths(arena, node, &context);
         if !writes.is_empty() {
             for &binding in &self.reads {
@@ -363,35 +352,35 @@ impl PlaceBindings<'_> {
         }
     }
 
-    /// A snapshot starts a new immutable root. A later binding of part of
-    /// that root no longer needs a copy for a write to the original storage.
-    ///
-    /// A member that serves reads yields a value, so an immutable binding can be yielded
-    /// whatever it names. It holds a copy unless it names storage of the member: a caller
-    /// protects only the first argument while it uses the yielded place, and the frame of
-    /// an accessor that the member opens may own what the accessor yields.
-    fn settle(mut self, copied: &mut Vec<(LocalDeclId, NodeId)>) {
-        let mut in_member = FxHashMap::default();
-        if !self.yields.is_empty() {
-            in_member.extend(self.aliases.iter().filter_map(|(&binding, &source)| {
-                (!self.accessed.contains(&binding)).then_some((binding, source))
-            }));
+    fn needs_snapshot(&self, binding: LocalDeclId, source: NodeId) -> bool {
+        if self.forced.contains(&binding) {
+            return true;
         }
+        let root = || {
+            let context = BorrowContext::new(self.modules, &self.aliases, self.locals);
+            Path::try_from_node(self.arena, source, &context)?.root()
+        };
+        if let LocalStorage::Deferred(DeferredLocalStorage::Yield { base_parameter }) =
+            self.locals[binding].storage
+        {
+            // The caller protects only the receiver. A held accessor stays open
+            // through the yield, so follow it to its receiver too.
+            return !root()
+                .is_some_and(|id| Some(id) == base_parameter || self.locals[id].owns_storage());
+        }
+        // An earlier snapshot starts a new immutable root, out of reach of
+        // writes to the original storage.
+        self.snapshots.contains(&binding)
+            && !root().is_some_and(|id| self.locals[id].holding == PlaceHolding::Copied)
+    }
+
+    fn settle(mut self, copied: &mut Vec<(LocalDeclId, NodeId)>) {
         for binding in mem::take(&mut self.bindings) {
             let source = self.aliases[&binding];
-            let snapshot = self.forced.contains(&binding)
-                || (self.snapshots.contains(&binding)
-                    && !self
-                        .root(source, &self.aliases)
-                        .is_some_and(|root| self.locals[root].holding == PlaceHolding::Copied))
-                || (self.yields.contains(&binding)
-                    && !self
-                        .root(source, &in_member)
-                        .is_some_and(|root| self.locals[root].may_own_storage()));
+            let snapshot = self.needs_snapshot(binding, source);
             let local = &mut self.locals[binding];
             if snapshot {
                 self.aliases.remove(&binding);
-                in_member.remove(&binding);
                 if !matches!(local.storage, LocalStorage::Deferred(_)) {
                     local.name.0 = ustr("$snapshot");
                 }

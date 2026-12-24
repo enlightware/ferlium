@@ -48,8 +48,12 @@ A member that contains `yield` uses `SubscriptMemberConvention::YieldedOnce`, or
 Both are driven alike; what differs is that a quiet slide cannot fail and cannot be told apart from an earlier one.
 A member that serves reads, `ref` or `ref mut`, must yield quietly: reading a place has no "after", so only a `mut` member may act after its `yield`.
 
-A `ref` member yields a value. If the yielded binding names storage outside the member, the binding takes a snapshot at initialization.
-A `mut` or shared `ref mut` body must yield a writable place.
+A `ref` member yields a value through an implicit `let`.
+It can lend from its own storage or the receiver (its first parameter), including through a quiet accessor.
+Values from other parameters need a copy because the caller protects only the receiver.
+
+A `mut` body yields a writable place in the receiver or an owned local.
+Snapshot analysis treats `yield` as a possible write to that place.
 
 The yielded place is valid only while the accessor frame is suspended.
 `WithYielded` runs the accessor to its single `Yield(place)`, binds that place to an internal non-owning `binding`, evaluates `body`, then resumes the accessor epilogue.
@@ -290,8 +294,10 @@ The clone dispatch selects a representation copy, a static semantic clone or a d
 The scope of the copy handles its cleanup on every exit.
 Two overlapping `Let` arguments may share; overlapping mutable arguments are rejected by the borrow checker.
 
-Scoped projection bindings retain their receiver provenance for these checks; they are aliases,
-not independent storage. Arbitrary addressors may select overlapping places even for different
+For both named and indirect calls, the borrow checker assumes a yielded place may overlap the receiver.
+A writable yield from a by-value receiver must belong to the member.
+
+Arbitrary addressors may select overlapping places even for different
 indices or field names. Disjointness is established only by structural projections or the known
 std array-index member with distinct non-negative constant indices. Rooting and repeatability
 alone do not establish disjointness. The same conservative paths govern `Let` snapshots.

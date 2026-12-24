@@ -130,7 +130,7 @@ value
 
 The code before `yield` is the prologue.
 The code after `yield` is the epilogue.
-The caller uses the yielded place between those two parts.
+Here, `value->[cell] += 2` adds 2 to `local` before the epilogue writes it back to `slot`.
 
 The epilogue runs after the write for an assignment destination and after the call returns for a `&mut` argument.
 Several mutable arguments can keep accessors open during the same call if their exclusive accesses are disjoint.
@@ -139,27 +139,23 @@ A chain closes its accesses in reverse order once the whole chain has been used.
 A later step that takes its receiver by value still runs before earlier steps write back.
 To finish a writeback sooner, bind the first part of the chain in a separate `let`.
 
-Scoped members must contain exactly one reachable `yield`, and that `yield` must yield a place.
-That place must belong to a local that the member owns and that lives until the end of the member.
-In a `ref` member, `let local = slot; yield local` yields the value that `slot` had at the `let`.
-A `mut` member must yield a mutable place.
-In `cell`, the caller updates `local`. The epilogue copies its new value back to `slot`.
-For now, the `yield` path must be block-structured: the `yield` may be nested in blocks, but not inside conditionals, matches, or loops.
+A scoped member must contain exactly one reachable `yield`.
+It can be nested in blocks, but not in a conditional, a match or a loop.
 
-Only a `mut` member can have an epilogue.
-A member used for reading, `ref` or `ref mut`, must finish when it yields its place: nothing may follow its `yield`.
-Reading through a subscript then behaves like reading a variable: `f(value->[s])` behaves as `let v = value->[s]; f(v)`.
-Such a member can still compute a temporary before the `yield` and yield it.
-A subscript that is read and that writes back has two members, here as a custom projection:
+A `ref` body yields a value, as in `yield slot` or `yield slot + 1`.
+A `mut` or `ref mut` body must yield a mutable place, such as `local` in `cell`.
+If the first parameter is passed as `&mut`, the body can also yield that parameter or part of it.
+For now, a writable member cannot use `yield value->[cell]` because `cell` itself yields.
+
+A body used for reads (`ref` or `ref mut`) must end at `yield`.
+This makes `f(value->[s])` equivalent to `let v = value->[s]; f(v)`.
+If writes need an epilogue, define a separate `mut` body, as in this custom projection.
 
 ```ferlium,experimental
 struct Celsius { kelvin: float }
 
 subscript Celsius.degrees(self) -> float {
-    ref {
-        let degrees = self.kelvin - 273.15;
-        yield degrees
-    }
+    ref { yield self.kelvin - 273.15 }
     mut {
         let mut degrees = self.kelvin - 273.15;
         yield degrees;

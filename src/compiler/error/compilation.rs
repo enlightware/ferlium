@@ -1075,6 +1075,7 @@ impl InvalidSubscriptUseKind {
 pub enum InvalidYieldKind {
     OutsideSubscriptMember,
     NotAPlace,
+    NestedWritableYield,
     NotAccessorOwned,
     RootDeclaredInOperand,
 }
@@ -1084,8 +1085,11 @@ impl InvalidYieldKind {
         match self {
             Self::OutsideSubscriptMember => "yield is only supported inside subscript members",
             Self::NotAPlace => "yield expression must be a place",
+            Self::NestedWritableYield => {
+                "cannot yield a writable place through another member that uses `yield`"
+            }
             Self::NotAccessorOwned => {
-                "yield expression must be rooted in storage owned by the subscript member"
+                "A writable yield must refer to the first parameter or to a mutable local owned by the member."
             }
             Self::RootDeclaredInOperand => {
                 "yield expression must not be rooted in a local declared inside it"

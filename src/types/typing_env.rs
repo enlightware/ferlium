@@ -167,6 +167,7 @@ pub struct LoopFrame {
 
 #[derive(Debug, Clone)]
 pub(crate) struct YieldTypingContext {
+    pub(crate) base_parameter: Option<LocalDeclId>,
     pub(crate) expected_ty: Type,
     pub(crate) expected_span: Location,
     pub(crate) requires_mutable_place: bool,
@@ -178,8 +179,10 @@ impl YieldTypingContext {
         expected_ty: Type,
         expected_span: Location,
         requires_mutable_place: bool,
+        base_parameter: Option<LocalDeclId>,
     ) -> Self {
         Self {
+            base_parameter,
             expected_ty,
             expected_span,
             requires_mutable_place,

@@ -554,8 +554,8 @@ where
 /// From strongest to weakest: a member that returns a place has no slide; one that yields
 /// quietly runs nothing after its `yield` but leaving its scopes (dropping its locals); one that
 /// yields may run any code after its `yield`. A stronger member satisfies a weaker expectation.
-/// A place that is yielded, quietly or not, is callee-rooted: it must be consumed through a
-/// `WithYielded` driver and cannot escape as caller-rooted storage.
+/// A yielded place may belong to the receiver or to a suspended frame.
+/// Its caller must keep the access open until the last use of the place.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SubscriptMemberConvention {

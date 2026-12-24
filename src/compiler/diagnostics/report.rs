@@ -928,7 +928,7 @@ impl CompilationError {
             InvalidYield { kind, span } => {
                 let diagnostic = error(span, kind.message().to_string());
                 if *kind == InvalidYieldKind::NotAccessorOwned {
-                    diagnostic.with_help("To yield a copy of `v`, write `let n = v; yield n`, or `let mut n = v; yield n` in a `mut` member")
+                    diagnostic.with_help("To yield a writable copy of `v`, write `let mut n = v; yield n`")
                 } else {
                     diagnostic
                 }

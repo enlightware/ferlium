@@ -4575,10 +4575,11 @@ mod tests {
     fn a_capture_bearing_subscript_cannot_be_used_bare() {
         let mut session = CompilerSession::new();
         session.set_allow_experimental(true);
+        // The writable copy makes the member capture the Value dictionary for T.
         let module = compile(
             &mut session,
             "subscript cell<T>(slot: &mut T) -> T where nothing {\n\
-                 ref { let local = slot; yield local }\n\
+                 ref { let mut local = slot; yield local }\n\
              }",
             "bare_subscript",
         );

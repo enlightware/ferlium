@@ -64,6 +64,7 @@ pub(super) fn array_index_members(modules: &Modules) -> [Option<FunctionId>; 2] 
 pub(crate) struct BorrowContext<'a, P: HirPhase = Unelaborated> {
     array_index_members: [Option<FunctionId>; 2],
     aliases: AliasScope<'a, P>,
+    locals: &'a LocalDecls<P>,
 }
 
 /// Temporary scopes in the write-footprint walk overlay the active bindings without copying
@@ -99,10 +100,15 @@ impl<P: HirPhase> AliasScope<'_, P> {
 }
 
 impl<'a, P: HirPhase> BorrowContext<'a, P> {
-    pub fn new(modules: &Modules, aliases: &'a FxHashMap<LocalDeclId, NodeId<P>>) -> Self {
+    pub fn new(
+        modules: &Modules,
+        aliases: &'a FxHashMap<LocalDeclId, NodeId<P>>,
+        locals: &'a LocalDecls<P>,
+    ) -> Self {
         Self {
             array_index_members: array_index_members(modules),
             aliases: AliasScope::Active(aliases),
+            locals,
         }
     }
 
@@ -115,6 +121,7 @@ impl<'a, P: HirPhase> BorrowContext<'a, P> {
     fn with_alias(&self, binding: LocalDeclId, source: NodeId<P>) -> BorrowContext<'_, P> {
         BorrowContext {
             array_index_members: self.array_index_members,
+            locals: self.locals,
             aliases: AliasScope::Binding {
                 binding,
                 source,
@@ -154,30 +161,28 @@ impl Provenance {
     }
 }
 
-/// A concrete yield is rooted in the frame, as checked by
-/// `check_elaborated_yield_root`. An indirect call can also adapt an addressor
-/// to the yielded interface. A writable addressor, however, needs a writable
-/// receiver. It cannot return a mutable place within a by-value input.
+/// A writable yield cannot be within a receiver taken by value. In all
+/// other cases a named or indirect member may lend from its receiver.
 fn frame_owns_yield<P: HirPhase<CallArgConvention = ArgConvention>>(
     arena: &NodeArena<P>,
     node: NodeId<P>,
-) -> bool
-where
-    P::SubscriptMember: Into<MutType>,
-{
-    match &arena[node].kind {
-        NodeKind::StaticApply(app) => app.ty.result_convention.requires_yield_driver(),
-        NodeKind::SubscriptApply(app) => {
-            app.ty.result_convention.requires_yield_driver()
-                && app.mut_member.into().is_mutable()
-                && addressor_place_base_argument_index(arena, &app.arguments)
-                    .is_some_and(|index| app.arguments[index].passing == ArgConvention::Let)
+    binding: LocalDeclId,
+    locals: &LocalDecls<P>,
+) -> bool {
+    let (ty, arguments) = match &arena[node].kind {
+        NodeKind::StaticApply(app) => (&app.ty, &app.arguments),
+        NodeKind::SubscriptApply(app) => (&app.ty, &app.arguments),
+        NodeKind::Block(block) => {
+            return block
+                .tail_node()
+                .is_some_and(|tail| frame_owns_yield(arena, tail, binding, locals));
         }
-        NodeKind::Block(block) => block
-            .tail_node()
-            .is_some_and(|tail| frame_owns_yield(arena, tail)),
-        _ => false,
-    }
+        _ => return false,
+    };
+    ty.result_convention.requires_yield_driver()
+        && locals[binding].mut_ty.is_mutable()
+        && addressor_place_base_argument_index(arena, arguments)
+            .is_some_and(|index| arguments[index].passing == ArgConvention::Let)
 }
 
 impl Path {
@@ -227,15 +232,14 @@ impl Path {
             // structural fields use `Project` and retain field disjointness.
             FieldAccess(field_access) => Self::provenance(arena, field_access.value, context)
                 .extend(PathPart::OpaqueProjection),
-            StaticApply(_) | SubscriptApply(_) if frame_owns_yield(arena, node_id) => {
-                Provenance::Fresh
+            StaticApply(app) if app.ty.result_convention.returns_borrow() => {
+                Self::from_addressor_place_arguments(
+                    arena,
+                    &app.arguments,
+                    context,
+                    context.is_array_index(&app.function),
+                )
             }
-            StaticApply(app) if app.ty.returns_place() => Self::from_addressor_place_arguments(
-                arena,
-                &app.arguments,
-                context,
-                context.is_array_index(&app.function),
-            ),
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {
                 Self::from_addressor_place_arguments(arena, &app.arguments, context, false)
             }
@@ -269,6 +273,9 @@ impl Path {
                 })
             }
             LoadLocal(node) => match context.aliases.get(node.id) {
+                Some(source) if frame_owns_yield(arena, source, node.id, context.locals) => {
+                    Provenance::Path(Self::from_local(node.id))
+                }
                 Some(source) => match Self::provenance(arena, source, context) {
                     // A binding of storage that its source creates, such as what an accessor
                     // gives of a temporary receiver, owns that storage, as lowering stores it in
@@ -352,7 +359,10 @@ pub(super) fn written_paths(
         NodeKind::WithPlace(with) if with.access == PlaceAccess::Exclusive => {
             Path::try_from_node(arena, with.place, context)
         }
-        NodeKind::WithYielded(with) if with.access == PlaceAccess::Exclusive => {
+        NodeKind::WithYielded(with)
+            if with.access == PlaceAccess::Exclusive
+                && !frame_owns_yield(arena, with.accessor, with.binding, context.locals) =>
+        {
             Path::try_from_node(arena, with.accessor, context)
         }
         NodeKind::Assign(assign) => place(assign.place),
@@ -465,13 +475,14 @@ impl Path {
                     .push(PathPart::Projection(project.index.as_index()));
                 Some(path)
             }
-            StaticApply(_) | SubscriptApply(_) if frame_owns_yield(arena, node_id) => None,
-            StaticApply(app) if app.ty.returns_place() => Self::from_enode_addressor_arguments(
-                arena,
-                &app.arguments,
-                context,
-                context.is_array_index(&app.function),
-            ),
+            StaticApply(app) if app.ty.result_convention.returns_borrow() => {
+                Self::from_enode_addressor_arguments(
+                    arena,
+                    &app.arguments,
+                    context,
+                    context.is_array_index(&app.function),
+                )
+            }
             FunctionApply(app) if app.ty.result_convention.returns_borrow() => {
                 Self::from_enode_addressor_arguments(arena, &app.arguments, context, false)
             }
@@ -490,10 +501,13 @@ impl Path {
                 node.body,
                 &context.with_alias(node.binding, node.place),
             ),
-            // What an accessor yields is storage of its own: its binding is a root, so a place
-            // that its body gives within it is told from one that only passes through.
+            // For escape checks the binding is a root. Even if the accessor
+            // could lend its receiver, the caller cannot assume it does.
             WithYielded(node) => Self::try_from_enode(arena, node.body, context),
             LoadLocal(node) => match context.aliases.get(node.id) {
+                Some(source) if frame_owns_yield(arena, source, node.id, context.locals) => {
+                    Some(Self::from_local(node.id))
+                }
                 Some(source) => Some(Self::try_from_enode(arena, source, context).unwrap_or_else(
                     || {
                         if elaborated_node_is_place_reference(arena, source) {
@@ -722,11 +736,12 @@ fn evaluation_moves_selection(
         }
         NodeKind::WithYielded(with) => {
             let arguments = accessor_arguments(arena, with.accessor);
-            let retained_base = if frame_owns_yield(arena, with.accessor) {
-                None
-            } else {
-                addressor_place_base_argument_index(arena, arguments)
-            };
+            let retained_base =
+                if frame_owns_yield(arena, with.accessor, with.binding, context.locals) {
+                    None
+                } else {
+                    addressor_place_base_argument_index(arena, arguments)
+                };
             let consumed = arguments.iter().enumerate().any(|(index, arg)| {
                 Some(index) != retained_base && is_selection(arg.value, context)
             });
@@ -1116,13 +1131,12 @@ fn evaluation_overlaps_reserved(
 }
 
 enum AliasUse {
-    Overlap,
+    WhileSuspended,
     ReturnRoot,
 }
 
-/// An indirect accessor may give a place in its receiver or in its own frame.
-/// Account for the former when checking overlap. The latter prevents the place
-/// from escaping the frame through an addressor or a yield.
+/// Yield and overlap checks follow a held accessor to its receiver while its
+/// frame stays open. An addressor return must stop at the frame.
 fn stored_aliases(
     arena: &ENodeArena,
     root: ENodeId,
@@ -1135,7 +1149,7 @@ fn stored_aliases(
         let kind = &arena[node].kind;
         if let NodeKind::StoreLocal(store) = kind
             && (matches!(locals[store.id].storage, LocalStorage::NonOwning)
-                || (matches!(usage, AliasUse::Overlap)
+                || (matches!(usage, AliasUse::WhileSuspended)
                     && matches!(locals[store.id].storage, LocalStorage::Accessor)))
         {
             aliases.insert(store.id, store.value);
@@ -1156,7 +1170,7 @@ pub fn check_elaborated_borrows(
         node_id,
         locals,
         array_index_members(modules),
-        &mut stored_aliases(arena, node_id, locals, AliasUse::Overlap),
+        &mut stored_aliases(arena, node_id, locals, AliasUse::WhileSuspended),
     )
 }
 
@@ -1190,9 +1204,11 @@ fn check_borrows_with_aliases(
         let context = BorrowContext {
             array_index_members,
             aliases: AliasScope::Active(aliases),
+            locals,
         };
         let mut targets = smallvec::SmallVec::<[(Path, Location); 4]>::new();
-        if access == PlaceAccess::Exclusive {
+        let frame_owned = frame_owns_yield(arena, source, binding, locals);
+        if access == PlaceAccess::Exclusive && !frame_owned {
             // None denotes a fresh value-rooted destination with no caller alias to reserve.
             // Unresolved provenance of an existing place instead produces Some(Path::unknown()).
             targets.extend(
@@ -1221,9 +1237,9 @@ fn check_borrows_with_aliases(
         // has already been settled, including a copy at its observation if
         // needed. A later write need not preserve the place it was read from.
         // The exclusive inputs of suspended members are independent of this.
-        // A quiet indirect member can adapt an addressor. Its result can
-        // still select part of the receiver even with no pending writeback.
-        if locals[binding].mut_ty != MutType::constant()
+        // A quiet member can still select part of its receiver.
+        if !frame_owned
+            && locals[binding].mut_ty != MutType::constant()
             && let Some(selected) = Path::try_from_enode(arena, source, &context)
             && let Some(access_span) =
                 evaluation_moves_selection(arena, body, &selected, Some(binding), &body_context)
@@ -1250,6 +1266,7 @@ fn check_borrows_with_aliases(
     let context = BorrowContext {
         array_index_members,
         aliases: AliasScope::Active(aliases),
+        locals,
     };
     match &node.kind {
         NodeKind::FunctionApply(app) => {
@@ -1446,15 +1463,18 @@ pub fn check_elaborated_yield_roots(
     arena: &ENodeArena,
     node_id: ENodeId,
     locals: &LocalDecls<Elaborated>,
+    base_parameter: Option<LocalDeclId>,
     modules: &Modules,
 ) -> Result<(), InternalCompilationError> {
-    let aliases = stored_aliases(arena, node_id, locals, AliasUse::ReturnRoot);
+    let aliases = stored_aliases(arena, node_id, locals, AliasUse::WhileSuspended);
     try_for_each_in_place_scopes(
         arena,
         node_id,
-        &BorrowContext::new(modules, &aliases),
+        &BorrowContext::new(modules, &aliases, locals),
         &mut |node_id, context| match &arena[node_id].kind {
-            NodeKind::Yield(value) => check_elaborated_yield_root(arena, *value, locals, context),
+            NodeKind::Yield(value) => {
+                check_elaborated_yield_root(arena, *value, base_parameter, context)
+            }
             _ => Ok(()),
         },
     )
@@ -1490,26 +1510,26 @@ fn try_for_each_in_place_scopes(
 fn check_elaborated_yield_root(
     arena: &ENodeArena,
     node_id: ENodeId,
-    locals: &LocalDecls<Elaborated>,
+    base_parameter: Option<LocalDeclId>,
     context: &BorrowContext<'_, Elaborated>,
 ) -> Result<(), InternalCompilationError> {
     if arena[node_id].ty == Type::never() {
         return Ok(());
     }
-    // Inference let a field through that might be a place; once resolved, it may be an accessor.
+    // Inference already ruled out plain values. A place reached through a yielding
+    // member becomes a value when elaboration closes that access.
     if !elaborated_node_is_place_reference(arena, node_id) {
         return Err(internal_compilation_error!(InvalidYield {
-            kind: InvalidYieldKind::NotAPlace,
+            kind: InvalidYieldKind::NestedWritableYield,
             span: arena[node_id].span,
         }));
     }
-    // A yielded place belongs to storage that the accessor owns: it is that storage or a place
-    // within it, however it is reached.
+    // The caller protects the receiver. Everything else must live in the suspended frame.
     let root = match Path::try_from_enode(arena, node_id, context) {
         Some(Path {
             variable: Some(root),
             ..
-        }) if locals.get(root).is_some_and(|local| local.owns_storage()) => root,
+        }) if Some(root) == base_parameter || context.locals[root].owns_storage() => root,
         _ => {
             return Err(internal_compilation_error!(InvalidYield {
                 kind: InvalidYieldKind::NotAccessorOwned,
@@ -1535,7 +1555,12 @@ pub(crate) fn elaborated_place_root(
     modules: &Modules,
 ) -> Option<LocalDeclId> {
     let aliases = FxHashMap::default();
-    Path::try_from_enode(arena, node_id, &BorrowContext::new(modules, &aliases))?.variable
+    Path::try_from_enode(
+        arena,
+        node_id,
+        &BorrowContext::new(modules, &aliases, &LocalDecls::default()),
+    )?
+    .variable
 }
 
 /// Whether a block within a node declares `local`.
@@ -1567,7 +1592,7 @@ pub fn check_elaborated_place_return_roots(
     try_for_each_in_place_scopes(
         arena,
         node_id,
-        &BorrowContext::new(modules, &aliases),
+        &BorrowContext::new(modules, &aliases, locals),
         &mut |node_id, context| match &arena[node_id].kind {
             NodeKind::Return(value) => {
                 check_elaborated_place_return_root(arena, *value, base_parameter, subject, context)
@@ -1760,7 +1785,8 @@ mod tests {
 
         let modules = Modules::default();
         let aliases = FxHashMap::default();
-        let context = BorrowContext::new(&modules, &aliases);
+        let locals = LocalDecls::default();
+        let context = BorrowContext::new(&modules, &aliases, &locals);
         let (arena, call) = exercise::<Unelaborated>();
         let path = Path::try_from_node(&arena, call, &context).expect("borrow provenance");
         assert!(do_paths_overlap(
@@ -1777,7 +1803,8 @@ mod tests {
             Location::new_synthesized(),
         ));
         let aliases = FxHashMap::from_iter([(binding, call)]);
-        let context = BorrowContext::new(&modules, &aliases);
+        let locals = LocalDecls::default();
+        let context = BorrowContext::new(&modules, &aliases, &locals);
         let arguments: [_; 2] = from_fn(|_| CallArgument {
             value: load,
             passing: ArgConvention::MutableRef,
@@ -1808,7 +1835,8 @@ mod tests {
             span,
         ));
         let aliases = FxHashMap::from_iter([(binding, temporary)]);
-        let context = BorrowContext::new(&modules, &aliases);
+        let locals = LocalDecls::default();
+        let context = BorrowContext::new(&modules, &aliases, &locals);
         let path = Path::try_from_node(&arena, load, &context).expect("alias provenance");
         assert!(do_paths_overlap(
             &path,
@@ -1829,7 +1857,8 @@ mod tests {
             span,
         ));
         let aliases = FxHashMap::from_iter([(binding, temporary)]);
-        let context = BorrowContext::new(&modules, &aliases);
+        let locals = LocalDecls::default();
+        let context = BorrowContext::new(&modules, &aliases, &locals);
         // The checker neither asserts nor drops unknown paths from its mutable-argument census.
         let arguments: [_; 2] = from_fn(|_| CallArgument {
             value: load,

@@ -164,8 +164,8 @@ bridges the two.
 
 - `Value`: the callee initializes `*T` through `@ret`, or returns its scalar result as a value;
 - `AddressorPlace`: the callee writes a caller-rooted `*T` through an `@ret` of shape `**T`; and
-- `YieldedOnce` and `YieldedQuietly`: `project` exposes a callee-rooted place until `end_project`
-  resumes its slide. After a quiet `yield` the slide only leaves scopes, so it cannot fail.
+- `YieldedOnce` and `YieldedQuietly`: `project` exposes a place in the receiver or a suspended
+  frame until `end_project` resumes the member. A quiet slide only leaves scopes and cannot fail.
   A place formed while a projection is open may be used after its `end_project` if it is rooted
   outside what the projection exposes, which HIR checks.
 

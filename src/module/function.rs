@@ -339,6 +339,8 @@ impl LocalStorage<Unelaborated> {
 pub enum DeferredLocalStorage {
     /// An immutable binding borrows its initializer until a use requires a snapshot.
     Place,
+    /// The implicit binding of a read-only yield can lend only from the member or its receiver.
+    Yield { base_parameter: Option<LocalDeclId> },
     /// A closure needs a private copy of a captured slot only if it mutates it.
     Capture,
 }
@@ -756,32 +758,17 @@ impl PendingModuleFunction {
             &self.definition.ty_scheme.ty.args[..arg_count],
             self.definition.result_convention,
         );
-        let place_return_check = if self.definition.returns_place() {
-            if self.code.arena[root].ty != Type::never() {
-                return Err(internal_compilation_error!(InvalidSubscriptDefinition {
-                    subject: self.subscript_definition_subject(),
-                    kind: InvalidSubscriptDefinitionKind::AddressorMustReturnExplicitly,
-                    span: self.code.arena[root].span,
-                }));
-            }
-            let visible_arg_count = self.definition.arg_names.len();
-            let base_parameter = if visible_arg_count == 0 {
-                None
-            } else {
-                // This assumes runtime_arg_count includes every hidden runtime
-                // local allocated before visible parameters. Dictionary/bound
-                // evidence is not stored in this locals prefix today.
-                Some(LocalDeclId::from_index(
-                    self.code
-                        .runtime_arg_count
-                        .checked_sub(visible_arg_count)
-                        .expect("runtime argument count should include visible arguments"),
-                ))
-            };
-            Some((base_parameter, self.subscript_definition_subject()))
-        } else {
-            None
-        };
+        if self.definition.returns_place() && self.code.arena[root].ty != Type::never() {
+            return Err(internal_compilation_error!(InvalidSubscriptDefinition {
+                subject: self.subscript_definition_subject(),
+                kind: InvalidSubscriptDefinitionKind::AddressorMustReturnExplicitly,
+                span: self.code.arena[root].span,
+            }));
+        }
+        // Captures precede the visible parameters. Evidence has separate bindings.
+        let base_parameter = (arg_count != 0)
+            .then(|| LocalDeclId::from_index(self.code.runtime_arg_count - arg_count));
+        let subject = self.subscript_definition_subject();
         let elaborated = elaborate_hir_with_warnings(
             &mut self.code.arena,
             root,
@@ -795,10 +782,10 @@ impl PendingModuleFunction {
                 dst_arena,
                 elaborated.root,
                 &elaborated.locals,
+                base_parameter,
                 ctx.trait_solver.others,
             )?;
-        }
-        if let Some((base_parameter, subject)) = place_return_check {
+        } else if self.definition.returns_place() {
             check_elaborated_place_return_roots(
                 dst_arena,
                 elaborated.root,

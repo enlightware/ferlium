@@ -3742,6 +3742,7 @@ where
                 expected_ret_ty,
                 expected_span,
                 kind.requires_mutable_yield(),
+                ty_env.cur_locals.first().copied(),
             ));
         }
         let fn_node_id = if let Some(default_id) = input.forward_default {

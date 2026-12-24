@@ -1922,14 +1922,20 @@ impl TypeInference {
                 let expected_ty = yield_context.expected_ty;
                 let expected_span = yield_context.expected_span;
                 let requires_mutable_place = yield_context.requires_mutable_place;
-                // Yielded as a place, not read, as an addressor's return.
-                let (node_id, mut_ty) =
-                    self.infer_expr_as_place(env, *expr, requires_mutable_place)?;
+                let base_parameter = yield_context.base_parameter;
+                let (node_id, mut_ty) = if requires_mutable_place {
+                    self.infer_expr_as_place(env, *expr, true)?
+                } else {
+                    self.infer_expr_for_use(env, *expr, ExprUse::Initializer { mutable: false })?
+                };
                 let ty = env.ir_arena[node_id].ty;
                 let operand_span = env.ir_arena[node_id].span;
                 // Whether a field is a place is only known once it is resolved: elaboration
                 // checks it again.
-                if ty != Type::never() && !node_may_be_place_reference(env.ir_arena, node_id) {
+                if requires_mutable_place
+                    && ty != Type::never()
+                    && !node_may_be_place_reference(env.ir_arena, node_id)
+                {
                     return Err(internal_compilation_error!(InvalidYield {
                         kind: InvalidYieldKind::NotAPlace,
                         span: operand_span,
@@ -1952,11 +1958,27 @@ impl TypeInference {
                         expr_span,
                     );
                 }
+                // A read yields the value of an implicit immutable let. Its block keeps
+                // the value and any quiet accessors it borrows alive through suspension.
                 let effects = env.ir_arena[node_id].effects.clone();
+                let start = env.cur_locals.len();
+                let (store, place) = if requires_mutable_place || ty == Type::never() {
+                    (None, node_id)
+                } else {
+                    let name = ustr("$yield");
+                    let (store, load) = if node_may_be_place_reference(env.ir_arena, node_id) {
+                        let storage =
+                            LocalStorage::Deferred(DeferredLocalStorage::Yield { base_parameter });
+                        self.store_temp(env, node_id, ty, expr_span, name, storage)
+                    } else {
+                        self.store_owned_temp(env, node_id, ty, expr_span, name)
+                    };
+                    (Some(store), load)
+                };
                 let node = env.ir_arena.alloc(hir::Node::new(
-                    K::Yield(node_id),
+                    K::Yield(place),
                     Type::never(),
-                    effects.clone(),
+                    env.ir_arena[place].effects.clone(),
                     expr_span,
                 ));
                 env.yield_context
@@ -1964,7 +1986,15 @@ impl TypeInference {
                     .expect("yield context disappeared")
                     .yielded_nodes
                     .push(node);
-                return Ok((node, MutType::constant()));
+                let Some(store) = store else {
+                    return Ok((node, MutType::constant()));
+                };
+                (
+                    self.close_block_scope(env, start, vec![store, node]),
+                    Type::never(),
+                    MutType::constant(),
+                    effects,
+                )
             }
             Abstract(data) => {
                 let (node_id, _ty, mut_ty, _effects) =
@@ -2567,7 +2597,7 @@ impl TypeInference {
         Ok(node)
     }
 
-    /// Infers an expression that must be a place, as an addressor returns and an accessor yields,
+    /// Infers a place for an addressor return or a writable yield,
     /// keeping a place where ordinary inference would read it: an access chain keeps the place of
     /// each of its fields, requiring each to be mutable with `requires_mutable_place`, and a
     /// block, including an `effects_unsafe` one, gives its tail the same treatment. Returns the
@@ -5207,6 +5237,19 @@ impl TypeInference {
         span: Location,
         name: Ustr,
     ) -> (NodeId, NodeId) {
+        let drop = self.unresolved_or_skipped_drop_for_value(env, value, ty, false, span);
+        self.store_temp(env, value, ty, span, name, LocalStorage::Owned { drop })
+    }
+
+    fn store_temp(
+        &mut self,
+        env: &mut TypingEnv,
+        value: NodeId,
+        ty: Type,
+        span: Location,
+        name: Ustr,
+        storage: LocalStorage,
+    ) -> (NodeId, NodeId) {
         let value_span = env.ir_arena[value].span;
         let mut local = LocalDecl::new(
             (name, Location::new_synthesized()),
@@ -5215,9 +5258,7 @@ impl TypeInference {
             None,
             span,
         );
-        local.set_owned_storage(
-            self.unresolved_or_skipped_drop_for_value(env, value, ty, false, span),
-        );
+        local.storage = storage;
         let id = env.push_local(local);
 
         let value_effects = env.ir_arena[value].effects.clone();

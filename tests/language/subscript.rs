@@ -707,9 +707,7 @@ fn addressor_subscript_rejects_a_nested_field_that_is_an_accessor() {
     );
 }
 
-/// An accessor yields a field of a field of a local that it owns, on every backend, also through
-/// blocks; the yield must still be rooted in such a local, and be a place once fields are
-/// resolved.
+/// A nested field can be yielded from a local or from the receiver.
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn yield_of_a_nested_field() {
@@ -743,23 +741,20 @@ fn yield_of_a_nested_field() {
         // The read leaves `v` at 1; the write then makes it 6.
         assert_val_eq!(experimental_session().run(&source), int(16), "{operand}");
     }
-    assert_invalid_yield(
-        indoc! { r#"
-            struct Item { b: int }
-            struct Box { item: Item }
-            subscript Box.text(self) -> int { ref { yield self.item.b } }
-        "# },
-        InvalidYieldKind::NotAccessorOwned,
-    );
-    assert_invalid_yield(
-        indoc! { r#"
-            struct Item { b: int }
-            subscript Item.c(self) -> int { ref { let local = self.b; yield local } }
-            subscript cell(slot: &mut int) -> int {
-                ref { let local = Item { b: slot }; yield local.c }
-            }
-        "# },
-        InvalidYieldKind::NotAPlace,
+    let source = indoc! { r#"
+        struct Item { b: int }
+        struct Box { item: Item }
+        subscript Box.text(self) -> int { ref { yield self.item.b } }
+        subscript Item.c(self) -> int { ref { yield self.b + 1 } }
+        subscript cell(slot: &mut int) -> int {
+            ref { let local = Item { b: slot }; yield local.c }
+        }
+        let mut n = 3;
+        (Box { item: Item { b: n } }.text, n->[cell])
+    "# };
+    assert_val_eq!(
+        experimental_session().run(source),
+        expected_tuple([int(3), int(4)])
     );
     // A block passes on the place of its tail, but its own locals end with it.
     for operand in [
@@ -894,35 +889,43 @@ fn rejects_ref_mut_subscript_member_combined_with_separate_members() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn rejects_yield_of_non_place() {
-    let mut session = TestSession::new();
-    assert!(
-        session
-            .try_compile(indoc! { r#"
-                subscript cell(value: int) -> int {
-                    ref {
-                        yield 3
-                    }
-                }
-            "# })
-            .is_err()
+fn ref_member_yields_an_expression() {
+    let source = indoc! { r#"
+        subscript three(v: int) -> int { ref { yield 3 } }
+        subscript inc(v: int) -> int { ref { yield v + 1 } }
+        subscript make(v: int) -> [int] { ref { yield [v, v + 1] } }
+        let a = 0->[three]->[inc];
+        a->[make][1]
+    "# };
+    assert_val_eq!(experimental_session().run(source), int(5));
+
+    let error = experimental_session().fail_run(indoc! { r#"
+        subscript stop(v: int) -> int { ref { yield panic("before") } }
+        0->[stop]
+    "# });
+    assert_eq!(error, SourceFailureKind::Aborted(Some("before".into())));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_requires_a_place() {
+    assert_invalid_yield(
+        "subscript cell(value: int) -> int { mut { yield 3 } }",
+        InvalidYieldKind::NotAPlace,
     );
 }
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn rejects_yield_rooted_in_parameter_storage() {
-    let mut session = TestSession::new();
-    assert!(
-        session
-            .try_compile(indoc! { r#"
-                subscript cell(value: int) -> int {
-                    ref {
-                        yield value
-                    }
-                }
-            "# })
-            .is_err()
+fn writable_yield_cannot_forward_another_members_yield() {
+    assert_invalid_yield(
+        indoc! { r#"
+            subscript el(v: &mut [int]) -> int {
+                mut { let mut n = v[0]; yield n; v[0] = n }
+            }
+            subscript outer(v: &mut [int]) -> int { mut { yield v->[el] } }
+        "# },
+        InvalidYieldKind::NestedWritableYield,
     );
 }
 
@@ -10182,12 +10185,10 @@ fn a_quiet_member_releases_its_arguments_while_its_frame_stays_open() {
     assert_val_eq!(value, expected_tuple([int(7), int(13213132)]));
     let mut session = experimental_session();
     let generic = signature(&mut session, declarations, "generic");
-    // The implementation of view_of copies its mutable input into n. Calling
-    // through the interface isolates what the chain itself requires.
-    assert!(generic.contains("T: Value"), "{generic}");
+    assert!(!generic.contains("T: Value"), "{generic}");
     let indirect = signature(&mut session, declarations, "indirect");
     assert!(!indirect.contains("T: Value"), "{indirect}");
-    // A place within the yielded local does not leave the member that made it.
+    // An addressor cannot keep a suspended member alive.
     assert_invalid_subscript_definition(
         &formatdoc! { r#"
             {declarations}
@@ -10585,6 +10586,18 @@ fn suspended_arguments_cannot_share_their_writeback_target() {
         fn change(a: &mut int, b: &mut int) { a += 1; b += 2 }
         let mut x = 1;
         change(x->[part], x->[part])
+    "# })
+        .expect_mutable_paths_overlap();
+
+    // Even independent yielded locals can write back to the same argument.
+    experimental_session()
+        .fail_compilation(indoc! { r#"
+        subscript part(v: int, x: &mut int) -> int {
+            mut { let mut n = v; yield n; x = n }
+        }
+        fn change(a: &mut int, b: &mut int) { a += 1; b += 2 }
+        let mut x = 1;
+        change(1->[part](x), 2->[part](x))
     "# })
         .expect_exclusive_access_overlap();
 }
@@ -11109,15 +11122,17 @@ fn ref_member_yields_a_binding_of_a_part_a_chain_or_an_access() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn yield_of_a_parameter_suggests_a_binding() {
+fn writable_yield_of_a_second_parameter_suggests_a_mutable_copy() {
     let mut session = experimental_session();
-    let error = session.fail_compilation("subscript same(v: int) -> int { ref { yield v } }");
+    let source = "subscript second(x: &mut int, v: &mut int) -> int { mut { yield v } }";
+    assert_invalid_yield(source, InvalidYieldKind::NotAccessorOwned);
+    let error = session.fail_compilation(source);
     let reports = error.diagnostics(session.source_table());
     assert!(
         reports[0]
             .help
             .as_deref()
-            .is_some_and(|help| help.contains("`let n = v; yield n`"))
+            .is_some_and(|help| help.contains("`let mut n = v; yield n`"))
     );
 }
 
@@ -11168,7 +11183,7 @@ fn a_subscript_ascription_can_discard_write_access_only_on_a_read() {
 
 #[test]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
-fn ref_member_copies_through_an_accessor_even_when_its_receiver_is_owned() {
+fn ref_member_keeps_an_accessor_on_its_own_receiver_alive() {
     // An indirect member may yield its own local. Neither a write to the
     // receiver nor a prior snapshot should decide whether p can be yielded.
     for body in [
@@ -11210,4 +11225,203 @@ fn ref_member_yields_part_of_an_indirect_access_on_a_local() {
         3->[outer](arr)
     "# };
     assert_val_eq!(experimental_session().run(source), int(4));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ref_member_lends_its_receiver_directly_or_through_bindings() {
+    for body in ["yield v", "let n = v; yield n"] {
+        let declarations = formatdoc! { r#"
+            subscript scalar(v: int) -> int {{ ref {{ {body} }} }}
+            subscript array(v: [int]) -> [int] {{ ref {{ {body} }} }}
+            subscript view<T>(v: T) -> T {{ ref {{ {body} }} }}
+            subscript named<T>(v: T) -> T {{ ref {{ let n = v->[view]; yield n }} }}
+            subscript held<T>(v: T, s: subscript(T) -> T ref) -> T {{
+                ref {{ let n = v->[s]; yield n }}
+            }}
+            fn see<T>(v: T) -> int {{ 1 }}
+            fn read<T>(v: T) -> int {{ see(v->[view]) + see(v->[named]) + see(v->[held](view)) }}
+        "# };
+        let mut session = experimental_session();
+        let published = signature(&mut session, &declarations, "read");
+        assert!(!published.contains("Value"), "{published}");
+        let source = formatdoc! { r#"
+            {declarations}
+            let mut xs = [3, 4];
+            let a = xs->[array];
+            let b = xs->[view];
+            let c = xs->[named];
+            let d = xs->[held](view);
+            xs = [];
+            (3->[scalar], a[1], b[0], c[1], d[0], read(a))
+        "# };
+        assert_val_eq!(
+            session.run(&source),
+            expected_tuple([3, 4, 3, 4, 3, 3].map(int)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ref_member_copies_from_a_second_parameter_even_through_a_held_accessor() {
+    for write in ["", "w = [8];"] {
+        for access in ["w", "w->[view]", "w->[s]"] {
+            let source = formatdoc! { r#"
+                subscript view<T>(v: T) -> T {{ ref {{ yield v }} }}
+                subscript second(v: int, w: &mut [int], s: subscript([int]) -> [int] ref) -> int {{
+                    ref {{ let a = {access}; let n = a[0]; {write} yield n }}
+                }}
+                let mut xs = [3];
+                let n = 0->[second](xs, view);
+                xs = [];
+                n
+            "# };
+            assert_val_eq!(
+                experimental_session().run(&source),
+                int(3),
+                "{access} {write}"
+            );
+        }
+    }
+    let declarations = indoc! { r#"
+        subscript second<T>(v: int, w: T) -> T { ref { yield w } }
+        fn see<T>(v: T) -> int { 1 }
+        fn read<T>(v: T) -> int { see(0->[second](v)) }
+    "# };
+    let published = signature(&mut experimental_session(), declarations, "read");
+    assert!(published.contains("T: Value"), "{published}");
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn ref_yield_keeps_nested_accessors_open_until_the_caller_finishes() {
+    let source = formatdoc! { r#"
+        {PROBE}
+        subscript guard(v: int) -> int {{ ref {{ let g = Probe(v + 1); yield g.0 }} }}
+        subscript outer(v: int, s: subscript(int) -> int ref) -> int {{
+            ref {{ let a = v->[guard]; let b = a->[s]; yield b }}
+        }}
+        fn go() -> int {{
+            let n = 1->[outer](guard);
+            n + testing::tracked_drop_log()
+        }}
+        testing::reset_tracked_drops();
+        let n = go();
+        (n, testing::tracked_drop_log())
+    "# };
+    let mut session = experimental_session();
+    session.allow_unsafe();
+    assert_val_eq!(session.run(&source), expected_tuple([int(3), int(32)]));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_observes_the_callers_write_to_the_receiver() {
+    let source = indoc! { r#"
+        subscript cell(x: &mut int, seen: &mut int) -> int {
+            mut { let old = x; yield x; seen = old }
+        }
+        subscript first(xs: &mut [int]) -> int { ref mut { yield xs[0] } }
+        fn put(x: &mut int, v: int) { x = v }
+        let mut xs = [2];
+        let mut seen = 0;
+        put(xs->[first]->[cell](seen), 9);
+        (xs->[first], seen)
+    "# };
+    assert_val_eq!(
+        experimental_session().run(source),
+        expected_tuple([int(9), int(2)])
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_reloads_the_element_after_the_callers_write() {
+    let source = indoc! { r#"
+        subscript cell(xs: &mut [int], seen: &mut int) -> int {
+            mut {
+                let prior = xs[0];
+                yield xs[0];
+                seen = prior * 10 + xs[0]
+            }
+        }
+        let mut xs = [1];
+        let mut seen = 0;
+        xs->[cell](seen) = 5;
+        seen
+    "# };
+    assert_val_eq!(experimental_session().run(source), int(15));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_recomputes_the_address_in_a_replaced_nested_array() {
+    let source = indoc! { r#"
+        subscript cell(v: &mut [[int]], seen: &mut int) -> [[int]] {
+            mut {
+                seen = v[1][0];
+                yield v;
+                seen += v[1][0]
+            }
+        }
+        let mut xs = [[1, 2], [3, 4]];
+        let mut seen = 0;
+        xs->[cell](seen) = [[6], [7, 8]];
+        seen
+    "# };
+    assert_val_eq!(experimental_session().run(source), int(10));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_invalidates_a_call_that_reads_the_receiver() {
+    let source = indoc! { r#"
+        #[inline(never)]
+        fn sum(v: (int, int)) -> int { v.0 + v.1 }
+        subscript cell(v: &mut (int, int), seen: &mut int) -> (int, int) {
+            mut {
+                seen = sum(v);
+                yield v;
+                seen += sum(v)
+            }
+        }
+        let mut pair = (1, 2);
+        let mut seen = 0;
+        pair->[cell](seen) = (7, 8);
+        seen
+    "# };
+    assert_val_eq!(experimental_session().run(source), int(18));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_protects_the_receiver_for_named_and_held_members() {
+    let declarations = indoc! { r#"
+        subscript first(xs: &mut [int]) -> int { mut { yield xs[0] } }
+        subscript local(v: &mut int) -> int { mut { let mut n = v; yield n } }
+        subscript m(v: &mut int, w: &mut int) -> int { mut { w += 1; yield v } }
+        fn put(x: &mut int, v: int) { x = v }
+        let mut xs = [3];
+        let mut x = 2;
+    "# };
+    for (hold, first, local) in [
+        ("", "first", "local"),
+        ("let f = first; let r = local;", "f", "r"),
+    ] {
+        experimental_session()
+            .fail_compilation(&format!(
+                "{declarations} {hold} put(xs->[{first}], {{ xs = []; 7 }})"
+            ))
+            .expect_exclusive_access_overlap();
+        experimental_session()
+            .fail_compilation(&format!("{declarations} {hold} x->[{local}]->[m](x) = 9"))
+            .expect_mutable_paths_overlap();
+    }
+    let source = format!("{declarations} let mut n = x; n->[m](x) = 9; (n, x)");
+    assert_val_eq!(
+        experimental_session().run(&source),
+        expected_tuple([int(9), int(3)])
+    );
 }
