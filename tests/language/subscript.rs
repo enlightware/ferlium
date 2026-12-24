@@ -2887,6 +2887,25 @@ fn a_member_yields_a_place_within_an_array_that_it_owns() {
     }
 }
 
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn writable_yield_reloads_an_element_of_a_local_array() {
+    let source = indoc! { r#"
+        subscript cell(seen: &mut int) -> int {
+            mut {
+                let mut xs = [1, 2];
+                let prior = xs[0];
+                yield xs[0];
+                seen = prior * 10 + xs[0]
+            }
+        }
+        let mut seen = 0;
+        seen->[cell] = 5;
+        seen
+    "# };
+    assert_val_eq!(experimental_session().run(source), int(15));
+}
+
 fn assert_experimental_compile_error(src: &str) {
     assert!(experimental_session().try_compile(src).is_err());
 }

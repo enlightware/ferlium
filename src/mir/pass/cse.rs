@@ -1030,9 +1030,14 @@ fn available_call_states(
                 &mut state,
             );
         }
-        if let TerminatorKind::Invoke { operation, .. } = &block.terminator().kind {
-            let step = calls.step(block_id, block.operations().len());
-            transfer(operation, step, calls, origins, &mut state);
+        match &block.terminator().kind {
+            TerminatorKind::Invoke { operation, .. } => {
+                let step = calls.step(block_id, block.operations().len());
+                transfer(operation, step, calls, origins, &mut state);
+            }
+            // The caller can write through the yielded place before the member resumes.
+            TerminatorKind::Yield { place, .. } => forget_write(&mut state, calls, origins, place),
+            _ => {}
         }
         if exits[block_id].as_ref() == Some(&state) {
             continue;
