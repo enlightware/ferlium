@@ -774,6 +774,11 @@ pub struct SubscriptMemberType {
 }
 
 impl SubscriptMemberType {
+    /// A quiet member can only fail before giving the caller its place.
+    pub(crate) fn slide_may_fail(&self) -> bool {
+        !self.result_convention.slide_is_quiet() && !self.effects.cannot_fail()
+    }
+
     fn can_satisfy(&self, expected: &Self) -> bool {
         self.result_convention
             .can_satisfy(expected.result_convention)
@@ -858,6 +863,12 @@ pub struct SubscriptType {
 }
 
 impl SubscriptType {
+    pub(crate) fn mutable_slide_may_fail(&self) -> bool {
+        self.mut_member
+            .as_ref()
+            .is_some_and(SubscriptMemberType::slide_may_fail)
+    }
+
     /// A member that the type does not have takes the arguments as the one that it has, or by
     /// value if it has none, so that how a type passes its arguments shows only through its
     /// members.

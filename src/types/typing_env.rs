@@ -14,14 +14,14 @@ use crate::{
         diagnostics::CompilationWarning,
         error::{InternalCompilationError, UnsafeFeature},
     },
+    containers::SVec2,
     hir::{
         LoopId, NodeArena, NodeId, UNodeId,
         function::{ArgConvention, CallableDefinition},
     },
     module::{
         FunctionId, LocalDecl, LocalDeclId, LocalDecls, LocalFunctionId, Module, ModuleEnv,
-        ModuleId, SubscriptDefinition, SubscriptId, SubscriptMemberKind, TraitId,
-        TypeDefLookupResult, UModuleFunction,
+        ModuleId, SubscriptDefinition, SubscriptId, TraitId, TypeDefLookupResult, UModuleFunction,
     },
     std::{
         STD_MODULE_ID,
@@ -31,7 +31,7 @@ use crate::{
     types::{
         mutability::MutType,
         r#trait::{Trait, TraitMethodIndex},
-        r#type::{CallResultConvention, SubscriptMemberType, SubscriptType, Type, TypeVar},
+        r#type::{CallResultConvention, Type, TypeVar},
         type_inference::substitution::InstSubst,
         type_scheme::ConstraintOrigin,
     },
@@ -69,89 +69,36 @@ pub(crate) struct SubscriptMemberTypingContext {
     pub(crate) requires_mutable_place: bool,
 }
 
-/// Whether what runs after an accessor yielded may fail, as far as is known where the access
-/// is built. No member that serves reads acts after its `yield`, so only the slide of a `mut`
-/// member may fail: this tells whether it may, for an access that takes that member.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SlideFailure {
-    pub(crate) mutable: bool,
+/// A pending declaration may still acquire a fallible mutable member.
+pub(crate) fn declared_slide_may_fail(env: ModuleEnv<'_>, subscript: SubscriptId) -> bool {
+    let owner = env.subscript_owner_module(subscript);
+    owner
+        .get_subscript_by_id(subscript.subscript)
+        .and_then(|definition| definition.type_scheme(owner))
+        .is_none_or(|scheme| scheme.ty.mutable_slide_may_fail())
 }
 
-impl SlideFailure {
-    /// Whether the slide of the `mut` member of the subscript that `owner` defines as
-    /// `subscript` may fail, as far as its signature tells.
-    pub(crate) fn of_declared(owner: &Module, subscript: &SubscriptDefinition) -> Self {
-        subscript
-            .type_scheme(owner)
-            .map_or(Self { mutable: true }, |scheme| {
-                Self::of_members(&scheme.ty)
-            })
-    }
+/// A slide that may fail. Only a mutable access can run it, and only a mutable
+/// use of an enclosing argument keeps it open around the consumer.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OpenSlide {
+    /// All these modes must be mutable for the slide to affect the consumer.
+    pub(crate) mutable_modes: SVec2<MutType>,
+    /// A field whose mutable member is still unknown.
+    pub(crate) field: Option<ConstraintOrigin>,
+}
 
-    /// Whether the slide of the `mut` member of a subscript of type `subscript` may fail, as
-    /// far as the type tells. An access takes no member that the type lacks.
-    pub(crate) fn of_members(subscript: &SubscriptType) -> Self {
-        Self::of_member(SubscriptMemberKind::Mut, subscript.mut_member.as_ref())
-    }
-
-    /// The same for an access that takes `member`, of kind `kind`, if the subscript has it.
-    pub(crate) fn of_member(
-        kind: SubscriptMemberKind,
-        member: Option<&SubscriptMemberType>,
-    ) -> Self {
-        Self {
-            mutable: kind == SubscriptMemberKind::Mut && member.is_some_and(Self::member_may_fail),
-        }
-    }
-
-    /// Whether what runs after `member` yielded may fail. A member that returns a place yields
-    /// nothing, and one that yields quietly only leaves its scopes: what can fail in these
-    /// runs before the place is given.
-    pub(crate) fn member_may_fail(member: &SubscriptMemberType) -> bool {
-        !member.result_convention.slide_is_quiet() && !member.effects.cannot_fail()
+impl OpenSlide {
+    pub(crate) fn unconditional(&self) -> bool {
+        self.mutable_modes.is_empty() && self.field.is_none()
     }
 }
 
-/// A value that is held while slides run, to be dropped if one fails, whose failure is not
-/// known where the value is built: its `Value` is needed if all the facts of `fails_if` hold.
-/// These are known once types are solved, at the latest once they are published.
+/// A value that needs `Value` if the slide can fail once types are solved.
 #[derive(Debug, Clone)]
 pub struct HeldValue {
     pub value: UNodeId,
-    pub fails_if: Vec<LateFact>,
-}
-
-/// A fact that decides whether a slide may fail, known only once types are solved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LateFact {
-    /// This mode is mutable: the access chain of an argument taken so stays open around what
-    /// uses it, and an access taken so takes its mutable member.
-    Mutable(MutType),
-    /// The slide of an access through a field of a type not known where it is written may
-    /// fail: the access takes a subscript whose member may fail after yielding, or goes through
-    /// evidence. Which it takes is known once the requirement of the access is answered.
-    FieldSlideMayFail {
-        requirement: ConstraintOrigin,
-        access_mode: MutType,
-    },
-}
-
-/// What runs once an accessor open around what is being built ends: a value that leaves
-/// crosses it before it arrives.
-#[derive(Debug, Clone)]
-pub(crate) enum OpenSlide {
-    /// The slide of an accessor that may fail, for a member that its access `access` may take.
-    /// A value that crosses it is held until it has run, so that it can be dropped if it fails.
-    MayFail {
-        failure: SlideFailure,
-        access: MutType,
-    },
-    /// A slide that may fail if all the facts of `fails_if` hold, which are known only once
-    /// types are solved: that of an access through a field of a type not known yet, or one of
-    /// an access chain that is kept apart from what uses its place, which is open around that
-    /// use only if the place is taken as a mutable one. A value that crosses it is held as
-    /// `HeldValue`.
-    Late { fails_if: Vec<LateFact> },
+    pub(crate) slide: OpenSlide,
 }
 
 #[derive(Debug, new)]

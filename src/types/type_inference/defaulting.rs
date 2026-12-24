@@ -33,13 +33,12 @@ use crate::{
         },
     },
     types::{
-        mutability::MutType,
         trait_solver::{DeclaredFieldUse, TraitSolver, TraitSolverProbe},
         r#type::{CallImplType, CallResultConvention, FnType, Type, TypeKind, TypeVar},
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
         type_scheme::PubTypeConstraint,
-        typing_env::{HeldValue, LateFact, SlideFailure},
+        typing_env::{HeldValue, OpenSlide, declared_slide_may_fail},
     },
 };
 
@@ -425,7 +424,7 @@ impl UnifiedTypeInference {
     ///
     /// Where modes are known, the calls through values take their member and pass their
     /// arguments as their callee takes them: what follows sees them as elaboration will. The
-    /// values of `held_values` whose slides are known to may fail get their `Value`. Modes are
+    /// results held across a slide that may fail need `Value` for cleanup. Modes are
     /// all known once types are published, at `stage`: how each binding of a place holds it
     /// is decided then, once. Before, what waits for a mode is left to the next call.
     #[allow(clippy::too_many_arguments)]
@@ -594,9 +593,8 @@ impl UnifiedTypeInference {
         Ok(())
     }
 
-    /// Asks for the `Value` of the values of `held_values` that are held while a slide that
-    /// may fail runs, as far as the facts that tell it are known, and keeps the others for
-    /// which they are not known yet. All are known once types are published.
+    /// Require `Value` for results that must survive a potentially failing slide.
+    /// All access modes and field answers are known by publication.
     fn settle_held_values(
         &mut self,
         arena: &NodeArena,
@@ -605,20 +603,14 @@ impl UnifiedTypeInference {
         value_trait_id: TraitId,
         env: ModuleEnv<'_>,
     ) -> Result<(), InternalCompilationError> {
-        'held: for held in mem::take(held_values) {
-            let mut known = true;
-            for fact in &held.fails_if {
-                match self.late_fact(*fact, stage, env)? {
-                    Some(true) => {}
-                    Some(false) => continue 'held,
-                    None => known = false,
+        for held in mem::take(held_values) {
+            match self.slide_may_fail(&held.slide, stage, env) {
+                Some(false) => {}
+                Some(true) => {
+                    let node = &arena[held.value];
+                    self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
                 }
-            }
-            if known {
-                let node = &arena[held.value];
-                self.add_copied_value_constraint(value_trait_id, node.ty, node.span, env)?;
-            } else {
-                held_values.push(held);
+                None => held_values.push(held),
             }
         }
         debug_assert!(
@@ -628,39 +620,32 @@ impl UnifiedTypeInference {
         Ok(())
     }
 
-    /// Whether `fact` holds, if it is known. A field access whose requirement is still not
-    /// answered once types are published goes through evidence, whose slide may fail where
-    /// the access writes.
-    fn late_fact(
+    fn slide_may_fail(
         &mut self,
-        fact: LateFact,
+        slide: &OpenSlide,
         stage: SettlementStage,
         env: ModuleEnv<'_>,
-    ) -> Result<Option<bool>, InternalCompilationError> {
-        let by_value = matches!(fact, LateFact::FieldSlideMayFail { access_mode, .. }
-            if self.substitute_in_mut_type(access_mode) == MutType::constant());
-        Ok(match fact {
-            LateFact::Mutable(mode) => {
-                let mode = self.substitute_in_mut_type(mode);
-                (!mode.is_variable()).then(|| mode.is_mutable())
+    ) -> Option<bool> {
+        for &mode in &slide.mutable_modes {
+            let mode = self.substitute_in_mut_type(mode);
+            if mode.is_variable() {
+                return None;
             }
-            LateFact::FieldSlideMayFail { requirement, .. } => match self.field_answer(requirement)
-            {
-                // A field is read through a member that yields quietly, whatever answers.
-                _ if by_value => Some(false),
-                None => (stage == SettlementStage::Published).then_some(true),
-                Some(FieldAnswer::Stored) => Some(false),
-                // The access takes the `mut` member, as it is not by value.
-                Some(FieldAnswer::Declared(field_use)) => {
-                    let subscript = field_use.subscript;
-                    let owner = env.subscript_owner_module(subscript);
-                    let definition = owner
-                        .get_subscript_by_id(subscript.subscript)
-                        .expect("a declared field is used through a subscript");
-                    Some(SlideFailure::of_declared(owner, definition).mutable)
-                }
-            },
-        })
+            if !mode.is_mutable() {
+                return Some(false);
+            }
+        }
+        let Some(requirement) = slide.field else {
+            return Some(true);
+        };
+        match self.field_answer(requirement) {
+            Some(FieldAnswer::Stored) => Some(false),
+            Some(FieldAnswer::Declared(field)) => {
+                Some(declared_slide_may_fail(env, field.subscript))
+            }
+            // An unanswered mutable access goes through evidence at publication.
+            None => (stage == SettlementStage::Published).then_some(true),
+        }
     }
 
     /// The form of the field access `node` once the type of its receiver is known and the
