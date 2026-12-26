@@ -63,7 +63,8 @@ The caller evaluates the callee first, then the arguments from left to right.
 In `x->[a](i)->[b](j)`, the chain prepares `x`, `a`, `i`, `b` and `j` in order.
 Each step reads its receiver only when it opens, so a change to `x` while evaluating `j` can affect the receiver of `a`.
 Even if `b` takes its receiver by value, `a` stays open through `b`.
-The steps close in reverse order.
+Closing the whole chain in reverse order keeps writebacks nested, even on failure.
+Their order is independent of how each member takes its receiver, which the call site does not show.
 
 - **By value.** The consumer can read in place if the chain closes quietly and no intervening write can change the value it needs.
   Otherwise it takes a snapshot at the read and closes the chain before the next operand.
@@ -83,6 +84,7 @@ A `let mut` binding always owns its value.
 
 An `Accessor` local names a place yielded by a quiet member and keeps the member suspended until block cleanup.
 A write after the last read needs no snapshot, even if a temporary or a quiet accessor stays alive until block exit.
+Tying cleanup to scope keeps the order of effects predictable when a later read is added or a copy is eliminated.
 
 ## Owned Materialization
 

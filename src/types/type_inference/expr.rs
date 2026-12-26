@@ -5191,10 +5191,9 @@ impl TypeInference {
         arguments
     }
 
-    /// Prepares the arguments of a call through a value, a function or a subscript. How its
-    /// callee takes each of them is known for sure only once types are solved, and decides
-    /// which need `Value` for a snapshot or a temporary: see
-    /// `activate_call_argument_value_constraints`.
+    /// Prepares a call through a function or subscript value. Once the modes are known,
+    /// `resolve_body_and_activate_value_constraints` determines which arguments need
+    /// `Value` for a snapshot or a temporary.
     fn prepare_value_call_arguments(
         &mut self,
         env: &mut TypingEnv,
