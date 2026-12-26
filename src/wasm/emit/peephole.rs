@@ -349,7 +349,7 @@ fn complement(instruction: &I<'_>) -> Option<I<'static>> {
 fn offset_load(load: &I<'_>, offset: u32) -> Option<I<'static>> {
     let moved = |memarg: &MemArg| {
         let offset = memarg.offset.checked_add(offset.into())?;
-        (offset <= u32::MAX.into()).then_some(MemArg { offset, ..*memarg })
+        (offset <= u64::from(u32::MAX)).then_some(MemArg { offset, ..*memarg })
     };
     Some(match load {
         I::I32Load(memarg) => I::I32Load(moved(memarg)?),
