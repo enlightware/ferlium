@@ -2048,6 +2048,70 @@ fn a_group_function_gets_what_a_partial_clause_implies() {
     );
 }
 
+/// The effect received by `give` includes what either callback performs. It
+/// must stay generic even when the group already knows that `m` is pure.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_recursive_group_combines_callback_bounds_before_generalizing() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Rq<Self |-> ! I> { fn give(x: Self, f: () -> int ! I) -> int; }
+        fn leaf<A>(x: A) -> int where A: T<! O = ()> { 1 }
+    "# };
+    for (base, extra, performed, received) in [
+        ("leaf(x)", "", "()", "e₀"),
+        (
+            "leaf(x)",
+            "give(x, || idiv(1, n)) + ",
+            "()",
+            "(fallible, e₀)",
+        ),
+        ("give(x, || idiv(1, n))", "", "e₀", "(fallible, e₀)"),
+    ] {
+        let other = format!(
+            "fn other<B>(x: B, n: int) -> int {{ if n == 0 {{ {base} }} else {{ {extra}test(x, n - 1) }} }}"
+        );
+        for sig in group_signatures_in_both_orders(
+            header,
+            [
+                "fn test<A>(x: A, n: int) -> int { if n == 0 { give(x, || m(x)) } else { other(x, n - 1) } }",
+                &other,
+            ],
+        ) {
+            assert!(
+                sig.contains("-> int where") && sig.contains(&format!("! O = {performed}>")),
+                "{sig}"
+            );
+            assert!(sig.contains(&format!("! I = {received}>")), "{sig}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_recursive_group_uses_the_tighter_bound_even_with_a_self_call() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Parent<Self |-> ! E> where Self: T<! O = E> { fn pm(x: Self) -> int ! E; }
+        trait Pure<Self> where Self: T<! O = ()> { fn rd(x: Self) -> int; }
+        fn via<X>(x: X) -> int where X: Parent { 1 }
+    "# };
+    let test = "fn test<A>(x: A, n: int) -> int where A: Pure, .. { via(x); if n == 0 { 1 } else { other(x, n - 1) } }";
+    let other = "fn other<B>(x: B, n: int) -> int where B: T<! O = fallible>, .. { pm(x); via(x); if n == 0 { 1 } else { test(x, n - 1) + other(x, n - 1) } }";
+    // The two bounds on T can be printed in either order.
+    for (first, second) in [(test, other), (other, test)] {
+        let src = format!("{header}{first}\n{second}\n0");
+        let mut session = TestSession::new();
+        for name in ["test", "other"] {
+            let sig = signature(&mut session, &src, name);
+            assert!(
+                sig.contains("-> int where") && sig.contains("! E = ()>"),
+                "{sig}"
+            );
+        }
+    }
+}
+
 /// Once effects are final, the requirements hold their rows as published: they are not read
 /// through inference again, which would add to an effect the atoms of the function's own effect.
 /// Here a group and a recursive function fail besides performing `m`, and the effect of `T`

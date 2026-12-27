@@ -314,6 +314,8 @@ pub struct UnifiedTypeInference {
     /// states for a trait application depends neither on what is solved yet nor on what
     /// inference learned first, see [`Self::stated_outputs`].
     pub(super) stated_by_code: Vec<PubTypeConstraint>,
+    /// Bounds on the group's shared applications, fixed before settlement starts.
+    group_bounds: FxHashMap<(TraitId, Vec<Type>, usize), GroupBounds>,
     /// The functions that state each of `stated_by_code`, which merging it with an equal one
     /// later does not change.
     stated_by: Vec<Vec<Option<LocalFunctionId>>>,
@@ -462,9 +464,19 @@ type Statements = Vec<(Vec<Option<LocalFunctionId>>, PubTypeConstraint)>;
 /// and the function that the application is of.
 type EffectSlot = (TraitId, Vec<Type>, usize, Option<LocalFunctionId>);
 
+/// A stated bound participates in choosing an output effect. A limit inferred
+/// from a body only restricts the choice, leaving the row polymorphic.
+#[derive(Default, Debug, Clone)]
+struct GroupBounds {
+    stated: Vec<(EffType, Location)>,
+    limits: Vec<(EffectPolarity, EffType, Location)>,
+}
+
 /// The output effects that requirements state with rows that are one effect, see
 /// [`UnifiedTypeInference::gather_effect_class`].
 struct EffectClass {
+    /// Limits from the other uses of the same applications within a recursive group.
+    limits: Vec<(EffectPolarity, EffType, Location)>,
     members: Vec<EffectSlot>,
     /// What is stated for each member.
     stated: Vec<StatedOutputs>,
@@ -835,6 +847,56 @@ impl UnifiedTypeInference {
                 return Ok(());
             }
         }
+    }
+
+    /// The functions of a recursive group all reach each other and share one
+    /// instance of their types. An application whose inputs have no effect variables
+    /// is the same at every reference. Collect its constant bounds before taking
+    /// any effects, so provisional choices cannot feed themselves through recursion.
+    pub(crate) fn collect_group_bounds(
+        &mut self,
+        polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
+    ) -> Result<(), InternalCompilationError> {
+        self.record_stated_by_code();
+        for stated in self.stated_by_code.clone() {
+            let PubTypeConstraint::HaveTrait {
+                input_tys,
+                trait_id,
+                output_effs,
+                span,
+                ..
+            } = stated
+            else {
+                continue;
+            };
+            let inputs = self.normalize_types(&input_tys)?;
+            if inputs.iter().any(|ty| !ty.inner_effect_vars().is_empty()) {
+                continue;
+            }
+            let polarities = polarities(trait_id);
+            for (slot, row) in output_effs.into_iter().enumerate() {
+                let key = (trait_id, inputs.clone(), slot);
+                if !row.has_variables() {
+                    self.group_bounds
+                        .entry(key)
+                        .or_default()
+                        .stated
+                        .push((row, span.use_site));
+                    continue;
+                }
+                let polarity = polarity_of(&polarities, slot);
+                if let Some(bound) = self.known_bound(&row, polarity)
+                    && !bound.has_variables()
+                {
+                    self.group_bounds.entry(key).or_default().limits.push((
+                        polarity,
+                        bound,
+                        span.use_site,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Let the output effects of `function` of a recursive group take their rows: it has the
@@ -1671,6 +1733,7 @@ impl UnifiedTypeInference {
             waits_ended: false,
             waited: false,
             stated_by_code: Vec::new(),
+            group_bounds: FxHashMap::default(),
             stated_by: Vec::new(),
             stated_origins: FxHashMap::default(),
             stated_at: None,
@@ -4586,6 +4649,7 @@ impl UnifiedTypeInference {
         span: Location,
     ) -> Result<EffectClass, InternalCompilationError> {
         let mut class = EffectClass {
+            limits: Vec::new(),
             members: start.into_iter().collect(),
             stated: Vec::new(),
             effects: vec![self.substitute_in_effect_type(effect)],
@@ -4594,7 +4658,17 @@ impl UnifiedTypeInference {
         loop {
             while class.stated.len() < class.members.len() {
                 let (trait_id, inputs, slot, function) = class.members[class.stated.len()].clone();
-                let stated = self.stated_outputs(statements, trait_id, &inputs, function, span)?;
+                let mut stated =
+                    self.stated_outputs(statements, trait_id, &inputs, function, span)?;
+                // Only applications already equal share bounds. A hole in another
+                // function's contract cannot make this one wait.
+                if let Some(bounds) = self.group_bounds.get(&(trait_id, inputs, slot)) {
+                    if stated.bounds.len() <= slot {
+                        stated.bounds.resize_with(slot + 1, Vec::new);
+                    }
+                    stated.bounds[slot].extend_from_slice(&bounds.stated);
+                    class.limits.extend_from_slice(&bounds.limits);
+                }
                 for (other, _) in stated.effects.get(slot).into_iter().flatten() {
                     if !class.effects.contains(other) {
                         class.effects.push(other.clone());
@@ -4665,6 +4739,15 @@ impl UnifiedTypeInference {
             return Ok(None);
         }
         let class = self.gather_effect_class(statements, effect, Some(start), owner, span)?;
+        for (polarity, limit, source) in &class.limits {
+            self.relate_trait_output_effect(
+                effect,
+                limit,
+                *polarity,
+                *source,
+                EffectConstraintOrigin::Inference,
+            )?;
+        }
         let by_polarity = Self::class_bounds(&class, polarities);
         // Without a bound, it has nothing to take and stays as it is, a generic one if the
         // function does not fix it otherwise, whatever may join it.

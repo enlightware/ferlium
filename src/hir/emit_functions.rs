@@ -1289,7 +1289,12 @@ impl Settlement {
                 if error.is_resource_limit() {
                     return Err(error);
                 }
-                self.leave_out(index, error, ty_inf);
+                // The last set of instances lets every function take its effects. A
+                // provisional bound can then fail in an earlier function.
+                let failed = self
+                    .function_of_error(&error, functions, pending_functions)
+                    .unwrap_or(index);
+                self.leave_out(failed, error, ty_inf);
                 return Ok(false);
             }
         }
@@ -1414,8 +1419,7 @@ impl Settlement {
     }
 
     /// The definition, among those of `functions` that the round has not left out, whose body
-    /// an effect that does not fit is written in. The applications of the functions are made
-    /// one together at publication, so the one at fault is told by where the error is.
+    /// an effect that does not fit is written in. The functions take their effects together.
     fn function_of_error(
         &self,
         error: &InternalCompilationError,
@@ -4808,6 +4812,10 @@ where
             ty_inf,
             solver_arena,
         )?;
+        let env = ModuleEnv::new(output, others);
+        ty_inf.collect_group_bounds(&|id| {
+            trait_output_effect_polarities(id, &|id| env.trait_def(id))
+        })?;
         Some(Settlement {
             round_start: ty_inf.next_type_var(),
             reduced_types: FxHashMap::default(),

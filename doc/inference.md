@@ -540,6 +540,11 @@ the output effect of a requirement is of one function, as the rows of its signat
 When two functions make equal requirements, each keeps what it stated: for the other, a row is
 what inference knows of it. A contract holds the requirements that its written ones imply, so a
 reference gets them as a caller would.
+
+For equal trait applications whose inputs contain no effect variables, the group shares
+known bounds from the start. Otherwise, a provisional effect could circulate indefinitely
+through recursive calls.
+
 As contracts are provisional, a requirement that followed from an earlier one could go round a
 cycle of references after no function makes it any more. So each requirement of a contract has
 the length of its chain of references back to the function that makes it, and a group is settled
