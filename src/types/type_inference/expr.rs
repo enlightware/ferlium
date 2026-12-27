@@ -68,7 +68,7 @@ use crate::{
         mutability::{MutType, MutVar, MutVarKey},
         never::reject_reserved_name,
         spelling,
-        r#trait::{FreshVariables, Trait, TraitMethodIndex},
+        r#trait::{FreshVariables, Trait, TraitMethodIndex, implied_outputs},
         trait_solver::{TraitSolver, TraitSolverProbe},
         r#type::{
             ArgumentId, CallImplType, CallResultConvention, FnArgType, FnType, NativeType,
@@ -320,6 +320,9 @@ pub struct TypeInference {
     /// through them, as through the others. Each is with the function that it is of, where
     /// the functions of a group each have their contract.
     pub(super) published_contract: Vec<(Option<LocalFunctionId>, Vec<PubTypeConstraint>)>,
+    /// Outputs implied by call requirements. They participate in inference
+    /// without adding obligations or dictionary parameters to the caller.
+    pub(super) implied_outputs: Vec<PubTypeConstraint>,
     /// The type variables standing for generic parameters written by the enclosing declaration.
     pub(super) declared_generics: Vec<Type>,
     /// The declared generics that the inputs of the declaration determine: those that the header
@@ -1029,6 +1032,21 @@ impl TypeInference {
         }
     }
 
+    /// A call states the same bounds as a written requirement. Expand them once, at the
+    /// call's types, before solving can merge the requirement or fix any of its effects.
+    pub(crate) fn add_call_requirement(
+        &mut self,
+        requirement: PubTypeConstraint,
+        env: ModuleEnv<'_>,
+    ) {
+        let implied = implied_outputs(&requirement, &|id| env.trait_def(id), self);
+        let origin = self.add_pub_constraint(requirement);
+        for mut constraint in implied {
+            constraint.set_origin(self.evidence_uses.derive(origin));
+            self.implied_outputs.push(constraint);
+        }
+    }
+
     /// Adds `pub_constraint` as a new obligation, and returns its identity.
     pub fn add_pub_constraint(
         &mut self,
@@ -1648,13 +1666,16 @@ impl TypeInference {
                     assert_eq!(trait_tys.len(), trait_ty_var_count as usize);
                     let output_tys = trait_tys.split_off(trait_input_type_count as usize);
                     let input_tys = trait_tys;
-                    self.add_pub_constraint(PubTypeConstraint::new_have_trait(
-                        trait_id,
-                        input_tys.clone(),
-                        output_tys.clone(),
-                        output_effs.clone(),
-                        expr_span,
-                    ));
+                    self.add_call_requirement(
+                        PubTypeConstraint::new_have_trait(
+                            trait_id,
+                            input_tys.clone(),
+                            output_tys.clone(),
+                            output_effs.clone(),
+                            expr_span,
+                        ),
+                        env.module_env,
+                    );
                     let node = K::GetTraitMethod(b(hir::GetTraitMethod {
                         trait_id,
                         method_index,
@@ -5111,7 +5132,7 @@ impl TypeInference {
             path_span,
         );
         if let Some(constraint) = target.have_trait_constraint.take() {
-            self.add_pub_constraint(constraint);
+            self.add_call_requirement(constraint, env.module_env);
         }
         Ok(target)
     }
@@ -6346,7 +6367,7 @@ impl TypeInference {
                     (exit, MutType::constant())
                 } else {
                     if let Some(constraint) = target.have_trait_constraint {
-                        self.add_pub_constraint(constraint);
+                        self.add_call_requirement(constraint, env.module_env);
                     }
                     let call = self.build_static_call_from_checked_args(
                         env,

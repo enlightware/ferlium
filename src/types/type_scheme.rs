@@ -162,6 +162,21 @@ pub enum PubTypeConstraint {
 }
 
 impl PubTypeConstraint {
+    pub(crate) fn trait_with_output_types(&self) -> Option<TraitId> {
+        match self {
+            Self::HaveTrait {
+                trait_id,
+                output_tys,
+                ..
+            } if !output_tys.is_empty() => Some(*trait_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_output_effects(&self) -> bool {
+        matches!(self, Self::HaveTrait { output_effs, .. } if !output_effs.is_empty())
+    }
+
     pub(crate) fn origin(&self) -> ConstraintOrigin {
         match self {
             Self::TupleAtIndexIs { origin, .. }
@@ -1041,7 +1056,7 @@ impl<Ty: TypeLike> TypeScheme<Ty> {
         for constraint in &self.constraints {
             let mut constraint = constraint.map(&mut mapper);
             constraint.instantiate_location(use_site);
-            ty_inf.add_pub_constraint(constraint);
+            ty_inf.add_call_requirement(constraint, env);
         }
         let ty = self.ty.map(&mut mapper);
         let dict_req = instantiate_dictionary_requirements(

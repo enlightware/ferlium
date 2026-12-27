@@ -9192,6 +9192,33 @@ fn a_subscript_performs_the_effect_of_an_implied_requirement() {
     assert_eq!(error, SourceFailureKind::DivisionByZero);
 }
 
+/// A late projection must reveal its requirements before inference chooses
+/// the effect of `m`. The implementation of `Src` makes the pure bound apply.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_field_implies_effect_bounds_even_when_resolved_late() {
+    for receiver in ["b", "id(b)"] {
+        let src = formatdoc! {"
+            struct W<A, B>(A, B)
+            trait T<Self |-> ! O> {{ fn m(x: Self) -> int ! O; }}
+            trait Src<Self |-> Out> {{ fn so(x: Self) -> Out; }}
+            trait P<Self |-> M> where Self: Src<Out = M>, W<Self, M>: T<! O = ()> {{}}
+            impl<X> Src for <Self = [X] |-> Out = int> {{ fn so(x: [X]) -> int {{ 1 }} }}
+            #[private_repr]
+            struct Box<A>(A, int)
+            subscript Box<A>.n(self) -> int where A: P<M = _> {{ ref {{ self.1 }} }}
+            fn id<A>(x: A) -> A {{ x }}
+            fn test<A>(x: [A], n: int, b: Box<[A]>) -> int where W<[A], int>: T<! O = fallible>, .. {{
+                m(W(x, n)) + {receiver}.n
+            }}
+            0
+        "};
+        let test = signature(&mut experimental_session(), &src, "test");
+        assert!(test.contains("-> int where"), "{src}: {test}");
+        assert!(test.contains("M = int>"), "{src}: {test}");
+    }
+}
+
 /// As a recursive call does: the inner access instantiates `E1` with `fallible`, not with the
 /// caller's own `E1`, whether the subscript is named or held in a value.
 #[test]

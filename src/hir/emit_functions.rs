@@ -712,7 +712,12 @@ fn declare_partial_clause(
         if own_head.is_some_and(|head| same_trait_application(head, requirement)) {
             continue;
         }
-        push_with_implied(requirement.clone(), env, &mut contract, ty_inf);
+        push_with_implied(
+            requirement.clone(),
+            &|id| env.trait_def(id),
+            &mut contract,
+            ty_inf,
+        );
     }
     let implied = contract
         .iter()
@@ -768,7 +773,12 @@ impl CompleteClause {
         for requirement in &implying {
             let span = requirement.use_site();
             let mut implication = Vec::new();
-            push_with_implied(requirement.clone(), env, &mut implication, ty_inf);
+            push_with_implied(
+                requirement.clone(),
+                &|id| env.trait_def(id),
+                &mut implication,
+                ty_inf,
+            );
             for constraint in implication.into_iter().skip(1) {
                 // A requirement that the clause writes, or that it implies already, is one, with
                 // the same outputs.

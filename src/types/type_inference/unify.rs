@@ -55,6 +55,7 @@ use crate::{
         effects::{EffType, EffectVar, EffectsInstSubst, no_effects},
         mutability::{MutType, MutVal, MutVar, MutVarKey},
         recursive_equation::{RecursiveEquationError, try_intern_recursive_equation},
+        r#trait::{FreshVariables, implied_outputs},
         trait_solver::{
             Applying, ConstraintAssumptions, DeclaredFieldUse, TraitSolver,
             alpha_canonicalize_types_with_counts, output_effect_fits,
@@ -261,6 +262,7 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
     field_answers_len: usize,
     applied_impls_len: usize,
     stated_by_code_len: usize,
+    implied_types_len: usize,
     trial_partners_len: usize,
 }
 
@@ -314,6 +316,9 @@ pub struct UnifiedTypeInference {
     /// states for a trait application depends neither on what is solved yet nor on what
     /// inference learned first, see [`Self::stated_outputs`].
     pub(super) stated_by_code: Vec<PubTypeConstraint>,
+    /// Applications implied by calls whose output types can make other applications equal.
+    /// Those with output effects also occur in `stated_by_code`, which keeps their rows.
+    implied_types: Vec<PubTypeConstraint>,
     /// Bounds on the group's shared applications, fixed before settlement starts.
     group_bounds: FxHashMap<(TraitId, Vec<Type>, usize), GroupBounds>,
     /// The functions that state each of `stated_by_code`, which merging it with an equal one
@@ -456,8 +461,7 @@ struct StatedOutputs {
     joining: Vec<Joining>,
 }
 
-/// The requirements of the functions being inferred on traits with output effects, each with
-/// the functions that it is of, see [`UnifiedTypeInference::statements`].
+/// Requirements paired with the functions whose contracts they are read through.
 type Statements = Vec<(Vec<Option<LocalFunctionId>>, PubTypeConstraint)>;
 
 /// One output effect of a trait application: the trait, its inputs, the index of the effect,
@@ -491,9 +495,39 @@ struct EffectWaits {
     could_be: Vec<Type>,
 }
 
+impl EffectWaits {
+    /// The application waiting for another bound can differ from the one where the
+    /// author can write the effect.
+    fn error(self, span: Location, written_by: Option<StatedEffect>) -> InternalCompilationError {
+        internal_compilation_error!(OutputEffectNotChosen {
+            trait_ref: self.slot.0,
+            input_tys: self.slot.1,
+            effect: self.slot.2,
+            could_be_input_tys: self.could_be,
+            span: written_by.as_ref().map_or(span, |written| written.1),
+            written_by: written_by.map(|written| written.0),
+        })
+    }
+}
+
 /// An output effect that a trait requirement states: its trait, its inputs and the index of
 /// the effect, and the site of the requirement.
 type StatedEffect = ((TraitId, Vec<Type>, usize), Location);
+
+/// Trait applications of one pass, indexed by the inputs that determine their outputs.
+#[derive(Default)]
+struct TraitApplications {
+    by_inputs: FxHashMap<HaveTraitKey, HaveTraitOutputs>,
+    /// Applications with output types, ignoring effects in their inputs.
+    output_structures: FxHashSet<(TraitId, Vec<Type>)>,
+    differ_only_by_effects: bool,
+}
+
+/// Implied applications equate output types only. Required ones also state effects.
+enum TraitSource {
+    Implied,
+    Required,
+}
 
 /// The outputs of the equal trait applications of one constraint pass.
 struct HaveTraitOutputs {
@@ -968,10 +1002,17 @@ impl UnifiedTypeInference {
         owner: Option<LocalFunctionId>,
         polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
     ) -> Result<(), InternalCompilationError> {
-        // Two requirements of one trait that has outputs, or an output effect stated with a
-        // variable, which takes its row from what the function states: else they state
-        // nothing together.
-        let mut with_outputs = FxHashSet::default();
+        if stated.is_empty() {
+            return Ok(());
+        }
+        // A single written requirement can equate its output types with those
+        // implied by a call. An output effect stated with a variable can also
+        // take its row from what the function states elsewhere.
+        let mut with_outputs = self
+            .implied_types
+            .iter()
+            .filter_map(PubTypeConstraint::trait_with_output_types)
+            .collect::<FxHashSet<_>>();
         let several = stated.iter().any(|requirement| match requirement {
             PubTypeConstraint::HaveTrait {
                 trait_id,
@@ -1625,6 +1666,7 @@ impl UnifiedTypeInference {
             field_answers_len: self.field_answers.len(),
             applied_impls_len: self.applied_impls.len(),
             stated_by_code_len: self.stated_by_code.len(),
+            implied_types_len: self.implied_types.len(),
             trial_partners_len: self.trial_partners.len(),
         }
     }
@@ -1653,6 +1695,7 @@ impl UnifiedTypeInference {
         self.field_uses.truncate(snapshot.field_uses_len);
         self.field_answers.truncate(snapshot.field_answers_len);
         self.applied_impls.truncate(snapshot.applied_impls_len);
+        self.implied_types.truncate(snapshot.implied_types_len);
         self.stated_by.truncate(snapshot.stated_by_code_len);
         for stated in self.stated_by_code.drain(snapshot.stated_by_code_len..) {
             if let Some(index) = stated.origin().index() {
@@ -1690,6 +1733,7 @@ impl UnifiedTypeInference {
             derived_constraints,
             contract_constraints,
             published_contract,
+            implied_outputs,
             declared_generics,
             determined_generics,
             written_generics,
@@ -1733,6 +1777,7 @@ impl UnifiedTypeInference {
             waits_ended: false,
             waited: false,
             stated_by_code: Vec::new(),
+            implied_types: Vec::new(),
             group_bounds: FxHashMap::default(),
             stated_by: Vec::new(),
             stated_origins: FxHashMap::default(),
@@ -1841,6 +1886,9 @@ impl UnifiedTypeInference {
             .filter_map(|constraint| unified_ty_inf.settle_by_mode(constraint))
             .collect::<Vec<_>>();
         // Before any requirement is merged with another: each has the function that made it.
+        for constraint in implied_outputs {
+            unified_ty_inf.record_implied(constraint);
+        }
         for constraint in &ty_constraints {
             if let TypeConstraint::Pub(constraint) = constraint {
                 unified_ty_inf.record_field_site(constraint);
@@ -3249,15 +3297,7 @@ impl UnifiedTypeInference {
                         waits = true;
                         continue;
                     }
-                    let written_by = self.requirement_stating(&learned)?;
-                    return Err(internal_compilation_error!(OutputEffectNotChosen {
-                        trait_ref: waiting.slot.0,
-                        input_tys: waiting.slot.1,
-                        effect: waiting.slot.2,
-                        could_be_input_tys: waiting.could_be,
-                        span: written_by.as_ref().map_or(span, |written| written.1),
-                        written_by: written_by.map(|written| written.0),
-                    }));
+                    return Err(waiting.error(span, self.requirement_stating(&learned)?));
                 }
             }
             if waits {
@@ -3385,12 +3425,13 @@ impl UnifiedTypeInference {
             }
             GivenMatch::Absent => {}
         }
+        let readers = self.evidence_uses.owners(origin);
         let kept = self.answer_trait_application(
             trait_id,
             input_tys,
             output_tys,
             output_effs,
-            &self.evidence_uses.owners(origin),
+            &readers,
             span,
             assumptions,
             is_ty_adt,
@@ -3399,6 +3440,20 @@ impl UnifiedTypeInference {
         )?;
         if kept.is_none() {
             self.answered_applications += 1;
+        } else if !self.implied_types.is_empty() {
+            // A given or a concrete implementation already supplies the parents.
+            // Looking them up earlier could make this call wait for an unrelated
+            // implementation still being inferred.
+            let parents = self
+                .implied_types
+                .iter()
+                .filter(|parent| self.evidence_uses.same(origin, parent.origin()))
+                .map(|parent| (readers.clone(), parent.clone()))
+                .collect();
+            // The trait names its parents' output types, so learning one also changes
+            // the retained requirement. The fixed-point loop sees that change without
+            // a separate progress flag.
+            self.improve_by_impls(parents, trait_solver)?;
         }
         Ok(kept)
     }
@@ -3534,16 +3589,26 @@ impl UnifiedTypeInference {
     }
 
     /// Give the written requirements, and those that they imply, the outputs of the
-    /// implementations that apply to them, see [`Self::apply_impl`]. Returns whether an output
-    /// changed.
+    /// implementations that apply to them. Returns whether an output changed.
     pub(super) fn improve_contract_by_impls(
         &mut self,
         trait_solver: &mut TraitSolver<'_>,
     ) -> Result<bool, InternalCompilationError> {
-        let contract = self
+        let requirements = self
             .contract_entries()
-            .map(|(function, constraint)| (function, constraint.clone()))
-            .collect::<Vec<_>>();
+            .map(|(function, constraint)| (vec![function], constraint.clone()))
+            .collect();
+        self.improve_by_impls(requirements, trait_solver)
+    }
+
+    fn improve_by_impls(
+        &mut self,
+        requirements: Statements,
+        trait_solver: &mut TraitSolver<'_>,
+    ) -> Result<bool, InternalCompilationError> {
+        if requirements.is_empty() {
+            return Ok(false);
+        }
         let own_impls = self
             .own_impls
             .iter()
@@ -3551,7 +3616,7 @@ impl UnifiedTypeInference {
             .collect::<Vec<_>>();
         let own_impls = self.substitute_in_constraints(&own_impls)?;
         let mut progress = false;
-        for (function, constraint) in contract {
+        for (readers, constraint) in requirements {
             let constraint = self.substitute_in_constraint(&constraint)?;
             // A clause may write the implementation's own head.
             if own_impls.iter().any(|own| {
@@ -3578,7 +3643,7 @@ impl UnifiedTypeInference {
                 &input_tys,
                 &output_tys,
                 &output_effs,
-                &[function],
+                &readers,
                 span,
                 trait_solver,
             )? {
@@ -3933,6 +3998,115 @@ impl UnifiedTypeInference {
         Ok(new_constraints)
     }
 
+    /// Reconcile the outputs of one application with earlier ones in this pass.
+    fn aggregate_trait(
+        &mut self,
+        constraint: &PubTypeConstraint,
+        owner: Option<LocalFunctionId>,
+        applications: &mut TraitApplications,
+        source: TraitSource,
+    ) -> Result<(), InternalCompilationError> {
+        let PubTypeConstraint::HaveTrait {
+            origin,
+            trait_id,
+            input_tys,
+            output_tys,
+            output_effs,
+            span,
+        } = constraint
+        else {
+            unreachable!("trait application")
+        };
+        let mut owners = self.evidence_uses.owners(*origin);
+        let rows = match source {
+            TraitSource::Implied if !is_of(&owners, owner) => return Ok(()),
+            TraitSource::Implied => None,
+            TraitSource::Required => Some((
+                self.substitute_in_effect_types(output_effs),
+                self.stated_rows(constraint).to_vec(),
+            )),
+        };
+        let input_types = self.normalize_types(input_tys)?;
+        let output_types = self.normalize_types(output_tys)?;
+        // A shared requirement contributes to each of its functions. One with
+        // no owner belongs to the function of the pass, if it has one.
+        if let (Some(owner), [None]) = (owner, &owners[..]) {
+            owners = vec![Some(owner)];
+        }
+        let functions = if self.applications_per_function {
+            owners.clone()
+        } else {
+            vec![None]
+        };
+        let site = span.use_site;
+        for function in functions {
+            let key = (*trait_id, input_types.clone(), function);
+            let order = applications.by_inputs.len();
+            let outputs = match applications.by_inputs.entry(key) {
+                Entry::Occupied(entry) => {
+                    let outputs = entry.into_mut();
+                    assert_eq!(outputs.types.len(), output_types.len());
+                    for (expected, actual) in outputs.types.iter().zip(&output_types) {
+                        self.unify_same_type(*actual, site, *expected, outputs.span)?;
+                    }
+                    outputs
+                }
+                Entry::Vacant(entry) => {
+                    if !output_types.is_empty() {
+                        let (trait_id, input_types, _) = entry.key();
+                        let erased = instantiate_types(input_types, &mut EffectErasingMapper);
+                        applications.differ_only_by_effects |=
+                            !applications.output_structures.insert((*trait_id, erased));
+                    }
+                    entry.insert(HaveTraitOutputs {
+                        types: output_types.clone(),
+                        learned: vec![None; output_effs.len()],
+                        bounds: vec![Vec::new(); output_effs.len()],
+                        span: site,
+                        order,
+                        owners: Vec::new(),
+                    })
+                }
+            };
+            let Some((output_effects, stated_rows)) = &rows else {
+                continue;
+            };
+            for owner in &owners {
+                if !outputs.owners.contains(owner) {
+                    outputs.owners.push(*owner);
+                }
+            }
+            assert_eq!(outputs.learned.len(), output_effs.len());
+            // A row that the requirement states with a variable is the effect of
+            // the application, whatever inference made of that variable since: it
+            // equals the combined bound, where a row stated fixed adds to it.
+            // A function that did not state it, but whose requirement was merged
+            // with it, has it as the row it is.
+            let states = self.stated_by(*origin).is_none_or(|by| is_of(by, function));
+            for (index, effect) in output_effects.iter().enumerate() {
+                let equation =
+                    stated_rows[index].has_variables() && (states || effect.has_variables());
+                if !equation {
+                    outputs.bounds[index].push((effect.clone(), site));
+                    continue;
+                }
+                // The effect is the variable that states it: once effects are final,
+                // the requirement holds that variable read through its ceiling.
+                let effect = if states {
+                    self.substitute_in_effect_type(&stated_rows[index])
+                } else {
+                    effect.clone()
+                };
+                if let Some((learned, learned_site)) = &outputs.learned[index] {
+                    self.unify_same_effect(&effect, site, learned, *learned_site)?;
+                } else {
+                    outputs.learned[index] = Some((effect, site));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Aggregate same-family public constraints before running one unification pass.
     ///
     /// Equal trait applications have the same outputs, so their output types are equated, and
@@ -3957,13 +4131,13 @@ impl UnifiedTypeInference {
         let constraints = constraints.into_iter();
         let mut aggregation = ConstraintPassAggregation::with_capacity(constraints.size_hint().0);
         let mut projection_indices = FxHashMap::<(Type, Ustr), usize>::default();
-        // Equal applications, by the function they are of when each function has its own.
-        let mut have_traits: FxHashMap<HaveTraitKey, HaveTraitOutputs> = FxHashMap::default();
-        // The applications that have output types, by trait and inputs without their effects,
-        // and whether two of them differ only by effects.
-        let mut output_structures: FxHashSet<(TraitId, Vec<Type>)> = FxHashSet::default();
-        let mut differ_only_by_effects = false;
-
+        let mut pending_projection = false;
+        let mut applications = TraitApplications::default();
+        // Seed the pass with the type equalities implied by calls. Their effects
+        // are already recorded as statements and they require no evidence here.
+        for constraint in self.implied_types.clone() {
+            self.aggregate_trait(&constraint, owner, &mut applications, TraitSource::Implied)?;
+        }
         for constraint in constraints {
             use PubTypeConstraint::*;
             match constraint {
@@ -4020,6 +4194,7 @@ impl UnifiedTypeInference {
                     field_span,
                     subscript_ty,
                 } => {
+                    pending_projection |= requirement.accepts_user_defined_projection();
                     let mut subscript_ty = subscript_ty.clone();
                     self.substitute_in_subscript_type_in_place(&mut subscript_ty)?;
                     let receiver_ty = self.normalize_type(subscript_ty.receiver_ty())?;
@@ -4167,100 +4342,20 @@ impl UnifiedTypeInference {
                 VariantPayloadLayout { .. } | VariantPayloadStorage { .. } => {
                     aggregation.constraints.push(Cow::Borrowed(constraint));
                 }
-                HaveTrait {
-                    origin,
-                    trait_id,
-                    input_tys,
-                    output_tys,
-                    output_effs,
-                    span,
-                } => {
-                    let input_types = self.normalize_types(input_tys)?;
-                    let output_types = self.normalize_types(output_tys)?;
-                    let output_effects = self.substitute_in_effect_types(output_effs);
-                    let stated_rows = self.stated_rows(constraint).to_vec();
-                    // A requirement that several functions share is reconciled with the
-                    // applications of each of them. One that no function states is of the
-                    // function of the pass, if it is one's.
-                    let mut owners = self.evidence_uses.owners(*origin);
-                    if let (Some(owner), [None]) = (owner, &owners[..]) {
-                        owners = vec![Some(owner)];
-                    }
-                    let functions = if self.applications_per_function {
-                        owners.clone()
-                    } else {
-                        vec![None]
-                    };
-                    let site = span.use_site;
-                    for function in functions {
-                        let key = (*trait_id, input_types.clone(), function);
-                        let order = have_traits.len();
-                        let outputs = match have_traits.entry(key) {
-                            Entry::Occupied(entry) => {
-                                let outputs = entry.into_mut();
-                                assert_eq!(outputs.types.len(), output_types.len());
-                                for (expected, actual) in outputs.types.iter().zip(&output_types) {
-                                    self.unify_same_type(*actual, site, *expected, outputs.span)?;
-                                }
-                                outputs
-                            }
-                            Entry::Vacant(entry) => {
-                                if !output_types.is_empty() {
-                                    let (trait_id, input_types, _) = entry.key();
-                                    let erased =
-                                        instantiate_types(input_types, &mut EffectErasingMapper);
-                                    differ_only_by_effects |=
-                                        !output_structures.insert((*trait_id, erased));
-                                }
-                                entry.insert(HaveTraitOutputs {
-                                    types: output_types.clone(),
-                                    learned: vec![None; output_effects.len()],
-                                    bounds: vec![Vec::new(); output_effects.len()],
-                                    span: site,
-                                    order,
-                                    owners: Vec::new(),
-                                })
-                            }
-                        };
-                        for owner in &owners {
-                            if !outputs.owners.contains(owner) {
-                                outputs.owners.push(*owner);
-                            }
-                        }
-                        assert_eq!(outputs.learned.len(), output_effects.len());
-                        // A row that the requirement states with a variable is the effect of
-                        // the application, whatever inference made of that variable since: it
-                        // equals the combined bound, where a row stated fixed adds to it.
-                        // A function that did not state it, but whose requirement was merged
-                        // with it, has it as the row it is.
-                        let states = self.stated_by(*origin).is_none_or(|by| is_of(by, function));
-                        for (index, effect) in output_effects.iter().enumerate() {
-                            let equation = stated_rows[index].has_variables()
-                                && (states || effect.has_variables());
-                            if !equation {
-                                outputs.bounds[index].push((effect.clone(), site));
-                                continue;
-                            }
-                            // The effect is the variable that states it: once effects are final,
-                            // the requirement holds that variable read through its ceiling.
-                            let effect = if states {
-                                self.substitute_in_effect_type(&stated_rows[index])
-                            } else {
-                                effect.clone()
-                            };
-                            if let Some((learned, learned_site)) = &outputs.learned[index] {
-                                self.unify_same_effect(&effect, site, learned, *learned_site)?;
-                            } else {
-                                outputs.learned[index] = Some((effect, site));
-                            }
-                        }
-                    }
+                HaveTrait { .. } => {
+                    self.aggregate_trait(
+                        constraint,
+                        owner,
+                        &mut applications,
+                        TraitSource::Required,
+                    )?;
                     aggregation.constraints.push(Cow::Borrowed(constraint));
                 }
             }
         }
-        if differ_only_by_effects {
-            let applications = have_traits
+        let have_traits = applications.by_inputs;
+        if applications.differ_only_by_effects {
+            let structures = have_traits
                 .iter()
                 .filter(|(_, outputs)| !outputs.types.is_empty())
                 .sorted_by_key(|(_, outputs)| outputs.order)
@@ -4268,21 +4363,27 @@ impl UnifiedTypeInference {
                     (*trait_id, &inputs[..], &outputs.types[..], outputs.span)
                 })
                 .collect::<Vec<_>>();
-            self.unify_same_structures(&applications)?;
+            self.unify_same_structures(&structures)?;
         }
         // The rows that the requirements of one application state with a variable are its one
         // effect, which takes its row from what the function that the application is of
         // states, the pass with it, see [`Self::take_effect_class`]. Until solving has nothing
         // left to do, one waits for the applications that may still change its row. Inference
         // does not choose one that still waits then: the source writes it.
-        let mut applications = have_traits.into_iter().collect::<Vec<_>>();
-        if applications
+        let mut ordered = have_traits.into_iter().collect::<Vec<_>>();
+        if ordered
             .iter()
             .all(|(_, outputs)| outputs.learned.iter().all(Option::is_none))
         {
             return Ok(aggregation);
         }
-        applications.sort_by_key(|(_, outputs)| outputs.order);
+        // A field can still contribute bounds through a declared subscript.
+        // Choose rows once its receiver is known or the field stays abstract.
+        if pending_projection && !self.waits_ended {
+            self.waited = true;
+            return Ok(aggregation);
+        }
+        ordered.sort_by_key(|(_, outputs)| outputs.order);
         let statements = self.statements(
             aggregation
                 .constraints
@@ -4290,7 +4391,7 @@ impl UnifiedTypeInference {
                 .map(|constraint| constraint.as_ref()),
         );
         let mut taken = Vec::new();
-        for (index, ((trait_id, inputs, function), outputs)) in applications.iter().enumerate() {
+        for ((trait_id, inputs, function), outputs) in &ordered {
             // A list of several functions' applications that is no one's states no contract.
             let of = match (function.or(owner), &outputs.owners[..]) {
                 (Some(function), _) => Some(function),
@@ -4326,71 +4427,48 @@ impl UnifiedTypeInference {
                     self.waited = true;
                     continue;
                 }
-                let error = self.output_effect_not_chosen(
-                    &applications,
-                    index,
-                    slot,
-                    effect,
-                    &waiting.could_be,
-                )?;
-                if let Some(error) = error {
-                    return Err(error);
-                }
+                let written_by = self
+                    .requirement_stating(&learned)?
+                    .or_else(|| self.pass_requirement_stating(&learned, &ordered));
+                return Err(waiting.error(outputs.span, written_by));
             }
         }
         Ok(aggregation)
     }
 
-    /// The error for the output effect of the index `slot` of the application `waiting` among
-    /// `applications`, which still waits when solving has nothing left to do for a requirement
-    /// of the inputs `could_be`, if inference is to give a variable of it.
-    ///
-    /// The error names the requirement that can write the effect: the first of the contract
-    /// that states it, else one of the pass that states it without a bound, as a parent whose
-    /// requirements imply the others.
-    fn output_effect_not_chosen(
+    /// When the contract names no requirement for this effect, look for one in the
+    /// pass that states it without a bound.
+    fn pass_requirement_stating(
         &mut self,
+        learned: &EffType,
         applications: &[(HaveTraitKey, HaveTraitOutputs)],
-        waiting: usize,
-        slot: usize,
-        effect: &EffType,
-        could_be: &[Type],
-    ) -> Result<Option<InternalCompilationError>, InternalCompilationError> {
-        let ((trait_id, inputs, _), outputs) = &applications[waiting];
-        let learned = self.substitute_in_effect_type(effect);
-        if self.effects.all_rigid(&learned) {
-            return Ok(None);
-        }
+    ) -> Option<StatedEffect> {
         let mut states_alone = |outputs: &HaveTraitOutputs| {
             (0..outputs.learned.len()).find(|index| {
                 outputs.bounds[*index].is_empty()
                     && outputs.learned[*index].as_ref().is_some_and(|(stated, _)| {
-                        self.substitute_in_effect_type(stated) == learned
+                        self.substitute_in_effect_type(stated) == *learned
                     })
             })
         };
-        let of_pass = applications
+        applications
             .iter()
             .find_map(|((by_trait, by_inputs, _), by)| {
                 Some(((*by_trait, by_inputs.clone(), states_alone(by)?), by.span))
-            });
-        let written_by = self.requirement_stating(&learned)?.or(of_pass);
-        Ok(Some(internal_compilation_error!(OutputEffectNotChosen {
-            trait_ref: *trait_id,
-            input_tys: inputs.clone(),
-            effect: slot,
-            could_be_input_tys: could_be.to_vec(),
-            span: written_by
-                .as_ref()
-                .map_or(outputs.span, |written| written.1),
-            written_by: written_by.map(|written| written.0),
-        })))
+            })
     }
 
     /// The identity of an obligation that the obligation of `origin` gives rise to, see
     /// [`EvidenceUses::derive`]: it states its own rows, see `stated_by_code`.
     pub(crate) fn derive_origin(&mut self, origin: ConstraintOrigin) -> ConstraintOrigin {
         self.evidence_uses.derive(origin)
+    }
+
+    fn record_implied(&mut self, constraint: PubTypeConstraint) {
+        self.record_stated(&constraint);
+        if constraint.trait_with_output_types().is_some() {
+            self.implied_types.push(constraint);
+        }
     }
 
     /// Record `obligation` of the code in `stated_by_code` if it is on a trait with output
@@ -4463,7 +4541,6 @@ impl UnifiedTypeInference {
         pass: impl IntoIterator<Item = &'a PubTypeConstraint>,
     ) -> Statements {
         self.record_stated_by_code();
-        let has_effects = |requirement: &PubTypeConstraint| matches!(requirement, PubTypeConstraint::HaveTrait { output_effs, .. } if !output_effs.is_empty());
         // The functions that a requirement is of: that of the contract which holds it, or
         // those of its obligation.
         let functions_of =
@@ -4473,17 +4550,16 @@ impl UnifiedTypeInference {
             };
         let of_contract = self
             .contract_entries()
-            .filter(|(_, requirement)| has_effects(requirement))
+            .filter(|(_, requirement)| requirement.has_output_effects())
             .map(|(function, requirement)| {
                 (functions_of(function, requirement), requirement.clone())
             });
         let mut statements = of_contract.collect::<Vec<_>>();
-        let of_code = self.stated_by_code.clone();
-        for asked in of_code.iter().filter(|asked| has_effects(asked)) {
-            self.push_statement(asked.clone(), &mut statements);
+        for asked in self.stated_by_code.clone() {
+            self.push_statement(asked, &mut statements);
         }
         for requirement in pass {
-            if !has_effects(requirement) {
+            if !requirement.has_output_effects() {
                 continue;
             }
             let mut stated = requirement.clone();
@@ -5246,11 +5322,16 @@ impl UnifiedTypeInference {
                 );
                 let mut mapper = BitmapInstantiationMapper::new(&subst);
                 for requirement in &scheme.constraints {
-                    self.obligations.push(
-                        requirement
-                            .map(&mut mapper)
-                            .instantiate_location_cloned(field_span.use_site),
-                    );
+                    let mut requirement = requirement.map(&mut mapper);
+                    requirement.instantiate_location(field_span.use_site);
+                    requirement.set_origin(self.derive_origin(constraint.origin()));
+                    for mut implied in
+                        implied_outputs(&requirement, &|id| trait_solver.trait_def(id), self)
+                    {
+                        implied.set_origin(self.derive_origin(constraint.origin()));
+                        self.record_implied(implied);
+                    }
+                    self.obligations.push(requirement);
                 }
                 let actual = scheme.ty.map(&mut mapper);
                 // A member that the subscript lacks is told by its name, as for a use where
@@ -7005,6 +7086,16 @@ mod given_tests {
         );
         assert!(inference.given_used_by(owner, GivenId(1)));
         assert!(!inference.given_used_by(owner, GivenId(0)));
+    }
+}
+
+impl FreshVariables for UnifiedTypeInference {
+    fn fresh_type(&mut self) -> Type {
+        Type::variable(self.fresh_type_var())
+    }
+
+    fn fresh_effect(&mut self) -> EffType {
+        EffType::single_variable(self.fresh_effect_var())
     }
 }
 

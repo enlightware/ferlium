@@ -265,9 +265,9 @@ pub(crate) trait FreshVariables {
 /// the `where` constraints of its trait, transitively, at its types. A type or an effect that the
 /// constraints of a trait name besides its parameters gets a fresh variable for each use of the
 /// trait. A constraint already in `constraints` is not pushed again.
-pub(crate) fn push_with_implied(
+pub(crate) fn push_with_implied<'a>(
     constraint: PubTypeConstraint,
-    env: ModuleEnv<'_>,
+    trait_def: &dyn Fn(TraitId) -> &'a Trait,
     constraints: &mut Vec<PubTypeConstraint>,
     fresh: &mut impl FreshVariables,
 ) {
@@ -275,6 +275,31 @@ pub(crate) fn push_with_implied(
         return;
     }
     constraints.push(constraint.clone());
+    push_implied(&constraint, trait_def, constraints, fresh);
+}
+
+/// The types and effects implied by a call, including those reached through traits
+/// without outputs of their own.
+pub(crate) fn implied_outputs<'a>(
+    constraint: &PubTypeConstraint,
+    trait_def: &dyn Fn(TraitId) -> &'a Trait,
+    fresh: &mut impl FreshVariables,
+) -> Vec<PubTypeConstraint> {
+    let mut implied = Vec::new();
+    push_implied(constraint, trait_def, &mut implied, fresh);
+    implied.retain(|c| c.trait_with_output_types().is_some() || c.has_output_effects());
+    for requirement in &mut implied {
+        requirement.instantiate_location(constraint.use_site());
+    }
+    implied
+}
+
+fn push_implied<'a>(
+    constraint: &PubTypeConstraint,
+    trait_def: &dyn Fn(TraitId) -> &'a Trait,
+    constraints: &mut Vec<PubTypeConstraint>,
+    fresh: &mut impl FreshVariables,
+) {
     if let PubTypeConstraint::HaveTrait {
         trait_id,
         input_tys,
@@ -283,8 +308,11 @@ pub(crate) fn push_with_implied(
         ..
     } = constraint
     {
-        let def = env.trait_def(trait_id);
-        let mut subst = def.param_subst_for(&input_tys, &output_tys, &output_effs);
+        let def = trait_def(*trait_id);
+        if def.parent_constraints.is_empty() && def.constraints.is_empty() {
+            return;
+        }
+        let mut subst = def.param_subst_for(input_tys, output_tys, output_effs);
         // Each declaration owns the variables omitted from its named parameters.
         // Rename those before expansion, so ancestors cannot reuse local indices.
         for parent in def.parent_constraints.iter().chain(&def.constraints) {
@@ -296,7 +324,12 @@ pub(crate) fn push_with_implied(
             }
         }
         for parent in def.parent_constraints.iter().chain(&def.constraints) {
-            push_with_implied(parent.instantiate_simple(&subst), env, constraints, fresh);
+            push_with_implied(
+                parent.instantiate_simple(&subst),
+                trait_def,
+                constraints,
+                fresh,
+            );
         }
     }
 }
@@ -341,7 +374,7 @@ impl Trait {
         };
         push_with_implied(
             PubTypeConstraint::new_have_trait(trait_id, inputs, outputs, effects, span),
-            env,
+            &|id| env.trait_def(id),
             &mut constraints,
             &mut counters,
         );

@@ -1937,6 +1937,153 @@ fn an_implied_output_effect_takes_the_written_bounds_together() {
     }
 }
 
+/// A requirement inferred from a call bounds the same effect as a written one, even
+/// through a trait without output effects of its own.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_implies_the_same_effect_bounds_as_a_written_requirement() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Pure<Self> where Self: T<! O = ()> { fn read(x: Self) -> int; }
+        trait Child<Self> where Self: Pure { fn child(x: Self) -> int; }
+    "# };
+    for (requirement, call) in [
+        ("Pure", "other(x)"),
+        ("Child", "other(x)"),
+        ("Child", "child(x)"),
+    ] {
+        for body in [format!("{call} + m(x)"), format!("m(x) + {call}")] {
+            let src = formatdoc! {"
+                {header}
+                fn other<A>(x: A) -> int where A: {requirement} {{ 1 }}
+                fn test<A>(x: A) -> int where A: T<! O = fallible>, .. {{ {body} }}
+                0
+            "};
+            test_mod(&mut TestSession::new(), &src, "test", no_effects());
+        }
+    }
+}
+
+/// The bound implied by `other` changes `M` only if `N` is `int`. If `N` stays
+/// unknown, inference must leave the choice to the author.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_effect_waits_for_a_bound_implied_by_a_call() {
+    let header = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait Perf<Self |-> ! O> { fn perf(x: Self) -> int ! O; }
+        trait PG<Self |-> ! M> where W<Self, int>: Perf<! O = M>, W<Self, int>: Perf<! O = fallible> { fn pg(x: Self) -> int ! M; }
+        trait PH<Self |-> N> where W<Self, N>: Perf<! O = ()> { fn ph(x: Self) -> N; }
+    "# };
+    for (n, expected) in [("_", None), ("int", Some("()")), ("bool", Some("fallible"))] {
+        let src = formatdoc! {"
+            {header}
+            fn other<A>(x: A) -> int where A: PH<N = {n}>, .. {{ 1 }}
+            fn test<A>(x: A) -> int where A: PG, .. {{ other(x) }}
+            0
+        "};
+        if let Some(effect) = expected {
+            let test = signature(&mut TestSession::new(), &src, "test");
+            assert!(test.contains(&format!("! M = {effect}>")), "{src}: {test}");
+            assert!(!test.contains("Perf"), "{src}: {test}");
+        } else {
+            match TestSession::new().fail_compilation(&src).into_inner() {
+                CompilationErrorImpl::OutputEffectNotChosen {
+                    trait_ref,
+                    effect,
+                    written_by: Some((by, _, name)),
+                    ..
+                } => {
+                    assert_eq!((by.as_str(), name.as_str()), ("PG", "M"));
+                    assert_eq!((trait_ref.as_str(), effect.as_str()), ("Perf", "O"));
+                }
+                error => panic!("{error:?}\n{src}"),
+            }
+        }
+    }
+}
+
+/// The two bounds implied by `P` share `M`. A written requirement or an
+/// implementation of `Src` determines whether the pure bound applies to `m`.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_call_implies_output_types_that_determine_an_effect_bound() {
+    let header = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Src<Self |-> Out> { fn so(x: Self) -> Out; }
+        trait P<Self |-> M> where Self: Src<Out = M>, W<Self, M>: T<! O = ()> { fn p(x: Self) -> M; }
+        fn other<A>(x: A) -> int where A: P<M = _> { 1 }
+    "# };
+    for (ty, value, effect) in [("int", "1", ""), ("bool", "true", " ! fallible")] {
+        let implementation = format!(
+            "impl<X> Src for <Self = [X] |-> Out = {ty}> {{ fn so(x: [X]) -> {ty} {{ {value} }} }}"
+        );
+        let written = format!("A: Src<Out = {ty}>, ");
+        for (receiver, clause, item) in [
+            ("A", written.as_str(), ""),
+            ("[A]", "", implementation.as_str()),
+        ] {
+            let src = formatdoc! {"
+                {header}
+                {item}
+                fn test<A>(x: {receiver}, n: int) -> int where {clause}W<{receiver}, int>: T<! O = fallible>, .. {{
+                    other(x) + m(W(x, n))
+                }}
+                0
+            "};
+            let test = signature(&mut TestSession::new(), &src, "test");
+            assert!(test.contains(&format!("M = {ty}>")), "{src}: {test}");
+            assert!(
+                test.contains(&format!("-> int{effect} where")),
+                "{src}: {test}"
+            );
+            assert_eq!(test.contains("Src"), !clause.is_empty(), "{src}: {test}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn calls_share_the_output_effect_of_a_common_parent() {
+    let src = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Parent<Self |-> ! E> where Self: T<! O = E> { fn pm(x: Self) -> int ! E; }
+        fn via<X>(x: X) -> int where X: Parent { 1 }
+        fn any<X>(x: X) -> int where X: T { 1 }
+        fn test<A>(x: A) -> int { via(x); any(x) }
+        0
+    "# };
+    let test = signature(&mut TestSession::new(), src, "test");
+    assert!(
+        test.contains("! E = e₀>") && test.contains("! O = e₀>"),
+        "{test}"
+    );
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_recursive_group_takes_a_bound_implied_by_a_call() {
+    let header = indoc! { r#"
+        trait T<Self |-> ! O> { fn m(x: Self) -> int ! O; }
+        trait Rq<Self |-> ! I> { fn give(x: Self, f: () -> int ! I) -> int; }
+        trait Pure<Self> where Self: T<! O = ()> { fn rd(x: Self) -> int; }
+        fn leaf<A>(x: A) -> int where A: Pure { 1 }
+    "# };
+    for sig in group_signatures_in_both_orders(
+        header,
+        [
+            "fn test<A>(x: A, n: int) -> int { if n == 0 { give(x, || m(x)) } else { other(x, n - 1) } }",
+            "fn other<B>(x: B, n: int) -> int { if n == 0 { leaf(x) } else { test(x, n - 1) } }",
+        ],
+    ) {
+        assert!(
+            sig.contains("! O = ()>") && sig.contains("! I = e₀>"),
+            "{sig}"
+        );
+    }
+}
+
 /// The signatures of `test` and `other` with `functions` after `header`, in both orders of the
 /// functions, which must give the same ones.
 fn group_signatures_in_both_orders(header: &str, functions: [&str; 2]) -> [String; 2] {

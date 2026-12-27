@@ -478,13 +478,14 @@ needs no runtime adapter (see [abi.md](abi.md)).
   Equal applications of a trait in one scope denote one implementation, so they share the output
   effects still being inferred. Two applications can become equal only when effects are final,
   as when a callback is passed on and the effect that its receiver has for it is found to be its
-  own: their output types are made equal then. Fixed output effects, whether a `where` clause
-  writes or implies them or the code asks for them, are bounds that this implementation must
-  all fit: performed bounds intersect, received ones unite, and the shared effect takes the
-  result. A row written with a variable is the effect itself, so applications whose effects one
-  variable names take their bounds together, with what inference knows of the effect where it
-  writes the contract, as when a use needs it pure; a complete clause fixes it instead. Once
-  published, a row reads as itself: the variables that it is the row of are frozen to it, and
+  own: their output types are made equal then. Fixed output effects are bounds that this
+  implementation must all fit. A requirement inferred from a call implies the same output type
+  equalities and effect bounds as a written one. Performed bounds intersect, received ones
+  unite, and the shared effect takes the result. A row written with a variable is the effect itself.
+  Applications that share that variable take their bounds together. Where inference writes
+  the contract, it also uses what the code requires of the effect, as when a use needs it pure.
+  A complete clause fixes the effect.
+  Once published, a row reads as itself: the variables that it is the row of are frozen to it, and
   its generics are variables of their own, so it follows what inference learns of them later.
   An effect takes its row once no other requirement of the function can still become one of
   these applications and change the result, each output effect on its own. Inference does not choose one that still
