@@ -30,6 +30,7 @@ use crate::{
 
 use super::{
     CurrentProjectionSubscriptTypes, TraitSolver,
+    improvement::TraitImprovementCandidate,
     matching::input_head_may_match,
     probe::{ConstraintAssumptions, TraitSolverProbe},
     trait_solver_from_module,
@@ -326,6 +327,44 @@ fn improvement_head_filter_never_discards_a_successful_same_type_match() {
         named(0, int_type()),
         named(0, bool_type())
     ));
+}
+
+/// Effects that cannot be solved are an error of their own: they decide nothing by structure.
+#[test]
+fn an_effect_error_does_not_change_a_match_by_structure() {
+    let session = CompilerSession::new();
+    let modules = session.raw_modules();
+    let mut module = new_module_using_std(modules.next_id(), Path::single_str("test"));
+    let candidate = TraitImprovementCandidate::Blanket {
+        input_tys: vec![Type::unit()],
+        output_tys: vec![],
+        output_effs: vec![],
+        ty_var_count: 0,
+        eff_var_count: 0,
+        constraints: vec![],
+    };
+    let span = Location::new_synthesized();
+    let mut inference = UnifiedTypeInference::new_with_ty_vars(0);
+    let [a, b] = [(); 2].map(|_| EffType::single_variable(inference.fresh_effect_var()));
+    let read = effect(PrimitiveEffect::Read);
+    for (lower, upper) in [(read, a.union(&b)), (a.union(&b), EffType::empty())] {
+        // The second makes the first impossible, which is found when it is settled.
+        inference
+            .add_effect_inclusion(&lower, span, &upper, span)
+            .unwrap();
+    }
+    let mut solver = trait_solver_from_module!(module, modules);
+    let applies = TraitSolver::improvement_candidate_applies_by_structure(
+        &mut solver,
+        &mut inference,
+        &candidate,
+        &[Type::unit()],
+        None,
+        ConstraintAssumptions::all(&[]),
+        span,
+        &mut NodeArena::default(),
+    );
+    assert!(applies.unwrap());
 }
 
 #[test]

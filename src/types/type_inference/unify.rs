@@ -1974,8 +1974,9 @@ impl UnifiedTypeInference {
             // FIXME: something is missing here
             // remaining_constraints = unified_ty_inf.simplify_variant_constraints(remaining_constraints);
 
-            // Flatten inverted effect constraints into normal constraints
-            unified_ty_inf.effects.expand_deferred_inclusions()?;
+            // Effects that several variables could take are left open: what is learned later may
+            // decide them.
+            unified_ty_inf.effects.settle_disjunctions()?;
             Ok(remaining_constraints)
         })();
         let remaining_constraints = match (solved, mutability_error) {
@@ -6080,8 +6081,12 @@ impl UnifiedTypeInference {
         self.effects.ceiling_of(eff)
     }
 
-    /// Finalize effects to read them as published in the middle of an inference that goes on,
-    /// see [`EffectSolver::finalize_for_reading`].
+    /// Add the effects that every solution has, see [`EffectSolver::settle_disjunctions`].
+    pub(crate) fn settle_effect_disjunctions(&mut self) -> Result<(), InternalCompilationError> {
+        self.effects.settle_disjunctions()
+    }
+
+    /// Finalize effects to read them as published, see [`EffectSolver::finalize_for_reading`].
     pub(crate) fn finalize_effects_for_reading(&mut self) -> Result<(), InternalCompilationError> {
         self.effects.finalize_for_reading()
     }

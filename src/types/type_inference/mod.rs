@@ -3,6 +3,7 @@
 
 pub mod constraints;
 pub mod defaulting;
+mod effect_disjunctions;
 pub mod effect_solver;
 mod evidence_uses;
 pub mod expr;

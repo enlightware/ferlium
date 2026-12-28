@@ -385,7 +385,7 @@ impl<'a> TraitSolver<'a> {
                     }
                     BlanketImplMatch::NoInAnyMode => CandidateMatch::No,
                     BlanketImplMatch::Unknown => CandidateMatch::Unknown,
-                    BlanketImplMatch::Yes { .. } => CandidateMatch::Yes,
+                    BlanketImplMatch::Applies | BlanketImplMatch::Yes { .. } => CandidateMatch::Yes,
                 },
             ),
         }

@@ -217,6 +217,9 @@ pub(super) enum BlanketImplMatch {
     /// The blanket impl may still match later, but some nested trait
     /// constraints remain unresolved.
     Unknown,
+    /// The blanket impl matches, and the caller's own inference holds what the match says: it
+    /// goes on, so nothing is read from it yet.
+    Applies,
     /// The blanket impl matches, yielding instantiated output types and effects
     /// and the resolved runtime hidden requirements in source order.
     Yes {
@@ -937,59 +940,60 @@ impl<'a> TraitSolver<'a> {
             }
         }
 
-        // In a scratch match, the implementation's own effect variables take their least
-        // solution; the caller's own inference, matching for improvement, may still bound them.
-        if scratch && ty_inf.minimize_effects_from(local_effects_start).is_err() {
-            return Ok(BlanketImplMatch::No);
+        // The caller's own inference, matching for improvement, may still bound the effects:
+        // only what they cannot avoid counts against the implementation, and nothing does when
+        // matching by structure.
+        if !scratch {
+            let applies = structural || ty_inf.settle_effect_disjunctions().is_ok();
+            return Ok(if applies {
+                BlanketImplMatch::Applies
+            } else {
+                BlanketImplMatch::No
+            });
         }
-        // The match reads its results through the published effects, but `ty_inf` may be the
-        // caller's own inference, which goes on afterwards.
-        let effects_finalized = ty_inf.effects_finalized();
-        if ty_inf.finalize_effects_for_reading().is_err() {
+        // In a scratch match, the implementation's own effect variables take their least
+        // solution, and the results are read through the published effects.
+        if ty_inf.minimize_effects_from(local_effects_start).is_err()
+            || ty_inf.finalize_effects_for_reading().is_err()
+        {
             return Ok(BlanketImplMatch::No);
         }
         let mut instantiation = inst_subst;
-        // The previous state of the effects is restored however the substitution ends.
-        let substituted = (|| {
-            for requirement in &mut runtime_requirements {
-                match &mut requirement.req {
-                    DictionaryReq::ProjectionSubscript { subscript_ty, .. } => {
-                        ty_inf.substitute_in_subscript_type_in_place(subscript_ty)?;
-                    }
-                    DictionaryReq::VariantPayloadIndirection {
-                        variant_ty,
-                        payload_ty,
-                        ..
-                    } => {
-                        *variant_ty = ty_inf.substitute_in_type(*variant_ty)?;
-                        *payload_ty = ty_inf.substitute_in_type(*payload_ty)?;
-                    }
-                    DictionaryReq::TraitImpl {
-                        input_tys,
-                        output_tys,
-                        output_effs,
-                        ..
-                    } => {
-                        ty_inf.substitute_in_types_in_place(input_tys)?;
-                        ty_inf.substitute_in_types_in_place(output_tys)?;
-                        ty_inf.substitute_in_effect_types_in_place(output_effs);
-                    }
+        for requirement in &mut runtime_requirements {
+            match &mut requirement.req {
+                DictionaryReq::ProjectionSubscript { subscript_ty, .. } => {
+                    ty_inf.substitute_in_subscript_type_in_place(subscript_ty)?;
+                }
+                DictionaryReq::VariantPayloadIndirection {
+                    variant_ty,
+                    payload_ty,
+                    ..
+                } => {
+                    *variant_ty = ty_inf.substitute_in_type(*variant_ty)?;
+                    *payload_ty = ty_inf.substitute_in_type(*payload_ty)?;
+                }
+                DictionaryReq::TraitImpl {
+                    input_tys,
+                    output_tys,
+                    output_effs,
+                    ..
+                } => {
+                    ty_inf.substitute_in_types_in_place(input_tys)?;
+                    ty_inf.substitute_in_types_in_place(output_tys)?;
+                    ty_inf.substitute_in_effect_types_in_place(output_effs);
                 }
             }
-            runtime_requirements.retain(|requirement| requirement.index != NO_RUNTIME_REQUIREMENT);
-            runtime_requirements.sort_by_key(|requirement| requirement.index);
-            ty_inf.substitute_in_types_in_place(&mut imp_output_tys)?;
-            ty_inf.substitute_in_effect_types_in_place(&mut imp_output_effs);
-            for ty in instantiation.0.values_mut() {
-                *ty = ty_inf.substitute_in_type(*ty)?;
-            }
-            for eff in instantiation.1.values_mut() {
-                *eff = ty_inf.substitute_in_effect_type(eff);
-            }
-            Ok::<_, InternalCompilationError>(())
-        })();
-        ty_inf.restore_effects_finalized(effects_finalized);
-        substituted?;
+        }
+        runtime_requirements.retain(|requirement| requirement.index != NO_RUNTIME_REQUIREMENT);
+        runtime_requirements.sort_by_key(|requirement| requirement.index);
+        ty_inf.substitute_in_types_in_place(&mut imp_output_tys)?;
+        ty_inf.substitute_in_effect_types_in_place(&mut imp_output_effs);
+        for ty in instantiation.0.values_mut() {
+            *ty = ty_inf.substitute_in_type(*ty)?;
+        }
+        for eff in instantiation.1.values_mut() {
+            *eff = ty_inf.substitute_in_effect_type(eff);
+        }
         Ok(BlanketImplMatch::Yes {
             output_tys: imp_output_tys,
             output_effs: imp_output_effs,

@@ -570,8 +570,14 @@ effects and rigid variables): lower bounds, ceilings (several ceilings on a vari
 masked inclusions `a ⊆ (M, b)`, by which the contents of `a` outside `M` flow into `b`. All are Horn
 clauses, so the system has a least solution, which the solver maintains incrementally; every growth
 and every ceiling is checked at once, so the result does not depend on the order in which
-constraints arrive. An inclusion into a row with two solvable variables is a disjunction; it is
-deferred and, if it does not hold by the end, satisfied conservatively.
+constraints arrive.
+
+An inclusion into a row with several solvable variables is a disjunction: in `read ⊆ (a, b)`, either
+variable could take `read`, and no solution is the least. The solver defers it and decides each effect
+separately. If the ceilings leave only one variable that can take the effect, every solution gives it
+the effect: this is a fact, used at any time. Otherwise all variables that can take it do: this is a
+choice, made only when effects are published or fixed as unobservable. A constraint added later can
+contradict a choice, which is then an error.
 
 The solution is least over atoms, with rigid variables kept opaque: the solver never asks which
 primitive effects a rigid variable stands for. This matches the rows, which cannot name part of a
@@ -628,6 +634,10 @@ type argument. For example, `Consumer<(() -> int)>` cannot become
 `Consumer<(() -> int ! fallible)>` when `Consumer<T>` stores a function accepting `T`:
 the stored function may require a pure callback. Invariance also rejects some safe conversions,
 such as widening a callback already stored in `Box<T>`; a variance analysis of named types could
-relax this. Order independence of solving is tested, not proved, and whether validation can reject a
-function without declared effect variables is open: a counterexample is to be investigated, not
-answered by weakening validation.
+relax this.
+
+Order independence of solving is tested, not proved, and has two known exceptions: equalities between
+rows of several variables, and rows with a variable that adds nothing, such as `(read, x)` with
+`x ⊆ read`. They affect precision, and the second also affects whether a generic effect is reported as
+ambiguous. Whether validation can reject a function without declared effect variables is open: a
+counterexample is to be investigated, not answered by weakening validation.
