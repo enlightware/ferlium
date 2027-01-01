@@ -60,7 +60,7 @@ use crate::{
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
         effect_polarity::trait_output_effect_polarities,
-        effects::{EffType, Effect, EffectVar, EffectsInstSubst},
+        effects::{EffType, Effect, EffectVar, EffectsInstSubst, PrimitiveEffect},
         mutability::MutType,
         r#trait::{Trait, TraitDefaultMethod, TraitMethodIndex, push_with_implied},
         trait_solver::{
@@ -2548,8 +2548,7 @@ where
 /// A group whose contracts do not settle within the bound is refused. Its requirements can keep
 /// growing, when an output of a requirement is an input of the one that the next round adds.
 fn max_refinement_rounds(shapes: &ByMember<GroupContract>) -> usize {
-    const PRIMITIVE_EFFECTS: usize = 3;
-    const WAYS_TO_WEAKEN_A_ROW: usize = PRIMITIVE_EFFECTS + 2;
+    const WAYS_TO_WEAKEN_A_ROW: usize = PrimitiveEffect::ALL.len() + 2;
     let changes = shapes
         .iter()
         .map(|shape| {

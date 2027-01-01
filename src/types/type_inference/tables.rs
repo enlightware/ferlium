@@ -9,7 +9,7 @@ use std::{
 
 use ena::unify::{EqUnifyValue, InPlace, InPlaceUnificationTable, Snapshot, UnifyKey, UnifyValue};
 
-use super::effect_solver::EffectClass;
+use super::effect_solver::SharedEffectClass;
 use crate::types::{
     effects::EffectVarKey,
     mutability::{MutVal, MutVarKey},
@@ -54,7 +54,7 @@ impl UnifyKey for MutVarKey {
 impl EqUnifyValue for MutVal {}
 
 impl UnifyKey for EffectVarKey {
-    type Value = EffectClass;
+    type Value = SharedEffectClass;
 
     fn index(&self) -> u32 {
         self.name()

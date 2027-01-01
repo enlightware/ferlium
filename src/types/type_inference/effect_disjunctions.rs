@@ -279,14 +279,18 @@ impl EffectSolver {
             for (inclusion, split) in inclusions {
                 let mut row = split.upper_atoms.clone();
                 let bounded = split.upper_vars.iter().all(|var| {
-                    let ceiling = self.class(*var).ceiling;
-                    ceiling.map(|ceiling| row.extend(&ceiling.row)).is_some()
+                    let class = self.class(*var);
+                    if let Some(ceiling) = &class.ceiling {
+                        row.extend(&ceiling.row);
+                    }
+                    class.ceiling.is_some()
                 });
                 if !bounded {
                     continue;
                 }
                 for var in &split.lower_vars {
-                    let known = self.class(*var).ceiling;
+                    let class = self.class(*var);
+                    let known = class.ceiling.as_ref();
                     if known.is_some_and(|known| known.row.difference(&row).is_empty()) {
                         continue;
                     }
@@ -395,15 +399,15 @@ impl EffectSolver {
                 continue;
             }
             let class = self.class(var);
-            if let Some(ceiling) = class.ceiling {
-                flows.ceilings.insert(var, ceiling.row);
+            if let Some(ceiling) = &class.ceiling {
+                flows.ceilings.insert(var, ceiling.row.clone());
             }
             let mut successors = Vec::new();
-            for (target, mask) in class.successors {
-                let target = self.table.find(target);
+            for (target, mask) in &class.successors {
+                let target = self.table.find(*target);
                 let target_class = self.class(target);
                 if !target_class.rigid && target_class.alias.is_none() {
-                    successors.push((target, mask));
+                    successors.push((target, mask.clone()));
                     reached.push(target);
                 }
             }
@@ -419,12 +423,12 @@ impl EffectSolver {
             }
             let class = self.class(var);
             named.extend(&class.lower);
-            if let Some(ceiling) = class.ceiling {
+            if let Some(ceiling) = &class.ceiling {
                 named.extend(&ceiling.row);
             }
-            for (other, mask) in class.predecessors.into_iter().chain(class.successors) {
-                named.extend(&mask);
-                related.push(self.table.find(other));
+            for (other, mask) in class.predecessors.iter().chain(&class.successors) {
+                named.extend(mask);
+                related.push(self.table.find(*other));
             }
         }
         flows.named = named;

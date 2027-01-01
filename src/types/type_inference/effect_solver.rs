@@ -116,7 +116,7 @@ impl Ceiling {
 /// `successors` the masked inclusions `self ⊆ (mask, var)`; `predecessors` mirrors them for
 /// replay. A class equal to a row with several variables is an alias of that row: its own bounds
 /// were replayed on the row.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct EffectClass {
     pub(super) rigid: bool,
     /// The smallest variable of the class, which names it.
@@ -147,11 +147,21 @@ impl EffectClass {
     }
 }
 
+/// A class as the table stores it: reading one shares it, as most readers need few of its fields.
+#[derive(Debug, Clone)]
+pub struct SharedEffectClass(Rc<EffectClass>);
+
+impl From<EffectClass> for SharedEffectClass {
+    fn from(class: EffectClass) -> Self {
+        Self(Rc::new(class))
+    }
+}
+
 /// Classes merge by joining their bounds; the solver checks the result.
-impl UnifyValue for EffectClass {
+impl UnifyValue for SharedEffectClass {
     type Error = NoError;
 
-    fn unify_values(a: &Self, b: &Self) -> Result<Self, Self::Error> {
+    fn unify_values(Self(a): &Self, Self(b): &Self) -> Result<Self, Self::Error> {
         let mut lower_sources = a.lower_sources.clone();
         for (effect, source) in &b.lower_sources {
             if !a.lower.contains(*effect) {
@@ -180,7 +190,7 @@ impl UnifyValue for EffectClass {
             (Some(a), Some(b)) => Some(a.min(b)),
             (smallest, None) | (None, smallest) => smallest,
         };
-        Ok(Self {
+        let class = EffectClass {
             rigid: a.rigid || b.rigid,
             smallest,
             lower: a.lower.union(&b.lower),
@@ -189,7 +199,8 @@ impl UnifyValue for EffectClass {
             successors,
             predecessors,
             alias: a.alias.clone().or_else(|| b.alias.clone()),
-        })
+        };
+        Ok(class.into())
     }
 }
 
@@ -355,24 +366,28 @@ impl EffectSolver {
         // The publication view needs an entry for the new root, but allocating
         // an independent variable cannot change substitution of existing terms.
         self.publication = None;
-        let var = self.table.new_key(EffectClass::default());
-        self.table.union_value(
-            var,
-            EffectClass {
-                smallest: Some(var),
-                ..EffectClass::default()
-            },
-        );
+        self.new_named_var()
+    }
+
+    /// A variable that names a class of its own.
+    fn new_named_var(&mut self) -> EffectVar {
+        let var = self.table.new_key(EffectClass::default().into());
+        let named = EffectClass {
+            smallest: Some(var),
+            ..EffectClass::default()
+        };
+        self.table.union_value(var, named.into());
         var
     }
 
     /// A declared effect variable: an atom, which stands for any row and is never solved.
     pub(crate) fn fresh_rigid_var(&mut self, name: Option<Ustr>) -> EffectVar {
         self.publication = None;
-        let var = self.table.new_key(EffectClass {
+        let class = EffectClass {
             rigid: true,
             ..EffectClass::default()
-        });
+        };
+        let var = self.table.new_key(class.into());
         if let Some(name) = name {
             self.rigid_names.insert(var, name);
         }
@@ -831,8 +846,8 @@ impl EffectSolver {
                     ));
                 }
             }
-            for (target, mask) in class.successors {
-                let upper = mask.union(&self.substitute_var(target));
+            for (target, mask) in &class.successors {
+                let upper = mask.union(&self.substitute_var(*target));
                 let excess = row.difference(&upper);
                 if !excess.is_empty() {
                     return Err(self.invalid_effect_inclusion(
@@ -881,21 +896,23 @@ impl EffectSolver {
                 .copied()
                 .filter(|&root| {
                     let class = self.class(root);
-                    class.predecessors.into_iter().any(|(source, mask)| {
-                        let source = self.table.find(source);
+                    class.predecessors.iter().any(|(source, mask)| {
+                        let source = self.table.find(*source);
                         let source_class = self.class(source);
                         // The inclusions of an alias were replayed on its row.
                         if fixed.contains(&source) || source_class.alias.is_some() {
                             return false;
                         }
+                        let own;
                         let ceiling = if source_class.rigid {
-                            Some(EffType::single_variable(source))
+                            own = EffType::single_variable(source);
+                            Some(&own)
                         } else {
-                            source_class.ceiling.map(|ceiling| ceiling.row)
+                            source_class.ceiling.as_ref().map(|ceiling| &ceiling.row)
                         };
                         // An inclusion that cannot carry more than `root` holds relates nothing.
                         ceiling.is_none_or(|ceiling| {
-                            let carried = ceiling.difference(&mask);
+                            let carried = ceiling.difference(mask);
                             !carried.difference(&class.lower).is_empty()
                         })
                     })
@@ -1020,12 +1037,13 @@ impl EffectSolver {
     pub(super) fn facts_of(&mut self, root: EffectVar) -> Vec<TrialInclusion> {
         let class = self.class(root);
         let own = EffType::single_variable(root);
-        let mut above = Vec::from_iter(class.ceiling.map(|ceiling| ceiling.row));
-        for (target, mask) in class.successors {
-            above.push(self.resolve(&EffType::single_variable(target)).union(&mask));
+        let ceiling = class.ceiling.as_ref();
+        let mut above = Vec::from_iter(ceiling.map(|ceiling| ceiling.row.clone()));
+        for (target, mask) in &class.successors {
+            above.push(self.resolve(&EffType::single_variable(*target)).union(mask));
         }
         let above = above.into_iter().map(|upper| (own.clone(), upper));
-        let below = (class.lower, own.clone());
+        let below = (class.lower.clone(), own.clone());
         above
             .chain([below])
             .map(|(lower, upper)| TrialInclusion { lower, upper })
@@ -1034,9 +1052,10 @@ impl EffectSolver {
 
     /// The variables of resolved rows that flow into `root`, as far as the solver knows.
     pub(super) fn vars_flowing_into(&mut self, root: EffectVar) -> Vec<EffectVar> {
-        let sources = self.class(root).predecessors.into_iter();
+        let class = self.class(root);
+        let sources = class.predecessors.iter();
         sources
-            .flat_map(|(source, _)| self.live_vars(source))
+            .flat_map(|(source, _)| self.live_vars(*source))
             .collect()
     }
 
@@ -1054,8 +1073,8 @@ impl EffectSolver {
         (atoms, vars)
     }
 
-    pub(super) fn class(&mut self, root: EffectVar) -> EffectClass {
-        self.table.probe_value(root)
+    pub(super) fn class(&mut self, root: EffectVar) -> Rc<EffectClass> {
+        self.table.probe_value(root).0
     }
 
     /// What the solver knows about `var`, compared before and after a relation to tell whether
@@ -1067,18 +1086,18 @@ impl EffectSolver {
         let class = self.class(root);
         EffectKnowledge {
             root,
-            lower: class.lower,
-            ceiling: class.ceiling.map(|ceiling| ceiling.row),
-            successors: class.successors.into_iter().collect(),
-            predecessors: class.predecessors.into_iter().collect(),
-            alias: class.alias,
+            lower: class.lower.clone(),
+            ceiling: class.ceiling.as_ref().map(|ceiling| ceiling.row.clone()),
+            successors: class.successors.iter().cloned().collect(),
+            predecessors: class.predecessors.iter().cloned().collect(),
+            alias: class.alias.clone(),
             deferred: self.deferred_inclusions.len(),
         }
     }
 
     fn update_class(&mut self, root: EffectVar, delta: EffectClass) {
         self.invalidate_publication();
-        self.table.union_value(root, delta);
+        self.table.union_value(root, delta.into());
     }
 
     /// `eff` with its variables replaced by their class roots, aliases by their rows, and
@@ -1114,8 +1133,8 @@ impl EffectSolver {
         }
         let mut reduced = row;
         for (var, class) in classes {
-            let ceiling = class.ceiling.map(|ceiling| ceiling.row);
-            if ceiling.is_some_and(|ceiling| ceiling.difference(&held).is_empty()) {
+            let ceiling = class.ceiling.as_ref();
+            if ceiling.is_some_and(|ceiling| ceiling.row.difference(&held).is_empty()) {
                 reduced = reduced.difference(&EffType::single_variable(var));
                 reduced.extend(&class.lower);
             }
@@ -1251,7 +1270,7 @@ impl EffectSolver {
                 ceiling.insert(Effect::Variable(root));
                 continue;
             }
-            ceiling.extend(&self.class(root).ceiling?.row);
+            ceiling.extend(&self.class(root).ceiling.as_ref()?.row);
         }
         Some(ceiling)
     }
@@ -1380,9 +1399,9 @@ impl EffectSolver {
             }
             self.update_class(root, EffectClass::with_lower(effect, source.clone()));
             self.check_ceiling(root, origin)?;
-            for (target, mask) in class.successors {
+            for (target, mask) in &class.successors {
                 if !mask.contains(effect) {
-                    work.push((target, effect, source.clone()));
+                    work.push((*target, effect, source.clone()));
                 }
             }
         }
@@ -1472,11 +1491,11 @@ impl EffectSolver {
         while let Some(root) = work.pop() {
             let root = self.table.find(root);
             let class = self.class(root);
-            let Some(ceiling) = class.ceiling else {
+            let Some(ceiling) = &class.ceiling else {
                 continue;
             };
-            for (source, mask) in class.predecessors {
-                let source = self.table.find(source);
+            for (source, mask) in &class.predecessors {
+                let source = self.table.find(*source);
                 let source_class = self.class(source);
                 if source == root || source_class.alias.is_some() {
                     continue;
@@ -1568,10 +1587,10 @@ impl EffectSolver {
         let root = self.table.find(a_root);
         self.check_ceiling(root, &origin)?;
         let class = self.class(root);
-        for (target, mask) in class.successors {
-            let effects = class.lower.difference(&mask);
-            self.propagate_lower(root, &effects, target, &origin)?;
-            self.propagate_ceiling(target);
+        for (target, mask) in &class.successors {
+            let effects = class.lower.difference(mask);
+            self.propagate_lower(root, &effects, *target, &origin)?;
+            self.propagate_ceiling(*target);
         }
         self.propagate_ceiling(root);
         Ok(())
@@ -1624,15 +1643,15 @@ impl EffectSolver {
                 origin,
             )?;
         }
-        if let Some(ceiling) = class.ceiling {
-            for (limit, source) in ceiling.limits {
+        if let Some(ceiling) = &class.ceiling {
+            for (limit, source) in &ceiling.limits {
                 let origin = EffectConstraintOrigin::of_requirement(&source.origin, [&origin]);
-                self.add_inclusion(row.clone(), span, limit, source.span, origin)?;
+                self.add_inclusion(row.clone(), span, limit.clone(), source.span, origin)?;
             }
         }
-        for (target, mask) in class.successors {
-            let mut upper = mask;
-            upper.insert(Effect::Variable(target));
+        for (target, mask) in &class.successors {
+            let mut upper = mask.clone();
+            upper.insert(Effect::Variable(*target));
             self.add_inclusion(
                 row.clone(),
                 span,
@@ -1641,10 +1660,10 @@ impl EffectSolver {
                 EffectConstraintOrigin::Inference,
             )?;
         }
-        for (source, mask) in class.predecessors {
+        for (source, mask) in &class.predecessors {
             let upper = mask.union(&row);
             self.add_inclusion(
-                EffType::single_variable(source),
+                EffType::single_variable(*source),
                 span,
                 upper,
                 span,
@@ -1915,9 +1934,9 @@ impl EffectSolver {
             }
             let mut grown = row != roots[&root];
             roots.insert(root, row.clone());
-            for (target, mask) in self.class(root).successors {
-                let target = self.table.find(target);
-                let flowing = row.difference(&mask);
+            for (target, mask) in &self.class(root).successors {
+                let target = self.table.find(*target);
+                let flowing = row.difference(mask);
                 if groups.group_of.contains_key(&target)
                     && !flowing.difference(&roots[&target]).is_empty()
                 {
@@ -1950,15 +1969,7 @@ impl EffectSolver {
             if names.contains_key(group) || !groups.group_rigid[group].is_empty() {
                 continue;
             }
-            let name = self.table.new_key(EffectClass::default());
-            self.table.union_value(
-                name,
-                EffectClass {
-                    smallest: Some(name),
-                    ..EffectClass::default()
-                },
-            );
-            names.insert(*group, name);
+            names.insert(*group, self.new_named_var());
         }
         // The row of each class.
         let mut rows: FxHashMap<EffectVar, EffType> = FxHashMap::default();
@@ -1981,13 +1992,13 @@ impl EffectSolver {
         let mut frozen: FxHashMap<EffectVar, EffType> = FxHashMap::default();
         for var in live {
             let root = self.table.find(var);
-            let class = self.table.probe_value(root);
+            let class = self.class(root);
             if class.rigid {
                 continue;
             }
-            let row = match class.alias {
+            let row = match &class.alias {
                 None => rows[&root].clone(),
-                Some(alias) => self.committed_row(&alias, &rows),
+                Some(alias) => self.committed_row(alias, &rows),
             };
             frozen.insert(var, row);
         }
@@ -2023,10 +2034,10 @@ impl EffectSolver {
         let mut committed = row.primitive_effects();
         for var in row.inner_vars() {
             let root = self.table.find(var);
-            let class = self.table.probe_value(root);
-            match (rows.get(&root), class.alias) {
+            let class = self.class(root);
+            match (rows.get(&root), &class.alias) {
                 (Some(row), _) => committed.extend(row),
-                (None, Some(alias)) => committed.extend(&self.committed_row(&alias, rows)),
+                (None, Some(alias)) => committed.extend(&self.committed_row(alias, rows)),
                 (None, None) => committed.insert(Effect::Variable(var)),
             }
         }
