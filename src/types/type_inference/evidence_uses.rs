@@ -8,14 +8,18 @@
 use std::rc::Rc;
 
 use crate::{
-    FxHashSet,
-    module::{LocalFunctionId, id::Id},
-    types::type_scheme::ConstraintOrigin,
+    FxHashSet, define_id_type,
+    module::{
+        LocalFunctionId,
+        id::{Id, IdVec},
+    },
+    types::type_scheme::{ConstraintOrigin, ObligationId},
 };
 
-/// Stable index in the inference context's supplied-evidence list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GivenId(pub usize);
+define_id_type!(
+    /// Stable index in the inference context's supplied-evidence list.
+    GivenId
+);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EvidenceUses {
@@ -30,13 +34,15 @@ pub(super) struct EvidenceUses {
 
 #[derive(Clone, Debug, Default)]
 struct EvidenceData {
-    groups: Vec<OriginGroup>,
-    used: Vec<(usize, GivenId)>,
+    /// The group of each obligation, which is that of its root, see [`OriginGroup::parent`].
+    groups: IdVec<ObligationId, OriginGroup>,
+    used: Vec<(ObligationId, GivenId)>,
 }
 
 #[derive(Clone, Debug)]
 struct OriginGroup {
-    parent: usize,
+    /// Another obligation of the group, or this one if it is the root.
+    parent: ObligationId,
     // An obligation that no function owns is an explicit contributor, preserved by union as
     // the owners are: a root is unowned or has owners.
     unowned: bool,
@@ -67,54 +73,51 @@ impl EvidenceUses {
 
     pub fn fresh_origin(&mut self) -> ConstraintOrigin {
         let data = Rc::make_mut(&mut self.data);
-        let index = data.groups.len();
-        data.groups.push(OriginGroup {
-            parent: index,
+        let parent = data.groups.next_id();
+        ConstraintOrigin::new(data.groups.push(OriginGroup {
+            parent,
             unowned: true,
             owners: FxHashSet::default(),
-        });
-        ConstraintOrigin::new(index)
+        }))
     }
 
     /// The identity of an obligation that the obligation of `origin` gives rise to, as a
     /// prerequisite of the implementation that solves it: an obligation of its own, of the
     /// same use of evidence, so it is of the same functions and its uses of givens are theirs.
     pub fn derive(&mut self, origin: ConstraintOrigin) -> ConstraintOrigin {
-        let Some(index) = origin.index() else {
+        let Some(parent) = origin.obligation() else {
             return origin;
         };
         let data = Rc::make_mut(&mut self.data);
-        let derived = data.groups.len();
-        data.groups.push(OriginGroup {
-            parent: index,
+        ConstraintOrigin::new(data.groups.push(OriginGroup {
+            parent,
             unowned: false,
             owners: FxHashSet::default(),
-        });
-        ConstraintOrigin::new(derived)
+        }))
     }
 
-    fn ensure_origin(&mut self, origin: ConstraintOrigin) -> usize {
+    fn ensure_origin(&mut self, origin: ConstraintOrigin) -> ObligationId {
         origin
-            .index()
-            .unwrap_or_else(|| self.fresh_origin().index().unwrap())
+            .obligation()
+            .unwrap_or_else(|| self.fresh_origin().obligation().unwrap())
     }
 
-    fn root(&self, mut index: usize) -> usize {
+    fn root(&self, mut obligation: ObligationId) -> ObligationId {
         // Keep queries read-only: path compression would detach shared snapshot data.
-        while self.data.groups[index].parent != index {
-            index = self.data.groups[index].parent;
+        while self.data.groups[obligation].parent != obligation {
+            obligation = self.data.groups[obligation].parent;
         }
-        index
+        obligation
     }
 
     pub fn register(&mut self, origin: ConstraintOrigin, owner: LocalFunctionId) {
         if !self.enabled {
             return;
         }
-        let index = self.ensure_origin(origin);
+        let obligation = self.ensure_origin(origin);
         // Ownership is assigned once, before this obligation is solved or merged.
-        debug_assert_eq!(self.root(index), index);
-        let group = &mut Rc::make_mut(&mut self.data).groups[index];
+        debug_assert_eq!(self.root(obligation), obligation);
+        let group = &mut Rc::make_mut(&mut self.data).groups[obligation];
         debug_assert!(group.unowned && group.owners.is_empty());
         group.unowned = false;
         group.owners.insert(owner);
@@ -143,7 +146,7 @@ impl EvidenceUses {
 
     /// Whether the obligations of `a` and `b` are one, as two that were merged are.
     pub fn same(&self, a: ConstraintOrigin, b: ConstraintOrigin) -> bool {
-        match (a.index(), b.index()) {
+        match (a.obligation(), b.obligation()) {
             (Some(a), Some(b)) => self.root(a) == self.root(b),
             _ => false,
         }
@@ -152,10 +155,10 @@ impl EvidenceUses {
     /// The functions that the obligation of `origin` is of, in a fixed order: `None` stands
     /// for no function.
     pub fn owners(&self, origin: ConstraintOrigin) -> Vec<Option<LocalFunctionId>> {
-        let Some(index) = origin.index() else {
+        let Some(obligation) = origin.obligation() else {
             return vec![None];
         };
-        let group = &self.data.groups[self.root(index)];
+        let group = &self.data.groups[self.root(obligation)];
         let mut owners = group.owners.iter().copied().collect::<Vec<_>>();
         owners.sort_by_key(|owner| owner.as_index());
         let unowned = group.unowned.then_some(None);
@@ -167,10 +170,10 @@ impl EvidenceUses {
 
     /// Whether functions own the obligation of `origin` and `owner` is not one of them.
     pub fn owned_by_others(&self, origin: ConstraintOrigin, owner: LocalFunctionId) -> bool {
-        let Some(index) = origin.index() else {
+        let Some(obligation) = origin.obligation() else {
             return false;
         };
-        let group = &self.data.groups[self.root(index)];
+        let group = &self.data.groups[self.root(obligation)];
         !group.unowned && !group.owners.contains(&owner)
     }
 
@@ -178,16 +181,16 @@ impl EvidenceUses {
         if !self.enabled {
             return;
         }
-        let index = self.ensure_origin(origin);
-        Rc::make_mut(&mut self.data).used.push((index, given));
+        let obligation = self.ensure_origin(origin);
+        Rc::make_mut(&mut self.data).used.push((obligation, given));
     }
 
     pub fn used_by(&self, owner: LocalFunctionId, given: GivenId) -> bool {
-        self.data.used.iter().any(|(index, used_given)| {
+        self.data.used.iter().any(|(obligation, used_given)| {
             if *used_given != given {
                 return false;
             }
-            let group = &self.data.groups[self.root(*index)];
+            let group = &self.data.groups[self.root(*obligation)];
             // An obligation introduced outside a registered function scope must
             // never make a supplied dictionary disappear from the ABI.
             group.unowned || group.owners.contains(&owner)
@@ -206,11 +209,11 @@ mod tests {
         let owner = LocalFunctionId::from_index(0);
         // Obligations have identities also while their owners are not recorded.
         let first = uses.fresh_origin();
-        assert!(first.index().is_some());
+        assert!(first.obligation().is_some());
         let disabled = uses.clone();
         uses.register(first, owner);
         uses.merge(first, first);
-        uses.record(first, GivenId(0));
+        uses.record(first, GivenId::new(0));
         uses.enable();
         uses.replace_active_owner(Some(owner));
         assert!(Rc::ptr_eq(&uses.data, &disabled.data));
@@ -220,14 +223,14 @@ mod tests {
         let origin = uses.fresh_origin();
         let unowned = uses.clone();
         uses.register(origin, owner);
-        uses.record(origin, GivenId(0));
+        uses.record(origin, GivenId::new(0));
         assert!(!Rc::ptr_eq(&uses.data, &unowned.data));
-        assert!(unowned.data.groups[origin.index().unwrap()].unowned);
+        assert!(unowned.data.groups[origin.obligation().unwrap()].unowned);
         let snapshot = uses.clone();
         uses.merge(origin, origin);
         uses.enable();
         uses.replace_active_owner(None);
-        assert!(uses.used_by(owner, GivenId(0)));
+        assert!(uses.used_by(owner, GivenId::new(0)));
         assert!(Rc::ptr_eq(&uses.data, &snapshot.data));
         assert_eq!(snapshot.active_owner(), Some(owner));
     }
@@ -241,38 +244,38 @@ mod tests {
         let b = inference.evidence_uses.fresh_origin();
         inference.evidence_uses.register(a, owner(0));
         inference.evidence_uses.register(b, owner(1));
-        inference.evidence_uses.record(a, GivenId(0));
+        inference.evidence_uses.record(a, GivenId::new(0));
         inference.evidence_uses.replace_active_owner(Some(owner(0)));
         let outer = inference.snapshot();
 
         inference.evidence_uses.merge(a, b);
-        assert!(inference.given_used_by(owner(1), GivenId(0)));
+        assert!(inference.given_used_by(owner(1), GivenId::new(0)));
         let c = inference.evidence_uses.fresh_origin();
         inference.evidence_uses.register(c, owner(2));
-        inference.evidence_uses.record(c, GivenId(1));
+        inference.evidence_uses.record(c, GivenId::new(1));
         inference.evidence_uses.replace_active_owner(Some(owner(1)));
         let inner = inference.snapshot();
 
         inference.evidence_uses.merge(a, c);
-        assert!(inference.given_used_by(owner(0), GivenId(1)));
+        assert!(inference.given_used_by(owner(0), GivenId::new(1)));
         let unowned = inference.evidence_uses.fresh_origin();
         inference.evidence_uses.merge(a, unowned);
-        assert!(inference.given_used_by(owner(3), GivenId(0)));
-        assert!(inference.given_used_by(owner(3), GivenId(1)));
+        assert!(inference.given_used_by(owner(3), GivenId::new(0)));
+        assert!(inference.given_used_by(owner(3), GivenId::new(1)));
         inference.evidence_uses.replace_active_owner(None);
         inference.rollback_to(inner);
 
         assert_eq!(inference.evidence_uses.active_owner(), Some(owner(1)));
-        assert!(inference.given_used_by(owner(1), GivenId(0)));
-        assert!(inference.given_used_by(owner(2), GivenId(1)));
-        assert!(!inference.given_used_by(owner(0), GivenId(1)));
-        assert!(!inference.given_used_by(owner(3), GivenId(0)));
+        assert!(inference.given_used_by(owner(1), GivenId::new(0)));
+        assert!(inference.given_used_by(owner(2), GivenId::new(1)));
+        assert!(!inference.given_used_by(owner(0), GivenId::new(1)));
+        assert!(!inference.given_used_by(owner(3), GivenId::new(0)));
         inference.rollback_to(outer);
 
         assert_eq!(inference.evidence_uses.active_owner(), Some(owner(0)));
-        assert!(inference.given_used_by(owner(0), GivenId(0)));
-        assert!(!inference.given_used_by(owner(1), GivenId(0)));
-        assert!(!inference.given_used_by(owner(2), GivenId(1)));
+        assert!(inference.given_used_by(owner(0), GivenId::new(0)));
+        assert!(!inference.given_used_by(owner(1), GivenId::new(0)));
+        assert!(!inference.given_used_by(owner(2), GivenId::new(1)));
         assert_eq!(inference.evidence_uses.fresh_origin(), c);
     }
 
@@ -288,13 +291,13 @@ mod tests {
             })
             .collect::<Vec<_>>();
         uses.merge(origins[0], origins[1]);
-        uses.record(origins[0], GivenId(0));
+        uses.record(origins[0], GivenId::new(0));
         uses.merge(origins[1], origins[2]);
         for index in 0..3 {
-            assert!(uses.used_by(LocalFunctionId::from_index(index), GivenId(0)));
-            assert!(!uses.used_by(LocalFunctionId::from_index(index), GivenId(1)));
+            assert!(uses.used_by(LocalFunctionId::from_index(index), GivenId::new(0)));
+            assert!(!uses.used_by(LocalFunctionId::from_index(index), GivenId::new(1)));
         }
-        assert!(!uses.used_by(LocalFunctionId::from_index(3), GivenId(0)));
+        assert!(!uses.used_by(LocalFunctionId::from_index(3), GivenId::new(0)));
     }
 
     #[test]
@@ -342,9 +345,9 @@ mod tests {
         let a = uses.fresh_origin();
         let b = uses.fresh_origin();
         uses.register(a, LocalFunctionId::from_index(0));
-        uses.record(a, GivenId(0));
+        uses.record(a, GivenId::new(0));
         uses.merge(a, b);
-        assert!(uses.used_by(LocalFunctionId::from_index(1), GivenId(0)));
+        assert!(uses.used_by(LocalFunctionId::from_index(1), GivenId::new(0)));
     }
 
     #[test]
@@ -377,9 +380,9 @@ mod tests {
         let origin = inference.evidence_uses.fresh_origin();
         inference.evidence_uses.register(origin, owner);
         let snapshot = inference.snapshot();
-        inference.evidence_uses.record(origin, GivenId(0));
-        assert!(inference.given_used_by(owner, GivenId(0)));
+        inference.evidence_uses.record(origin, GivenId::new(0));
+        assert!(inference.given_used_by(owner, GivenId::new(0)));
         inference.rollback_to(snapshot);
-        assert!(!inference.given_used_by(owner, GivenId(0)));
+        assert!(!inference.given_used_by(owner, GivenId::new(0)));
     }
 }

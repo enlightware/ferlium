@@ -12,6 +12,7 @@ use ena::unify::{InPlace, Snapshot};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use nonmax::NonMaxU32;
+use rustc_hash::FxBuildHasher;
 use ustr::Ustr;
 
 use super::{
@@ -34,6 +35,7 @@ use crate::{
         InternalCompilationError, InvalidRecordFieldContext, InvalidSubscriptUseKind,
         MutabilityMustBeContext, MutabilityMustBeWhat, WrittenNames,
     },
+    define_id_type,
     format::FormatWith,
     hir::{
         NodeArena,
@@ -41,7 +43,10 @@ use crate::{
         value::LiteralValue,
     },
     internal_compilation_error,
-    module::{FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId, id::Id},
+    module::{
+        FunctionId, LocalFunctionId, SubscriptId, SubscriptMemberKind, TraitId,
+        id::{Id, IdVec},
+    },
     parser::location::Location,
     std::{
         array::array_type_def,
@@ -69,7 +74,7 @@ use crate::{
         type_like::{TypeLike, instantiate_types},
         type_mapper::{BitmapInstantiationMapper, EffectErasingMapper, TypeMapper},
         type_properties::TypeDefEnv,
-        type_scheme::{ConstraintOrigin, PubTypeConstraint},
+        type_scheme::{ConstraintOrigin, ObligationId, PubTypeConstraint},
         type_substitution::map_type_recursive,
         type_visitor::{OncePerType, TypeInnerVisitor, have_effect_places},
     },
@@ -235,6 +240,12 @@ pub enum SubOrSameType {
     SameType,
 }
 
+define_id_type!(
+    /// A use of a subscript that a type declares for a field, see
+    /// [`UnifiedTypeInference::field_uses`].
+    FieldUseId
+);
+
 /// A trait application, and the functions whose contract it was answered through: its trait,
 /// input types, output types and output effects.
 type AppliedImplKey = (
@@ -330,7 +341,7 @@ pub(crate) struct UnifiedTypeInferenceSnapshot {
     obligations_len: usize,
     expanded_value_applications_len: usize,
     field_references_len: usize,
-    field_uses_len: usize,
+    first_new_field_use: FieldUseId,
     field_answers_len: usize,
     applied_impls_len: usize,
     stated_by_code_len: usize,
@@ -358,7 +369,7 @@ pub struct UnifiedTypeInference {
     pub(super) bottom_sources: FxHashMap<Type, Location>,
     pub(super) publication_inputs: Vec<Type>,
     ty_coverage_constraints: Vec<(Location, Type, Vec<LiteralValue>)>,
-    pub(super) given_constraints: Vec<PubTypeConstraint>,
+    pub(super) given_constraints: IdVec<GivenId, PubTypeConstraint>,
     /// See [`TypeInference::own_impls`].
     own_impls: Vec<GivenId>,
     /// See [`TypeInference::derived_constraints`].
@@ -387,17 +398,12 @@ pub struct UnifiedTypeInference {
     /// [`Self::record_stated`]. One stays when its obligation is solved, so what a function
     /// states for a trait application depends neither on what is solved yet nor on what
     /// inference learned first, see [`Self::stated_outputs`].
-    pub(super) stated_by_code: Vec<PubTypeConstraint>,
+    stated_by_code: StatedByCode,
     /// Applications implied by calls whose output types can make other applications equal.
     /// Those with output effects also occur in `stated_by_code`, which keeps their rows.
     implied_types: Vec<PubTypeConstraint>,
     /// Bounds on the group's shared applications, fixed before settlement starts.
     group_bounds: FxHashMap<(TraitId, Vec<Type>, usize), GroupBounds>,
-    /// The functions that state each of `stated_by_code`, which merging it with an equal one
-    /// later does not change.
-    stated_by: Vec<Vec<Option<LocalFunctionId>>>,
-    /// The position in `stated_by_code` of each obligation that it holds.
-    pub(super) stated_origins: FxHashMap<usize, usize>,
     /// The revision of the obligations that remain which `stated_by_code` is recorded for.
     stated_at: Option<Revision>,
     /// See [`TypeInference::written_generics`].
@@ -451,11 +457,11 @@ pub struct UnifiedTypeInference {
     field_references: Vec<(Option<LocalFunctionId>, GroupReference)>,
     /// The uses of the subscripts that types declare for fields, one for each requirement on
     /// a field that was answered with such a subscript, with the instance made for it.
-    field_uses: Vec<DeclaredFieldUse>,
+    field_uses: IdVec<FieldUseId, DeclaredFieldUse>,
     /// The answers to the requirements on fields, each with the identity of the requirement
-    /// that it answered: the index of its use in `field_uses` if it is a subscript that the
-    /// type declares, and `None` if it is the field that the type stores.
-    field_answers: Vec<(ConstraintOrigin, Option<usize>)>,
+    /// that it answered: its use if it is a subscript that the type declares, and `None` if it is
+    /// the field that the type stores.
+    field_answers: Vec<(ConstraintOrigin, Option<FieldUseId>)>,
 }
 
 /// What the solver answered a requirement on a field with.
@@ -576,8 +582,31 @@ struct StatedOutputs {
     joining: Vec<Joining>,
 }
 
+/// The obligations that the code states, in the order that they were recorded.
+type StatedByCode = IndexMap<ObligationId, StatedObligation, FxBuildHasher>;
+
+/// An obligation as the code states it, see [`UnifiedTypeInference::record_stated`].
+#[derive(Debug, Clone)]
+struct StatedObligation {
+    obligation: PubTypeConstraint,
+    /// The functions that state it, which merging it with an equal one later does not change.
+    by: Vec<Option<LocalFunctionId>>,
+}
+
 /// Requirements paired with the functions whose contracts they are read through.
 type Statements = Vec<(Vec<Option<LocalFunctionId>>, PubTypeConstraint)>;
+
+/// A row with variables by which a requirement states one of its output effects.
+struct StatedRow<'a> {
+    /// The effect that the row is, see [`UnifiedTypeInference::identify_effect`].
+    effect: EffType,
+    /// The functions whose contracts the requirement is read through.
+    functions: &'a [Option<LocalFunctionId>],
+    trait_id: TraitId,
+    input_tys: &'a [Type],
+    /// The index of the output effect.
+    slot: usize,
+}
 
 /// One output effect of a trait application: the trait, its inputs, the index of the effect,
 /// and the function that the application is of.
@@ -805,7 +834,7 @@ impl UnifiedTypeInference {
     /// fields made, each with the function that made it.
     /// The uses of declared fields made so far, in the variables of this inference.
     pub(crate) fn field_uses(&self) -> &[DeclaredFieldUse] {
-        &self.field_uses
+        self.field_uses.as_slice()
     }
 
     /// The answer to the requirement on a field identified by `origin`, if it has one yet. The
@@ -816,7 +845,7 @@ impl UnifiedTypeInference {
             .iter()
             .find(|(answered, _)| self.evidence_uses.same(*answered, origin))?;
         Some(match answer {
-            Some(index) => FieldAnswer::Declared(&self.field_uses[*index]),
+            Some(field_use) => FieldAnswer::Declared(&self.field_uses[*field_use]),
             None => FieldAnswer::Stored,
         })
     }
@@ -935,7 +964,7 @@ impl UnifiedTypeInference {
                 keep[removed] = false;
                 let (into_origin, removed_origin) =
                     (constraints[into].origin(), constraints[removed].origin());
-                if into_origin.index().is_some() || removed_origin.index().is_some() {
+                if into_origin.obligation().is_some() || removed_origin.obligation().is_some() {
                     self.evidence_uses.merge(into_origin, removed_origin);
                 }
                 owners[into] = self.evidence_uses.owners(into_origin);
@@ -978,7 +1007,7 @@ impl UnifiedTypeInference {
         polarities: &dyn Fn(TraitId) -> Vec<EffectPolarity>,
     ) -> Result<(), InternalCompilationError> {
         self.record_stated_by_code();
-        for stated in self.stated_by_code.clone() {
+        for stated in self.obligations_stated_by_code() {
             let PubTypeConstraint::HaveTrait {
                 input_tys,
                 trait_id,
@@ -2033,7 +2062,7 @@ impl UnifiedTypeInference {
             obligations_len: self.obligations.len(),
             expanded_value_applications_len: self.expanded_value_applications.len(),
             field_references_len: self.field_references.len(),
-            field_uses_len: self.field_uses.len(),
+            first_new_field_use: self.field_uses.next_id(),
             field_answers_len: self.field_answers.len(),
             applied_impls_len: self.applied_impls.len(),
             stated_by_code_len: self.stated_by_code.len(),
@@ -2063,16 +2092,11 @@ impl UnifiedTypeInference {
         self.trial_partners.truncate(snapshot.trial_partners_len);
         self.field_references
             .truncate(snapshot.field_references_len);
-        self.field_uses.truncate(snapshot.field_uses_len);
+        self.field_uses.truncate(snapshot.first_new_field_use);
         self.field_answers.truncate(snapshot.field_answers_len);
         self.applied_impls.truncate(snapshot.applied_impls_len);
         self.implied_types.truncate(snapshot.implied_types_len);
-        self.stated_by.truncate(snapshot.stated_by_code_len);
-        for stated in self.stated_by_code.drain(snapshot.stated_by_code_len..) {
-            if let Some(index) = stated.origin().index() {
-                self.stated_origins.remove(&index);
-            }
-        }
+        self.stated_by_code.truncate(snapshot.stated_by_code_len);
         self.stated_at = None;
     }
 
@@ -2147,11 +2171,9 @@ impl UnifiedTypeInference {
             applied_impls: IndexSet::default(),
             waits_ended: false,
             waited: false,
-            stated_by_code: Vec::new(),
+            stated_by_code: StatedByCode::default(),
             implied_types: Vec::new(),
             group_bounds: FxHashMap::default(),
-            stated_by: Vec::new(),
-            stated_origins: FxHashMap::default(),
             stated_at: None,
             written_generics,
             evidence_uses,
@@ -2173,7 +2195,7 @@ impl UnifiedTypeInference {
             group_subscripts,
             field_sites: vec![],
             field_references: vec![],
-            field_uses: vec![],
+            field_uses: IdVec::new(),
             field_answers: vec![],
         };
         unified_ty_inf.determined_by = unified_ty_inf
@@ -2537,7 +2559,7 @@ impl UnifiedTypeInference {
         else {
             return;
         };
-        if origin.index().is_none() {
+        if origin.obligation().is_none() {
             return;
         }
         let owner = self
@@ -3538,10 +3560,10 @@ impl UnifiedTypeInference {
         let mut potential_own_impls = Vec::new();
         let given_count = self.given_constraints.len();
         for index in 0..given_count + self.derived_constraints.len() {
-            let (id, given) = if index < given_count {
-                (Some(GivenId(index)), &self.given_constraints[index])
-            } else {
-                (None, &self.derived_constraints[index - given_count])
+            let id = (index < given_count).then(|| GivenId::from_index(index));
+            let given = match id {
+                Some(id) => &self.given_constraints[id],
+                None => &self.derived_constraints[index - given_count],
             };
             // A row counts as the given states it, see [`Self::stated_outputs`].
             let stated_fixed = match given {
@@ -3993,7 +4015,7 @@ impl UnifiedTypeInference {
         let own_impls = self
             .own_impls
             .iter()
-            .map(|id| self.given_constraints[id.0].clone())
+            .map(|id| self.given_constraints[*id].clone())
             .collect::<Vec<_>>();
         let own_impls = self.substitute_in_constraints(&own_impls)?;
         for (readers, constraint) in requirements {
@@ -4832,12 +4854,7 @@ impl UnifiedTypeInference {
     /// effects and new. The code states it where it enters solving; one that solving adds is
     /// recorded when it first remains, see [`Self::record_stated_by_code`].
     pub(super) fn record_stated(&mut self, obligation: &PubTypeConstraint) {
-        record_stated(
-            &mut self.stated_by_code,
-            &mut self.stated_origins,
-            (&mut self.stated_by, &self.evidence_uses),
-            obligation,
-        );
+        record_stated(&mut self.stated_by_code, &self.evidence_uses, obligation);
     }
 
     /// Record the obligations that remain and are new, see [`Self::record_stated`].
@@ -4848,20 +4865,25 @@ impl UnifiedTypeInference {
         }
         self.stated_at = Some(revision);
         for obligation in self.remaining_ty_constraints.iter() {
-            record_stated(
-                &mut self.stated_by_code,
-                &mut self.stated_origins,
-                (&mut self.stated_by, &self.evidence_uses),
-                obligation,
-            );
+            record_stated(&mut self.stated_by_code, &self.evidence_uses, obligation);
         }
     }
 
+    /// The obligations of `stated_by_code`, in the order that they were recorded.
+    fn obligations_stated_by_code(&self) -> Vec<PubTypeConstraint> {
+        let stated = self.stated_by_code.values();
+        stated.map(|stated| stated.obligation.clone()).collect()
+    }
+
+    /// What the code states for the obligation of `origin`, if it is recorded.
+    fn stated(&self, origin: ConstraintOrigin) -> Option<&StatedObligation> {
+        self.stated_by_code.get(&origin.obligation()?)
+    }
+
     /// The functions that state the obligation of `origin`, if it is recorded, see
-    /// `stated_by`.
+    /// [`StatedObligation::by`].
     fn stated_by(&self, origin: ConstraintOrigin) -> Option<&[Option<LocalFunctionId>]> {
-        let position = self.stated_origins.get(&origin.index()?)?;
-        Some(&self.stated_by[*position])
+        self.stated(origin).map(|stated| stated.by.as_slice())
     }
 
     /// The output effects of `obligation` as it was stated, see `stated_by_code`, or as it is
@@ -4875,11 +4897,7 @@ impl UnifiedTypeInference {
         else {
             return &[];
         };
-        let stated = origin
-            .index()
-            .and_then(|index| self.stated_origins.get(&index))
-            .map(|position| &self.stated_by_code[*position]);
-        match stated {
+        match self.stated(*origin).map(|stated| &stated.obligation) {
             Some(PubTypeConstraint::HaveTrait {
                 output_effs: stated,
                 ..
@@ -4912,7 +4930,7 @@ impl UnifiedTypeInference {
                 (functions_of(function, requirement), requirement.clone())
             });
         let mut statements = of_contract.collect::<Vec<_>>();
-        for asked in self.stated_by_code.clone() {
+        for asked in self.obligations_stated_by_code() {
             self.push_statement(asked, &mut statements);
         }
         for requirement in pass {
@@ -4931,7 +4949,7 @@ impl UnifiedTypeInference {
     /// Push to `statements` what the obligation of the code `stated`, as it was stated, states
     /// for each function that it is of: its rows as stated for the functions that stated it,
     /// and as they are now for a function whose requirement was merged with it, as the
-    /// aggregation reads them, see `stated_by`.
+    /// aggregation reads them, see [`StatedObligation::by`].
     fn push_statement(&mut self, stated: PubTypeConstraint, statements: &mut Statements) {
         let owners = self.evidence_uses.owners(stated.origin());
         let Some(by) = self.stated_by(stated.origin()).map(<[_]>::to_vec) else {
@@ -5031,18 +5049,28 @@ impl UnifiedTypeInference {
         Ok(stated)
     }
 
-    /// The rows with variables by which the requirements `statements` state their output effects:
-    /// the effect of each, see [`Self::identify_effect`], with the index of its requirement and
-    /// that of the output effect.
-    fn stated_effects(&mut self, statements: &Statements) -> Vec<(EffType, usize, usize)> {
+    /// The rows with variables by which the requirements `statements` state their output effects.
+    fn stated_rows_with_variables<'s>(&mut self, statements: &'s Statements) -> Vec<StatedRow<'s>> {
         let mut stated = Vec::new();
-        for (index, (_, requirement)) in statements.iter().enumerate() {
-            let PubTypeConstraint::HaveTrait { output_effs, .. } = requirement else {
+        for (functions, requirement) in statements {
+            let PubTypeConstraint::HaveTrait {
+                trait_id,
+                input_tys,
+                output_effs,
+                ..
+            } = requirement
+            else {
                 continue;
             };
             for (slot, row) in output_effs.iter().enumerate() {
                 if row.has_variables() {
-                    stated.push((self.identify_effect(row), index, slot));
+                    stated.push(StatedRow {
+                        effect: self.identify_effect(row),
+                        functions,
+                        trait_id: *trait_id,
+                        input_tys,
+                        slot,
+                    });
                 }
             }
         }
@@ -5063,7 +5091,7 @@ impl UnifiedTypeInference {
         owner: Option<LocalFunctionId>,
         span: Location,
     ) -> Result<EffectClass, InternalCompilationError> {
-        let stated_effects = self.stated_effects(statements);
+        let stated_rows = self.stated_rows_with_variables(statements);
         let mut class = EffectClass {
             limits: Vec::new(),
             members: start.into_iter().collect(),
@@ -5101,22 +5129,10 @@ impl UnifiedTypeInference {
             while scanned < class.effects.len() {
                 let (identity, _) = class.effects.get_index(scanned).expect("in range");
                 scanned += 1;
-                for (_, index, slot) in stated_effects
-                    .iter()
-                    .filter(|(stated, ..)| stated == identity)
-                {
-                    let (functions, requirement) = &statements[*index];
-                    let PubTypeConstraint::HaveTrait {
-                        trait_id,
-                        input_tys,
-                        ..
-                    } = requirement
-                    else {
-                        unreachable!("only requirements of traits state output effects");
-                    };
-                    let inputs = self.identify_types(input_tys)?;
-                    for function in functions {
-                        let member = (*trait_id, inputs.clone(), *slot, function.or(owner));
+                for row in stated_rows.iter().filter(|row| row.effect == *identity) {
+                    let inputs = self.identify_types(row.input_tys)?;
+                    for function in row.functions {
+                        let member = (row.trait_id, inputs.clone(), row.slot, function.or(owner));
                         if !class.members.contains(&member) {
                             class.members.push(member);
                         }
@@ -5742,9 +5758,7 @@ impl UnifiedTypeInference {
                     }
                 }
                 // The use keeps this instance to elaboration, as a use by name does.
-                self.field_answers
-                    .push((constraint.origin(), Some(self.field_uses.len())));
-                self.field_uses.push(DeclaredFieldUse {
+                let field_use = self.field_uses.push(DeclaredFieldUse {
                     field: *field,
                     span: field_span.use_site,
                     required: subscript_ty.clone(),
@@ -5762,6 +5776,8 @@ impl UnifiedTypeInference {
                         .map(|quantifier| subst.1[quantifier].clone())
                         .collect(),
                 });
+                self.field_answers
+                    .push((constraint.origin(), Some(field_use)));
                 if let Some(functions) = self.group_subscripts.get(&subscript) {
                     // The subscript is of the group being inferred: each access that made
                     // this requirement is a reference to the body that it takes, of the
@@ -7421,19 +7437,19 @@ mod given_tests {
         let second = Type::variable_id(1);
         let boolean = Type::primitive::<bool>();
         // The first equality makes the final pair's inputs equal on a later pass.
-        inference.given_constraints = vec![
+        inference.given_constraints = IdVec::from([
             given(vec![Type::unit()], vec![first]),
             given(vec![Type::unit()], vec![boolean]),
             given(vec![first], vec![second]),
             given(vec![boolean], vec![Type::unit()]),
-        ];
+        ]);
         inference.normalize_given_outputs(&|_| Vec::new()).unwrap();
         assert_eq!(inference.substitute_in_type(first).unwrap(), boolean);
         assert_eq!(inference.substitute_in_type(second).unwrap(), Type::unit());
         assert_eq!(inference.given_constraints.len(), 4);
         // They are kept as stated, and read through what inference knows.
         let givens = inference
-            .substitute_in_constraints(&inference.given_constraints.clone())
+            .substitute_in_constraints(inference.given_constraints.clone().as_slice())
             .unwrap();
         assert_eq!(givens[0], given(vec![Type::unit()], vec![boolean]));
         assert_eq!(givens[2], given(vec![boolean], vec![Type::unit()]));
@@ -7442,10 +7458,10 @@ mod given_tests {
     #[test]
     fn installed_givens_reject_conflicting_unused_outputs() {
         let mut inference = UnifiedTypeInference {
-            given_constraints: vec![
+            given_constraints: IdVec::from([
                 given(vec![Type::unit()], vec![Type::unit()]),
                 given(vec![Type::unit()], vec![Type::primitive::<bool>()]),
-            ],
+            ]),
             ..Default::default()
         };
         assert!(inference.normalize_given_outputs(&|_| Vec::new()).is_err());
@@ -7476,7 +7492,7 @@ mod given_tests {
         );
         assert_eq!(inference.substitute_in_type(unknown).unwrap(), unknown);
         assert_eq!(inference.substitute_in_type(declared).unwrap(), declared);
-        assert!(!inference.given_used_by(LocalFunctionId::from_index(0), GivenId(0)));
+        assert!(!inference.given_used_by(LocalFunctionId::from_index(0), GivenId::new(0)));
         inference
             .unify_same_type_with_sub_effects(
                 unknown,
@@ -7625,12 +7641,12 @@ mod given_tests {
             let mut inference = UnifiedTypeInference::new_with_ty_vars(2);
             let output = Type::variable_id(0);
             let query_output = Type::variable_id(1);
-            inference.given_constraints = vec![
+            inference.given_constraints = IdVec::from([
                 given(vec![Type::unit()], vec![output]),
                 given(vec![Type::unit()], vec![Type::primitive::<bool>()]),
-            ];
+            ]);
             if reverse {
-                inference.given_constraints.reverse();
+                inference.given_constraints.as_mut_slice().reverse();
             }
             assert_eq!(
                 inference
@@ -7661,12 +7677,12 @@ mod given_tests {
     fn incompatible_duplicate_givens_are_rejected_in_both_orders() {
         for reverse in [false, true] {
             let mut inference = UnifiedTypeInference::new_with_ty_vars(1);
-            inference.given_constraints = vec![
+            inference.given_constraints = IdVec::from([
                 given(vec![Type::unit()], vec![Type::unit()]),
                 given(vec![Type::unit()], vec![Type::primitive::<bool>()]),
-            ];
+            ]);
             if reverse {
-                inference.given_constraints.reverse();
+                inference.given_constraints.as_mut_slice().reverse();
             }
             assert!(
                 inference
@@ -7687,10 +7703,10 @@ mod given_tests {
     #[test]
     fn exact_given_use_is_attributed_to_its_identity() {
         let mut inference = UnifiedTypeInference {
-            given_constraints: vec![
+            given_constraints: IdVec::from([
                 given(vec![Type::unit()], vec![]),
                 given(vec![Type::primitive::<bool>()], vec![]),
-            ],
+            ]),
             ..Default::default()
         };
         inference.evidence_uses.enable();
@@ -7711,8 +7727,8 @@ mod given_tests {
                 .unwrap(),
             GivenMatch::Resolved
         );
-        assert!(inference.given_used_by(owner, GivenId(1)));
-        assert!(!inference.given_used_by(owner, GivenId(0)));
+        assert!(inference.given_used_by(owner, GivenId::new(1)));
+        assert!(!inference.given_used_by(owner, GivenId::new(0)));
     }
 }
 
@@ -7738,12 +7754,11 @@ impl WrittenVariables for UnifiedTypeInference {
     }
 }
 
-/// Record `obligation` of the code in `stated_by_code`, at its position in `stated_origins`, if
-/// it is on a trait with output effects and new, see [`UnifiedTypeInference::record_stated`].
+/// Record `obligation` of the code in `stated_by_code` if it is on a trait with output effects and
+/// new, see [`UnifiedTypeInference::record_stated`].
 fn record_stated(
-    stated_by_code: &mut Vec<PubTypeConstraint>,
-    stated_origins: &mut FxHashMap<usize, usize>,
-    (stated_by, evidence_uses): (&mut Vec<Vec<Option<LocalFunctionId>>>, &EvidenceUses),
+    stated_by_code: &mut StatedByCode,
+    evidence_uses: &EvidenceUses,
     obligation: &PubTypeConstraint,
 ) {
     let PubTypeConstraint::HaveTrait {
@@ -7754,13 +7769,16 @@ fn record_stated(
     else {
         return;
     };
-    let Some(index) = origin.index() else {
+    let Some(id) = origin.obligation() else {
         return;
     };
-    if !output_effs.is_empty() && !stated_origins.contains_key(&index) {
-        stated_origins.insert(index, stated_by_code.len());
-        stated_by_code.push(obligation.clone());
-        stated_by.push(evidence_uses.owners(*origin));
+    if !output_effs.is_empty() {
+        stated_by_code
+            .entry(id)
+            .or_insert_with(|| StatedObligation {
+                obligation: obligation.clone(),
+                by: evidence_uses.owners(*origin),
+            });
     }
 }
 

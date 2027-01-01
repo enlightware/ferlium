@@ -471,6 +471,7 @@ struct UniformApplication {
     dictionary: TraitImplId,
     substitution: InstSubst,
     obligations: Vec<PubTypeConstraint>,
+    /// For each capture of the dictionary, the position in `obligations` of the one that gives it.
     capture_obligations: Vec<usize>,
     type_count: u32,
     effect_count: u32,

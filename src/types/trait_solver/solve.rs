@@ -20,7 +20,7 @@ use crate::{
     std::core_traits_names::{REPR_TRAIT_NAME, VALUE_TRAIT_NAME},
     types::{
         effects::{EffType, EffectVar},
-        r#trait::{TraitAssociatedConstIndex, TraitMethodIndex},
+        r#trait::{Deriver, TraitAssociatedConstIndex, TraitMethodIndex},
         r#type::Type,
         type_inference::{substitution::InstSubst, unify::UnifiedTypeInference},
         type_like::{TypeLike, instantiate_types},
@@ -30,7 +30,8 @@ use crate::{
 };
 
 use super::{
-    SelectionFrame, SymbolicApplication, TRAIT_SOLVER_RECURSION_LIMIT, TraitSolver,
+    SelectionFrame, SelectionFrameId, SymbolicApplication, TRAIT_SOLVER_RECURSION_LIMIT,
+    TraitSolver,
     canonical::application_key,
     matching::{
         BlanketCandidate, BlanketConstraintMode, DefaultedEffectRowsMapper, MatchedRequirement,
@@ -60,8 +61,8 @@ pub(super) enum Found {
     Repr,
     /// By a blanket impl at an instantiation, whose requirements hold.
     Blanket(SelectedBlanket),
-    /// By the derivation of the trait's deriver at this index, whose requirements hold.
-    Derived(usize),
+    /// By the derivation of this deriver of the trait, whose requirements hold.
+    Derived(Box<dyn Deriver>),
     /// The application is being selected, and asked for again on the way: it holds if that
     /// selection does. Its dictionary is then reserved before it is asked for again.
     InProgress,
@@ -94,10 +95,10 @@ pub(super) struct CachedSelection {
     by_structure: bool,
     pub(super) selection: Rc<Selection>,
     /// For a provisional selection, the applications still being selected that it asked for,
-    /// by their position in the stack, each with whether the path from it to where the
+    /// each with whether the path from it to where the
     /// selection was made may close a circle: what was found holds where these paths are the
     /// same. Empty for a final selection.
-    paths: Vec<(usize, bool)>,
+    paths: Vec<(SelectionFrameId, bool)>,
 }
 
 impl CachedSelection {
@@ -627,7 +628,6 @@ impl<'a> TraitSolver<'a> {
 
         if let Some(start) = self
             .solving_stack
-            .iter()
             .position(|frame| frame.trait_id == trait_id && frame.input_tys.as_slice() == input_tys)
         {
             // Whether the circle holds depends on the path back: so does what is found from here.
@@ -668,8 +668,7 @@ impl<'a> TraitSolver<'a> {
 
         self.recursion_depth += 1;
         // A blanket impl of a trait without outputs reserves its dictionary first.
-        let depth = self.solving_stack.len();
-        self.solving_stack.push(SelectionFrame {
+        let selected = self.solving_stack.push(SelectionFrame {
             trait_id,
             input_tys: input_tys.to_vec(),
             may_close_circle: allows_recursive_impls,
@@ -706,7 +705,7 @@ impl<'a> TraitSolver<'a> {
         let heads = frame
             .heads
             .into_iter()
-            .filter(|&start| start < depth)
+            .filter(|start| start.as_index() < selected.as_index())
             .collect::<Vec<_>>();
         for &start in &heads {
             self.rest_on(start);
@@ -729,7 +728,7 @@ impl<'a> TraitSolver<'a> {
                     .map(|&start| (start, self.path_may_close_circle(start)))
                     .collect(),
             };
-            match heads.iter().max() {
+            match heads.iter().max_by_key(|start| start.as_index()) {
                 None => self.selections.entry(trait_id).or_default().push(cached),
                 Some(&innermost) => self.solving_stack[innermost].provisional.push(cached),
             }
@@ -739,15 +738,16 @@ impl<'a> TraitSolver<'a> {
 
     /// Whether each application on the path from the one selected at `start` of the stack to
     /// the top may be part of a circle, so that asking for that application from here closes one.
-    fn path_may_close_circle(&self, start: usize) -> bool {
-        self.solving_stack[start..]
+    fn path_may_close_circle(&self, start: SelectionFrameId) -> bool {
+        self.solving_stack
+            .starting_at(start)
             .iter()
             .all(|frame| frame.may_close_circle)
     }
 
     /// Record that the selection under way asked for the application selected at `start` of the
     /// stack, or for what rests on it.
-    fn rest_on(&mut self, start: usize) {
+    fn rest_on(&mut self, start: SelectionFrameId) {
         let heads = &mut self
             .solving_stack
             .last_mut()
@@ -1017,7 +1017,7 @@ impl<'a> TraitSolver<'a> {
         {
             return Ok(Some(Found::Impl(impl_id)));
         }
-        for (index, deriver) in derivers.iter().enumerate() {
+        for deriver in derivers {
             let Some(requirements) = deriver.requirements(trait_id, &input_tys, self) else {
                 continue;
             };
@@ -1028,7 +1028,7 @@ impl<'a> TraitSolver<'a> {
             for member in requirements.members {
                 self.select_application(trait_id, &[member], None, None, fn_span)?;
             }
-            return Ok(Some(Found::Derived(index)));
+            return Ok(Some(Found::Derived(deriver)));
         }
         Ok(None)
     }
@@ -1124,7 +1124,7 @@ impl<'a> TraitSolver<'a> {
     /// Build the impl of an application with the deriver that selection chose for it.
     fn derive_application(
         &mut self,
-        deriver_index: usize,
+        deriver: &dyn Deriver,
         trait_id: TraitId,
         input_tys: &[Type],
         fn_span: Location,
@@ -1135,7 +1135,6 @@ impl<'a> TraitSolver<'a> {
         if let Some(impl_id) = self.get_concrete_impl(&key) {
             return Ok(impl_id);
         }
-        let deriver = self.trait_def(trait_id).derivers[deriver_index].clone();
         let Some(impl_id) = deriver.derive_impl(trait_id, &input_tys, fn_span, arena, self)? else {
             return Err(internal_compilation_error!(Internal {
                 error: format!(
@@ -1206,8 +1205,8 @@ impl<'a> TraitSolver<'a> {
                 fn_span,
                 arena,
             ),
-            Found::Derived(index) => {
-                self.derive_application(*index, trait_id, input_tys, fn_span, arena)
+            Found::Derived(deriver) => {
+                self.derive_application(&**deriver, trait_id, input_tys, fn_span, arena)
             }
             // A circle holds where each application on it has its dictionary reserved before it is
             // asked for again, and found then; what selection gives in progress has none yet.

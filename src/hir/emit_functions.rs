@@ -3319,7 +3319,6 @@ where
             .map(|constraint| constraint.map(&mut AnnotationTypeMapper::new(ty_inf, Some(&subst))))
             .collect::<Vec<_>>();
         let declared_requirements = ty_inf.constraint_scope_start();
-        let declared_contracts = ty_inf.published_contract_scope_start();
         let complete = match where_kind {
             WhereClauseKind::Partial => {
                 declare_partial_clause(
@@ -3349,7 +3348,6 @@ where
         if let GroupMode::Settle { slots, .. } = mode {
             // A declared requirement is of its function, as those that its body makes.
             ty_inf.own_constraints_since(declared_requirements, slots[unit]);
-            ty_inf.own_published_contracts_since(declared_contracts, slots[unit]);
         }
         let attrs = validate_function_attributes(
             attributes,
@@ -3548,7 +3546,6 @@ where
         if matches!(mode, GroupMode::Discover) {
             // As where the contracts are settled, see above: here the function is only known now.
             ty_inf.own_constraints_since(declared_requirements, local_fns[unit]);
-            ty_inf.own_published_contracts_since(declared_contracts, local_fns[unit]);
         }
         function_annotation_substs.push(annotation_subst);
         ty_inf.add_declared_generics(explicit_root_tys.iter().copied());

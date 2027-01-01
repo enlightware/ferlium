@@ -52,13 +52,14 @@ use ustr::Ustr;
 use crate::{
     FxHashMap, FxHashSet, Location, Modules,
     compiler::error::InternalCompilationError,
+    define_id_type,
     hir::dictionary::DictionaryReq,
     internal_compilation_error,
     module::{
         self, BlanketImpls, ConcreteImpls, ConcreteTraitImplKey, CurrentTypeItems, DefTable,
         FunctionId, GeneratedImplSource, LocalFunctionId, LocalImplId, Module, ModuleId,
         PendingFunctionCollector, ProjectionKey, ProjectionReceiverKey, QualifiedNameEnv,
-        ResolvedValueLayout, TraitId, TraitImpl, TraitImplId, TraitImpls, TypeDefId,
+        ResolvedValueLayout, TraitId, TraitImpl, TraitImplId, TraitImpls, TypeDefId, id::IdVec,
     },
     std::{
         STD_MODULE_ID,
@@ -86,6 +87,16 @@ use self::{
     solve::{CachedSelection, Selection},
 };
 
+define_id_type!(
+    /// A constraint of an implementation, in the order that it declares them.
+    ImplConstraintId
+);
+
+define_id_type!(
+    /// An application being selected, by its place in [`TraitSolver::solving_stack`].
+    SelectionFrameId
+);
+
 /// An application being selected.
 #[derive(Debug)]
 struct SelectionFrame {
@@ -95,10 +106,10 @@ struct SelectionFrame {
     /// of impls: its trait has no outputs, and its dictionary is reserved before those of its
     /// requirements are built, so that one of them asking for it finds it.
     may_close_circle: bool,
-    /// The positions in the stack of the applications below that this selection asked for
-    /// while they were being selected, directly or through a provisional selection: what it
-    /// finds, held or not, depends on the paths back to them.
-    heads: Vec<usize>,
+    /// The applications below in the stack that this selection asked for while they were being
+    /// selected, directly or through a provisional selection: what it finds, held or not, depends
+    /// on the paths back to them.
+    heads: Vec<SelectionFrameId>,
     /// The selections made on the way that asked for this application last among those still
     /// being selected: they are provisional, and go with this frame.
     provisional: Vec<CachedSelection>,
@@ -157,7 +168,7 @@ pub struct TraitSolver<'a> {
     /// Whether this solver is deciding by structure if an impl applies, ignoring all effects.
     selecting_by_structure: bool,
     /// The applications being selected, innermost last, for cycle detection.
-    solving_stack: Vec<SelectionFrame>,
+    solving_stack: IdVec<SelectionFrameId, SelectionFrame>,
     /// The applications whose dictionary is being built.
     building: FxHashSet<(TraitId, Vec<Type>)>,
     /// The selections being built, innermost last: what they found for the applications they
@@ -202,7 +213,7 @@ impl<'a> TraitSolver<'a> {
             fn_collector,
             others,
             recursion_depth: 0,
-            solving_stack: Vec::new(),
+            solving_stack: IdVec::new(),
             building: FxHashSet::default(),
             plans: Vec::new(),
             active_improvements: FxHashSet::default(),

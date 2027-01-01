@@ -5,7 +5,6 @@ use std::{
     borrow::Borrow,
     collections::BTreeMap,
     hash::{Hash, Hasher},
-    num::NonZeroUsize,
 };
 
 use enum_as_inner::EnumAsInner;
@@ -15,6 +14,7 @@ use ustr::Ustr;
 use crate::{
     FxHashMap, FxHashSet, Location,
     compiler::error::InternalCompilationError,
+    define_id_type,
     hir::{
         FnInstData, NodeArena,
         dictionary::{DictionaryReq, ExtraParameters, instantiate_dictionary_requirements},
@@ -71,19 +71,24 @@ impl ProjectionRequirementKind {
     }
 }
 
+define_id_type!(
+    /// An obligation within one inference context.
+    ObligationId
+);
+
 /// Identity of an obligation within one inference context. Diagnostic locations
 /// are deliberately independent of this identity. Published schemes and snapshots
 /// carry no origin; entering inference assigns a fresh one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct ConstraintOrigin(Option<NonZeroUsize>);
+pub struct ConstraintOrigin(Option<ObligationId>);
 
 impl ConstraintOrigin {
-    pub(crate) fn new(index: usize) -> Self {
-        Self(NonZeroUsize::new(index + 1))
+    pub(crate) fn new(obligation: ObligationId) -> Self {
+        Self(Some(obligation))
     }
 
-    pub(crate) fn index(self) -> Option<usize> {
-        self.0.map(|index| index.get() - 1)
+    pub(crate) fn obligation(self) -> Option<ObligationId> {
+        self.0
     }
 }
 

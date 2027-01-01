@@ -292,6 +292,13 @@ impl FieldCall {
     }
 }
 
+/// A point in what inference collects, see [`TypeInference::constraint_scope_start`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConstraintScopeStart {
+    constraints: usize,
+    published_contracts: usize,
+}
+
 /// The type inference status, containing the unification table and the constraints
 #[derive(Default, Debug)]
 pub struct TypeInference {
@@ -300,7 +307,7 @@ pub struct TypeInference {
     pub(super) indices: Vec<IndexAccess>,
     pub(super) field_calls: Vec<FieldCall>,
     /// Evidence supplied by the enclosing checked declaration, not obligations to select an impl.
-    pub(super) given_constraints: Vec<PubTypeConstraint>,
+    pub(super) given_constraints: IdVec<GivenId, PubTypeConstraint>,
     /// The givens that are the implementation being inferred, given to its methods; or for a
     /// default method, its trait and the parents that the trait requires, as it serves any
     /// implementation. Each is its own answer: another implementation that applies to it is
@@ -966,9 +973,7 @@ impl TypeInference {
 
     pub(crate) fn add_given_constraint(&mut self, constraint: PubTypeConstraint) -> GivenId {
         self.evidence_uses.enable();
-        let id = GivenId(self.given_constraints.len());
-        self.given_constraints.push(constraint);
-        id
+        self.given_constraints.push(constraint)
     }
 
     /// Give the implementation being inferred to its methods, see [`Self::own_impls`].
@@ -999,24 +1004,24 @@ impl TypeInference {
             .push((None, requirements.into_iter().collect()));
     }
 
-    pub(crate) fn published_contract_scope_start(&self) -> usize {
-        self.published_contract.len()
-    }
-
-    /// The contracts published since `start` are of the function `owner`, as the requirements
-    /// declared with them are, see [`Self::own_constraints_since`].
-    pub(crate) fn own_published_contracts_since(&mut self, start: usize, owner: LocalFunctionId) {
-        for (function, _) in &mut self.published_contract[start..] {
-            *function = Some(owner);
+    /// Where the constraints and published contracts that are still to come start.
+    pub(crate) fn constraint_scope_start(&self) -> ConstraintScopeStart {
+        ConstraintScopeStart {
+            constraints: self.ty_constraints.len(),
+            published_contracts: self.published_contract.len(),
         }
     }
 
-    pub(crate) fn constraint_scope_start(&self) -> usize {
-        self.ty_constraints.len()
-    }
-
-    pub(crate) fn own_constraints_since(&mut self, start: usize, owner: LocalFunctionId) {
-        for constraint in &mut self.ty_constraints[start..] {
+    /// The constraints and published contracts since `start` are of the function `owner`.
+    pub(crate) fn own_constraints_since(
+        &mut self,
+        start: ConstraintScopeStart,
+        owner: LocalFunctionId,
+    ) {
+        for (function, _) in &mut self.published_contract[start.published_contracts..] {
+            *function = Some(owner);
+        }
+        for constraint in &mut self.ty_constraints[start.constraints..] {
             // The two requirements of an access whose mode is not known are one use, which
             // either of them tells.
             let constraint = match constraint {
@@ -1024,7 +1029,7 @@ impl TypeInference {
                 constraint => constraint,
             };
             if let TypeConstraint::Pub(constraint) = constraint {
-                if constraint.origin().index().is_none() {
+                if constraint.origin().obligation().is_none() {
                     constraint.set_origin(self.evidence_uses.fresh_origin());
                 }
                 self.evidence_uses.register(constraint.origin(), owner);

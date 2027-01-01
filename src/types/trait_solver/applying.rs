@@ -89,8 +89,8 @@ use crate::{
 use itertools::Itertools;
 
 use super::{
-    TRAIT_SOLVER_RECURSION_LIMIT, TraitSolver, improvement::TraitImprovementCandidate,
-    matching::input_head_may_match,
+    ImplConstraintId, TRAIT_SOLVER_RECURSION_LIMIT, TraitSolver,
+    improvement::TraitImprovementCandidate, matching::input_head_may_match,
 };
 
 define_id_type!(
@@ -262,14 +262,19 @@ impl TypeMapper for NamingByPlace {
     }
 }
 
+define_id_type!(
+    /// An application being proven, by its place in [`ApplyingSearch::proving`].
+    ProvingFrameId
+);
+
 /// An application being proven.
 struct ProvingFrame {
     application: Application,
     /// Whether its trait allows impls to require one another in a circle, which then holds.
     may_close_circle: bool,
-    /// The positions in the stack of the applications still being proven that its answer asked
-    /// for, or that what it asked for rests on.
-    heads: Vec<usize>,
+    /// The applications still being proven that its answer asked for, or that what it asked for
+    /// rests on.
+    heads: Vec<ProvingFrameId>,
     /// The applications that its answer met, below it.
     visited: FxHashSet<Application>,
 }
@@ -415,6 +420,11 @@ fn could_shapes_meet(a: Type, b: Type, open: Type) -> bool {
     pairs.all(|(a, b)| could_shapes_meet(a, b, open))
 }
 
+define_id_type!(
+    /// A state of the trial, see [`ApplyingSearch::scopes`].
+    ScopeId
+);
+
 /// A state of the trial that a prerequisite is looked for in, which stays as it is meanwhile.
 struct Scope {
     /// The first effect variable that the state does not hold.
@@ -445,8 +455,8 @@ pub(crate) struct AppliedProof {
 /// It names no variable, so it can be built in any state.
 struct Proof {
     candidate: TraitImprovementCandidate,
-    /// What provides each prerequisite of the candidate, by its index.
-    prerequisites: Vec<(usize, Provider)>,
+    /// What provides each prerequisite of the candidate.
+    prerequisites: Vec<(ImplConstraintId, Provider)>,
 }
 
 /// What provides a prerequisite.
@@ -491,7 +501,7 @@ struct ApplyingSearch {
     first_ty_var: TypeVar,
     /// The states that prerequisites are being looked for in, outermost first, after the one
     /// that the search started in.
-    scopes: Vec<Scope>,
+    scopes: IdVec<ScopeId, Scope>,
     contract: Contract,
     /// The type variables that existed before the search and that it could meet: those of the
     /// application and of the contract. An implementation applies for every instantiation of
@@ -502,7 +512,7 @@ struct ApplyingSearch {
     /// inference is yet to solve, or one of an implementation being applied.
     chosen: Vec<Type>,
     /// The applications being proven, outermost first.
-    proving: Vec<ProvingFrame>,
+    proving: IdVec<ProvingFrameId, ProvingFrame>,
     /// What the search found that could provide an application.
     options: FxHashMap<OptionsAt, KeptOptions>,
     /// The applications that the search is telling whether something could provide,
@@ -522,13 +532,12 @@ impl ApplyingSearch {
     /// outermost whose state holds all their effect variables, if any does. Their type
     /// variables are those that existed before the search, which every state holds as they
     /// were, or are still to be given, which no state knows anything of.
-    fn scope_of(&self, input_tys: &[Type]) -> Option<usize> {
+    fn scope_of(&self, input_tys: &[Type]) -> Option<ScopeId> {
         let mut effect_vars = FxHashSet::default();
         for ty in input_tys {
             ty.fill_with_inner_effect_vars(&mut effect_vars);
         }
         self.scopes
-            .iter()
             .position(|scope| effect_vars.iter().all(|var| *var < scope.first_effect_var))
     }
 
@@ -574,7 +583,7 @@ impl ApplyingSearch {
 
     /// Record that the answer under way asked for the application proven at `start` of the
     /// stack, or for what rests on it.
-    fn rest_on(&mut self, start: usize) {
+    fn rest_on(&mut self, start: ProvingFrameId) {
         let heads = &mut self.frame_mut().heads;
         if !heads.contains(&start) {
             heads.push(start);
@@ -583,8 +592,9 @@ impl ApplyingSearch {
 
     /// Whether each application from the one proven at `start` of the stack to the top may be
     /// on a circle, so that asking for that application from here closes one that holds.
-    fn path_may_close_circle(&self, start: usize) -> bool {
-        self.proving[start..]
+    fn path_may_close_circle(&self, start: ProvingFrameId) -> bool {
+        self.proving
+            .starting_at(start)
             .iter()
             .all(|frame| frame.may_close_circle)
     }
@@ -614,8 +624,11 @@ pub(crate) struct AppliedOutputs {
 struct CandidateInstance {
     head_inputs: Vec<Type>,
     outputs: AppliedOutputs,
-    prerequisites: Vec<PubTypeConstraint>,
+    prerequisites: Prerequisites,
 }
+
+/// The constraints of a candidate, in its fresh variables.
+type Prerequisites = IdVec<ImplConstraintId, PubTypeConstraint>;
 
 impl CandidateInstance {
     fn new(candidate: &TraitImprovementCandidate, ty_inf: &mut UnifiedTypeInference) -> Self {
@@ -630,7 +643,7 @@ impl CandidateInstance {
                     output_tys: output_tys.clone(),
                     output_effs: output_effs.clone(),
                 },
-                prerequisites: Vec::new(),
+                prerequisites: IdVec::new(),
             },
             TraitImprovementCandidate::Blanket {
                 input_tys,
@@ -654,7 +667,7 @@ impl CandidateInstance {
                             .map(|eff| mapper.map_effect_type(eff))
                             .collect(),
                     },
-                    prerequisites: instantiate_types(constraints, &mut mapper),
+                    prerequisites: instantiate_types(constraints, &mut mapper).into(),
                 }
             }
         }
@@ -699,14 +712,14 @@ impl TraitSolver<'_> {
         let contract = self.contract_of(ty_inf, reader, span)?;
         let mut search = ApplyingSearch {
             first_ty_var: ty_inf.next_type_var(),
-            scopes: vec![Scope {
+            scopes: IdVec::from([Scope {
                 first_effect_var,
                 found: FxHashMap::default(),
-            }],
+            }]),
             contract,
             met: ty_inf.applying_protected_roots(input_tys)?,
             chosen: ty_inf.rigid_declared_roots()?,
-            proving: Vec::new(),
+            proving: IdVec::new(),
             options: FxHashMap::default(),
             supposing: Vec::new(),
             looked_for: FxHashSet::default(),
@@ -909,8 +922,8 @@ impl TraitSolver<'_> {
         for (head, query) in instance.head_inputs.iter().zip(input_tys) {
             Self::unify_selected_by_types(ty_inf, *head, *query, input_tys[0], span)?;
         }
-        for (index, provider) in &proof.prerequisites {
-            let prerequisite = &instance.prerequisites[*index];
+        for (id, provider) in &proof.prerequisites {
+            let prerequisite = &instance.prerequisites[*id];
             self.build_provider(ty_inf, building, prerequisite, provider, span)?;
         }
         building.built.insert(key, instance.outputs.clone());
@@ -1083,7 +1096,6 @@ impl TraitSolver<'_> {
         // selecting implementations has it; the answers on the way depend on that path.
         if let Some(start) = search
             .proving
-            .iter()
             .position(|frame| frame.application == application)
         {
             search.rest_on(start);
@@ -1097,8 +1109,7 @@ impl TraitSolver<'_> {
         if depth > TRAIT_SOLVER_RECURSION_LIMIT || search.work > APPLYING_SEARCH_WORK_LIMIT {
             return Ok(Tried::Undecided);
         }
-        let index = search.proving.len();
-        search.proving.push(ProvingFrame {
+        let proven = search.proving.push(ProvingFrame {
             application,
             may_close_circle: self.trait_def(trait_id).allows_recursive_impls(),
             heads: Vec::new(),
@@ -1109,8 +1120,10 @@ impl TraitSolver<'_> {
         );
         let frame = search.proving.pop().expect("the frame of this application");
         // What this answer rested on and met below it, the answer that asked for it did too.
-        for start in frame.heads.into_iter().filter(|&start| start < index) {
-            search.rest_on(start);
+        for start in frame.heads {
+            if start.as_index() < proven.as_index() {
+                search.rest_on(start);
+            }
         }
         if let Some(parent) = search.proving.last_mut() {
             parent.visited.extend(frame.visited);
@@ -1261,8 +1274,8 @@ impl TraitSolver<'_> {
             _ => Tried::NoProvider,
         };
         let frame = search.frame();
-        let index = search.proving.len() - 1;
-        let provisional = frame.heads.iter().any(|&start| start < index);
+        let top = search.proving.len() - 1;
+        let provisional = frame.heads.iter().any(|start| start.as_index() < top);
         if let Some(scope) = scope
             && !provisional
         {
@@ -1316,7 +1329,7 @@ impl TraitSolver<'_> {
 
         // The prerequisites that read what the head alone gives: no other changes that, so
         // they are tried once.
-        let mut by_head = Vec::with_capacity(prerequisites.len());
+        let mut by_head = IdVec::with_capacity(prerequisites.len());
         for (prerequisite, open) in
             prerequisites
                 .iter()
@@ -1341,11 +1354,11 @@ impl TraitSolver<'_> {
             rests_on,
         )?;
         let (mut undecided, mut blocked) = (false, !settled);
-        for (index, attempt) in attempts.iter().enumerate() {
+        for (id, attempt) in attempts.iter_enumerated() {
             match attempt.tried {
                 Tried::Provided(_) => {}
                 // What it read no longer changes: nothing provides it.
-                Tried::NoProvider if settled || by_head[index] => return Ok(Applies::No),
+                Tried::NoProvider if settled || by_head[id] => return Ok(Applies::No),
                 Tried::NoProvider => {}
                 Tried::Undecided => undecided = true,
                 Tried::Blocked => blocked = true,
@@ -1362,8 +1375,7 @@ impl TraitSolver<'_> {
             &search.contract,
             &mut state,
             &prerequisites,
-            attempts.iter().map(Some),
-            |_| true,
+            attempts.iter_enumerated(),
             protected,
             span,
         )?;
@@ -1377,10 +1389,9 @@ impl TraitSolver<'_> {
             return Ok(Applies::No);
         }
         let prerequisites = attempts
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, attempt)| match attempt.tried {
-                Tried::Provided(provider) => Some((index, provider)),
+            .into_iter_enumerated()
+            .filter_map(|(id, attempt)| match attempt.tried {
+                Tried::Provided(provider) => Some((id, provider)),
                 _ => None,
             })
             .collect();
@@ -1949,30 +1960,33 @@ impl TraitSolver<'_> {
         &mut self,
         search: &mut ApplyingSearch,
         ty_inf: &mut UnifiedTypeInference,
-        prerequisites: &[PubTypeConstraint],
-        by_head: &[bool],
+        prerequisites: &Prerequisites,
+        by_head: &IdVec<ImplConstraintId, bool>,
         span: Location,
         depth: usize,
         protected: &[Type],
         rests_on: &mut RestsOn,
-    ) -> Result<(Vec<Attempt>, bool), InternalCompilationError> {
-        let count = prerequisites.len();
+    ) -> Result<(IdVec<ImplConstraintId, Attempt>, bool), InternalCompilationError> {
         // In the first turn, nothing is built, and each is tried with what the head gives.
-        let mut attempts: Vec<Option<Attempt>> = (0..count).map(|_| None).collect();
+        let mut attempts: IdVec<ImplConstraintId, Option<Attempt>> =
+            prerequisites.iter().map(|_| None).collect();
         let mut settled = false;
-        for _ in 0..turns(count) {
+        for _ in 0..turns(prerequisites.len()) {
             let mut tried = Vec::new();
-            for index in 0..count {
-                if by_head[index] && attempts[index].is_some() {
+            for id in prerequisites.ids() {
+                if by_head[id] && attempts[id].is_some() {
                     continue;
                 }
                 let mut state = ty_inf.speculate();
+                let others = attempts
+                    .iter_enumerated()
+                    .filter(|(other, _)| *other != id)
+                    .filter_map(|(other, attempt)| Some((other, attempt.as_ref()?)));
                 let holds = self.build_providers(
                     &search.contract,
                     &mut state,
                     prerequisites,
-                    attempts.iter().map(Option::as_ref),
-                    |other| other != index,
+                    others,
                     protected,
                     span,
                 )?;
@@ -1981,8 +1995,8 @@ impl TraitSolver<'_> {
                 if !holds {
                     continue;
                 }
-                let reads = Self::read_inputs(&mut state, &prerequisites[index])?;
-                if attempts[index]
+                let reads = Self::read_inputs(&mut state, &prerequisites[id])?;
+                if attempts[id]
                     .as_ref()
                     .is_some_and(|attempt| attempt.reads == reads)
                 {
@@ -1990,7 +2004,7 @@ impl TraitSolver<'_> {
                 }
                 let mut attempt_rests_on = RestsOn::new();
                 let (inputs, _) = &reads;
-                let mut prerequisite = prerequisites[index].clone();
+                let mut prerequisite = prerequisites[id].clone();
                 if let PubTypeConstraint::HaveTrait { input_tys, .. } = &mut prerequisite {
                     input_tys.clone_from(inputs);
                 }
@@ -2017,7 +2031,7 @@ impl TraitSolver<'_> {
                 drop(state);
                 rests_on.extend(attempt_rests_on);
                 tried.push((
-                    index,
+                    id,
                     Attempt {
                         reads,
                         tried: found,
@@ -2028,8 +2042,8 @@ impl TraitSolver<'_> {
                 settled = true;
                 break;
             }
-            for (index, attempt) in tried {
-                attempts[index] = Some(attempt);
+            for (id, attempt) in tried {
+                attempts[id] = Some(attempt);
             }
         }
         let attempts = attempts
@@ -2039,34 +2053,25 @@ impl TraitSolver<'_> {
         Ok((attempts, settled))
     }
 
-    /// Build, in the trial `ty_inf`, the proofs that the last attempts of the prerequisites
-    /// that `which` accepts found, in their order: what they give is what the trial knows
-    /// from then on.
+    /// Build, in the trial `ty_inf`, the proofs that `attempts`, the last ones of some of the
+    /// prerequisites, found, in their order: what they give is what the trial knows from then on.
     #[allow(clippy::too_many_arguments)]
     fn build_providers<'a>(
         &self,
         contract: &Contract,
         ty_inf: &mut UnifiedTypeInference,
-        prerequisites: &[PubTypeConstraint],
-        attempts: impl Iterator<Item = Option<&'a Attempt>>,
-        which: impl Fn(usize) -> bool,
+        prerequisites: &Prerequisites,
+        attempts: impl Iterator<Item = (ImplConstraintId, &'a Attempt)>,
         protected: &[Type],
         span: Location,
     ) -> Result<bool, InternalCompilationError> {
         let mut building = Building::new(contract, true);
-        for (index, attempt) in attempts.enumerate() {
-            let Some(Attempt {
-                tried: Tried::Provided(provider),
-                ..
-            }) = attempt
-            else {
+        for (id, attempt) in attempts {
+            let Tried::Provided(provider) = &attempt.tried else {
                 continue;
             };
-            if !which(index) {
-                continue;
-            }
             let built =
-                self.build_provider(ty_inf, &mut building, &prerequisites[index], provider, span);
+                self.build_provider(ty_inf, &mut building, &prerequisites[id], provider, span);
             if InternalCompilationError::attempt(built)?.is_none() {
                 return Ok(false);
             }
@@ -2095,7 +2100,7 @@ impl TraitSolver<'_> {
     /// that a prerequisite is still to give.
     fn open_inputs(
         ty_inf: &mut UnifiedTypeInference,
-        prerequisites: &[PubTypeConstraint],
+        prerequisites: &Prerequisites,
         protected: &[Type],
     ) -> Result<Vec<Vec<Type>>, InternalCompilationError> {
         let left_open = ty_inf

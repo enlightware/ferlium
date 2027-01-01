@@ -419,6 +419,11 @@ impl<I: Id, T> IdVec<I, T> {
         self.data.get_mut(id.as_index())
     }
 
+    /// Removes the last value, and gives it.
+    pub fn pop(&mut self) -> Option<T> {
+        self.data.pop()
+    }
+
     /// Keeps the values before `id`.
     pub fn truncate(&mut self, id: I) {
         self.data.truncate(id.as_index())

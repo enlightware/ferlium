@@ -16,6 +16,7 @@ use crate::{
     module::{
         BlanketImpls, BlanketTraitImplSubKey, BlanketTraitImpls, CandidateSearch, LocalImplId,
         ModuleId, SubscriptId, TraitId, TraitImpl,
+        id::{Id, IdVec},
     },
     std::{
         core_traits_names::VALUE_TRAIT_NAME,
@@ -41,7 +42,7 @@ use crate::{
 };
 
 use super::{
-    TraitSolver,
+    ImplConstraintId, TraitSolver,
     improvement::TraitImprovementMatch,
     probe::{ConstraintAssumptions, TraitOutputQuery},
 };
@@ -162,8 +163,8 @@ pub(super) struct BlanketCandidate<'k> {
 /// A requirement of a matched blanket impl after substitution, which the match has solved.
 #[derive(Debug, Clone)]
 pub(super) struct MatchedRequirement {
-    /// Original source order of the constraint in the blanket impl.
-    pub(super) index: usize,
+    /// The constraint of the blanket impl that it is.
+    pub(super) constraint: ImplConstraintId,
     pub(super) req: DictionaryReq,
 }
 
@@ -202,9 +203,9 @@ pub(super) enum UnresolvedConstraints {
     Unknown,
 }
 
-/// The index, in a match, of a constraint that the answer to another constraint requires: it is
-/// none of the constraints of the head, and its evidence is none of the head's.
-const NO_RUNTIME_REQUIREMENT: usize = usize::MAX;
+/// A constraint to solve in a match, with the constraint of the blanket impl that it is. It is none
+/// if the answer to another constraint requires it: its evidence is then none of the impl's.
+type ConstraintToMatch = (Option<ImplConstraintId>, PubTypeConstraint);
 
 /// Result of matching a blanket impl against a requested trait application.
 pub(super) enum BlanketImplMatch {
@@ -411,11 +412,11 @@ impl<'a> TraitSolver<'a> {
 
     fn normalize_blanket_remaining_constraints(
         ty_inf: &mut UnifiedTypeInference,
-        constraints: impl IntoIterator<Item = (usize, PubTypeConstraint)>,
-    ) -> Result<Vec<(usize, PubTypeConstraint)>, InternalCompilationError> {
+        constraints: impl IntoIterator<Item = ConstraintToMatch>,
+    ) -> Result<Vec<ConstraintToMatch>, InternalCompilationError> {
         constraints
             .into_iter()
-            .map(|(index, constraint)| Ok((index, ty_inf.substitute_in_constraint(&constraint)?)))
+            .map(|(id, constraint)| Ok((id, ty_inf.substitute_in_constraint(&constraint)?)))
             .collect()
     }
 
@@ -610,10 +611,9 @@ impl<'a> TraitSolver<'a> {
         }
 
         // Most candidates fail above, so only now pay for instantiating the constraints.
-        let remaining = instantiate_types(imp_constraints, &mut mapper)
-            .into_iter()
-            .enumerate()
-            .collect::<Vec<_>>();
+        let remaining = IdVec::from(instantiate_types(imp_constraints, &mut mapper))
+            .into_iter_enumerated()
+            .map(|(id, constraint)| (Some(id), constraint));
         let mut remaining = Self::normalize_blanket_remaining_constraints(ty_inf, remaining)?;
         let mut queued_bounds = false;
         // The constraints with unknown inputs as improvement left them: one that is still as
@@ -624,7 +624,8 @@ impl<'a> TraitSolver<'a> {
             let old_remaining = mem::take(&mut remaining);
             let mut still_remaining = Vec::new();
 
-            for (constraint_index, constraint) in old_remaining.iter() {
+            for (constraint_id, constraint) in &old_remaining {
+                let constraint_id = *constraint_id;
                 // Re-substitute the constraint on every pass because earlier
                 // solved constraints may have refined the type variables it uses.
                 let substituted_constraint = ty_inf.substitute_in_constraint(constraint)?;
@@ -656,14 +657,16 @@ impl<'a> TraitSolver<'a> {
                     {
                         // Where a payload is stored holds for any type, and its evidence is
                         // resolved from the instantiated type, statically once it is closed.
-                        runtime_requirements.push(MatchedRequirement {
-                            index: *constraint_index,
-                            req: DictionaryReq::new_variant_payload_indirection(
-                                *variant_ty,
-                                *tag,
-                                *payload_ty,
-                            ),
-                        });
+                        runtime_requirements.extend(constraint_id.map(|constraint| {
+                            MatchedRequirement {
+                                constraint,
+                                req: DictionaryReq::new_variant_payload_indirection(
+                                    *variant_ty,
+                                    *tag,
+                                    *payload_ty,
+                                ),
+                            }
+                        }));
                         continue;
                     }
                     let runtime_requirement = substituted_constraint.structural_requirement_key();
@@ -683,15 +686,14 @@ impl<'a> TraitSolver<'a> {
                         ty_inf
                             .take_obligations_from(queued)
                             .into_iter()
-                            .map(|obligation| (NO_RUNTIME_REQUIREMENT, obligation)),
+                            .map(|obligation| (None, obligation)),
                     );
                     if let Some(unresolved) = unresolved {
-                        still_remaining.push((*constraint_index, unresolved));
-                    } else if let Some(req) = runtime_requirement {
-                        runtime_requirements.push(MatchedRequirement {
-                            index: *constraint_index,
-                            req,
-                        });
+                        still_remaining.push((constraint_id, unresolved));
+                    } else if let Some(constraint) = constraint_id
+                        && let Some(req) = runtime_requirement
+                    {
+                        runtime_requirements.push(MatchedRequirement { constraint, req });
                     }
                     continue;
                 };
@@ -763,7 +765,7 @@ impl<'a> TraitSolver<'a> {
                         }
                         improved.push(ty_inf.substitute_in_constraint(&substituted_constraint)?);
                     }
-                    still_remaining.push((*constraint_index, substituted_constraint));
+                    still_remaining.push((constraint_id, substituted_constraint));
                     continue;
                 }
                 solved_any = true;
@@ -836,15 +838,17 @@ impl<'a> TraitSolver<'a> {
                         return Ok(BlanketImplMatch::No);
                     }
                 }
-                runtime_requirements.push(MatchedRequirement {
-                    index: *constraint_index,
-                    req: DictionaryReq::new_trait_impl(
-                        trait_id,
-                        constraint_inputs,
-                        constraint_outputs,
-                        constraint_output_effs,
-                    ),
-                });
+                if let Some(constraint) = constraint_id {
+                    runtime_requirements.push(MatchedRequirement {
+                        constraint,
+                        req: DictionaryReq::new_trait_impl(
+                            trait_id,
+                            constraint_inputs,
+                            constraint_outputs,
+                            constraint_output_effs,
+                        ),
+                    });
+                }
             }
 
             let still_remaining =
@@ -978,8 +982,7 @@ impl<'a> TraitSolver<'a> {
                 }
             }
         }
-        runtime_requirements.retain(|requirement| requirement.index != NO_RUNTIME_REQUIREMENT);
-        runtime_requirements.sort_by_key(|requirement| requirement.index);
+        runtime_requirements.sort_by_key(|requirement| requirement.constraint.as_index());
         ty_inf.substitute_in_types_in_place(&mut imp_output_tys)?;
         ty_inf.substitute_in_effect_types_in_place(&mut imp_output_effs);
         for ty in instantiation.0.values_mut() {
@@ -1005,7 +1008,7 @@ impl<'a> TraitSolver<'a> {
         let mut source_slots = Vec::new();
         let mut requirements = Vec::new();
         for resolved in resolved_requirements {
-            let source_constraint = &source_constraints[resolved.index];
+            let source_constraint = &source_constraints[resolved.constraint.as_index()];
             let source_requirement = match source_constraint {
                 PubTypeConstraint::HaveTrait {
                     trait_id,
@@ -1255,7 +1258,7 @@ impl<'a> TraitSolver<'a> {
         let erased = requirements
             .iter()
             .map(|requirement| MatchedRequirement {
-                index: requirement.index,
+                constraint: requirement.constraint,
                 req: match &requirement.req {
                     DictionaryReq::TraitImpl {
                         trait_id,
