@@ -77,6 +77,22 @@ impl<C: Extend<TypeVar>> TypeInnerVisitor for TyVarsCollector<'_, C> {
     }
 }
 
+struct EffectPlaceFinder(bool);
+impl TypeInnerVisitor for EffectPlaceFinder {
+    fn visit_eff_ty(&mut self, _eff_ty: &EffType) {
+        self.0 = true;
+    }
+}
+
+/// Whether one of `tys` has a place for an effect, whatever it holds.
+pub(crate) fn have_effect_places(tys: &[Type]) -> bool {
+    let mut finder = OncePerType::new(EffectPlaceFinder(false));
+    for ty in tys {
+        ty.visit(&mut finder);
+    }
+    finder.visitor.0
+}
+
 /// Collect all type variables from a list of types
 pub fn collect_ty_vars(tys: &[impl TypeLike]) -> Vec<TypeVar> {
     let mut vars = Vec::new();

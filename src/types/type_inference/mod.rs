@@ -5,6 +5,7 @@ pub mod constraints;
 pub mod defaulting;
 mod effect_disjunctions;
 pub mod effect_solver;
+pub(crate) mod effect_trials;
 mod evidence_uses;
 pub mod expr;
 mod ground_bounds;

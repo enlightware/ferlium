@@ -79,7 +79,7 @@ impl: what provides the prerequisite is then what provides it whatever that vari
 output may determine the variable. If `A: Mark` gives `Tr<A, B>` for every `B`, with `Out = B`, the
 prerequisite `Tr<A, B |-> Out = int>` makes the impl's `B` an `int`. An impl with a variable that
 nothing determines does not apply. An effect of the impl is the application's if the head names it,
-else the least that its prerequisites give it.
+else the least that its prerequisites give it (see [effects in a trial](#effects-in-a-trial)).
 
 The answer does not depend on the order of prerequisites, of requirements or of items. A search
 that cannot tell is an error only if its answer could still change what is inferred. The evidence
@@ -568,9 +568,9 @@ another can still grow at each round.
 Each inclusion is split per solvable variable into three kinds of constraints over atoms (primitive
 effects and rigid variables): lower bounds, ceilings (several ceilings on a variable all apply), and
 masked inclusions `a ⊆ (M, b)`, by which the contents of `a` outside `M` flow into `b`. All are Horn
-clauses, so the system has a least solution, which the solver maintains incrementally; every growth
-and every ceiling is checked at once, so the result does not depend on the order in which
-constraints arrive.
+clauses, so the system has a least solution, which the solver maintains incrementally. Lower bounds
+flow forward along the inclusions, and ceilings flow back. Every growth and every ceiling is checked
+at once, so the result does not depend on the order in which constraints arrive.
 
 An inclusion into a row with several solvable variables is a disjunction: in `read ⊆ (a, b)`, either
 variable could take `read`, and no solution is the least. The solver defers it and decides each effect
@@ -588,8 +588,22 @@ also treat the current primitive effects as the only ones, whereas a rigid varia
 effects, including ones added later: adding a primitive effect would then reject programs accepted
 before.
 
-While inference runs, a variable reads as its least solution plus itself, or as its row once its
-bounds determine it; only facts are baked into rewritten constraints.
+While inference runs, a row reads as every atom that it surely holds and the variables that can add
+to them: `x` reads as `(read, x)` if `read ⊆ x`, and as `read` if also `x ⊆ read`. Only facts are
+baked into rewritten constraints. Two rows are equal if each is known to be within the other, however
+they are written. Trait applications whose inputs are equal in this sense are one, with one set of
+outputs.
+
+### Effects in a trial
+
+The search for an impl tries candidates in trials, which it rolls back (see
+[output ownership](#output-ownership)). A trial solves only its own effect variables. All others,
+rigid ones included, are given, with what is known of them. An effect is known if one row is its
+least solution whatever the given ones are. Any other is left unknown rather than approximated, as an
+approximation could match evidence for another effect. For example, if `A` is given, `A ⊆ (read, j)`
+makes `j` the part of `A` other than `read`, which no row names: an impl for all effects applies, and
+evidence for `read` does not match. The search cannot tell if the evidence depends on an unknown
+effect, or if too many variables depend on one another, as it tries all cases.
 
 ### Publication
 
@@ -636,8 +650,10 @@ the stored function may require a pure callback. Invariance also rejects some sa
 such as widening a callback already stored in `Box<T>`; a variance analysis of named types could
 relax this.
 
-Order independence of solving is tested, not proved, and has two known exceptions: equalities between
-rows of several variables, and rows with a variable that adds nothing, such as `(read, x)` with
-`x ⊆ read`. They affect precision, and the second also affects whether a generic effect is reported as
-ambiguous. Whether validation can reject a function without declared effect variables is open: a
-counterexample is to be investigated, not answered by weakening validation.
+Order independence of solving is tested, not proved, and has two known exceptions: equalities kept as
+two inclusions, such as those between rows of several variables, and output effects that share a
+variable without being equal, such as `X` and `(read, X)`, which take their bounds one after the
+other. The first affects precision and whether a generic effect is reported as ambiguous, and the
+second can make one order of requirements an error. Whether validation can reject a function without
+declared effect variables is open: a counterexample is to be investigated, not answered by weakening
+validation.

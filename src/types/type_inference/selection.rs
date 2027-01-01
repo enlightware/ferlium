@@ -1211,7 +1211,7 @@ fn contains_collapsed_meet(ty: Type) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::unify::ObservableEffects, *};
     use itertools::Itertools;
 
     use crate::{
@@ -1494,7 +1494,7 @@ mod tests {
                         continue;
                     }
                     inference
-                        .minimize_unobservable_effects(FxHashSet::default())
+                        .minimize_unobservable_effects(&ObservableEffects::default())
                         .unwrap();
                     inference.finalize_effects().unwrap();
                     for x in 0..domain.len() {

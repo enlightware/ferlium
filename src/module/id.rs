@@ -424,8 +424,22 @@ impl<I: Id, T> IdVec<I, T> {
         self.data.truncate(id.as_index())
     }
 
+    /// Removes the values from `id` on, and gives them.
+    pub fn split_off(&mut self, id: I) -> Vec<T> {
+        self.data.split_off(id.as_index())
+    }
+
     pub fn last(&self) -> Option<&T> {
         self.data.last()
+    }
+
+    pub fn last_mut(&mut self) -> Option<&mut T> {
+        self.data.last_mut()
+    }
+
+    /// The values from `id` on.
+    pub fn starting_at(&self, id: I) -> &[T] {
+        &self.data[id.as_index()..]
     }
 
     /// The values, for code that does not tell them by their ids.
@@ -454,6 +468,11 @@ impl<I: Id, T> IdVec<I, T> {
     /// The id of the first value that `predicate` accepts.
     pub fn position(&self, predicate: impl FnMut(&T) -> bool) -> Option<I> {
         self.data.iter().position(predicate).map(I::from_index)
+    }
+
+    /// The id of the last value that `predicate` accepts.
+    pub fn rposition(&self, predicate: impl FnMut(&T) -> bool) -> Option<I> {
+        self.data.iter().rposition(predicate).map(I::from_index)
     }
 
     /// The id that the next value pushed gets.

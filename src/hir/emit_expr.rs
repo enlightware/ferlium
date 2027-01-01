@@ -46,7 +46,7 @@ use crate::{
         type_inference::{
             defaulting::{DefaultingScope, SettlementStage},
             expr::TypeInference,
-            unify::UnifiedTypeInference,
+            unify::{ObservableEffects, UnifiedTypeInference},
         },
         type_like::TypeLike,
         type_mapper::BitmapInstantiationMapper,
@@ -360,13 +360,10 @@ fn emit_expr_unsafe_inner(
 
     // An expression is not generalized over effects it only performs: they and the effects of
     // its body take their least solution.
-    let node_ty = ty_inf.substitute_in_type(expr_arena[node_id].ty)?;
-    let mut polarities = EffectVarPolarities::default();
-    polarities.visit(node_ty, true);
-    let positive_only_effect_vars = polarities.positive_only();
-    let mut observable_effect_vars = node_ty.inner_effect_vars();
-    observable_effect_vars.retain(|var| !positive_only_effect_vars.contains(var));
-    ty_inf.minimize_unobservable_effects(observable_effect_vars)?;
+    ty_inf.minimize_unobservable_effects(&ObservableEffects {
+        values: vec![expr_arena[node_id].ty],
+        ..ObservableEffects::default()
+    })?;
     ty_inf.finalize_effects()?;
 
     // Substitute everything using ty_inf (single pass, includes all defaults).

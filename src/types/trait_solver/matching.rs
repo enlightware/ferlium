@@ -362,52 +362,46 @@ impl<'a> TraitSolver<'a> {
 
     /// Try to discharge a nested blanket-impl trait constraint from assumptions
     /// already in scope for the outer query.
-    fn match_assumption(
+    pub(super) fn match_assumption(
         ty_inf: &mut UnifiedTypeInference,
         trait_id: TraitId,
         input_tys: &[Type],
-        output_tys: Option<&[Type]>,
-        output_effs: Option<&[EffType]>,
+        output_tys: &[Type],
+        output_effs: &[EffType],
         assumptions: ConstraintAssumptions<'_>,
     ) -> Result<bool, InternalCompilationError> {
+        // Only known types match. Most are not known, which is quicker to tell than what they are.
+        let are_known = |tys: &[Type]| tys.iter().all(|ty| ty.is_trait_input_resolved());
+        if !are_known(input_tys) || !are_known(output_tys) {
+            return Ok(false);
+        }
         for assumption in assumptions.iter() {
             let PubTypeConstraint::HaveTrait {
-                trait_id: assumption_trait_id,
-                input_tys: assumption_input_tys,
-                output_tys: assumption_output_tys,
+                trait_id: assumed_trait_id,
+                input_tys: assumed_inputs,
+                output_tys: assumed_outputs,
+                output_effs: assumed_effs,
                 ..
             } = assumption
             else {
                 continue;
             };
-            if *assumption_trait_id != trait_id
-                || assumption_input_tys.len() != input_tys.len()
-                || output_tys
-                    .is_some_and(|output_tys| assumption_output_tys.len() != output_tys.len())
-            {
+            if *assumed_trait_id != trait_id {
                 continue;
             }
-
-            let substituted_assumption = ty_inf.substitute_in_constraint(assumption)?;
-            let Some((_, ass_trait_id, ass_input_tys, ass_output_tys, ass_output_effs, _)) =
-                substituted_assumption.as_have_trait()
-            else {
-                continue;
-            };
-            if !ass_input_tys.iter().all(|ty| ty.is_trait_input_resolved())
-                || !ass_output_tys.iter().all(|ty| ty.is_trait_input_resolved())
-            {
-                continue;
-            }
-            if *ass_trait_id != trait_id
-                || ass_input_tys.len() != input_tys.len()
-                || output_tys.is_some_and(|output_tys| ass_output_tys.len() != output_tys.len())
-            {
-                continue;
-            }
-            if ass_input_tys == input_tys
-                && output_tys.is_none_or(|output_tys| ass_output_tys == output_tys)
-                && output_effs.is_none_or(|output_effs| ass_output_effs == output_effs)
+            let assumed_inputs = ty_inf.substitute_in_types(assumed_inputs)?;
+            let assumed_outputs = ty_inf.substitute_in_types(assumed_outputs)?;
+            if are_known(&assumed_inputs)
+                && are_known(&assumed_outputs)
+                && ty_inf.identify_types(&assumed_inputs)? == ty_inf.identify_types(input_tys)?
+                && ty_inf.identify_types(&assumed_outputs)? == ty_inf.identify_types(output_tys)?
+                && assumed_effs.len() == output_effs.len()
+                && assumed_effs
+                    .iter()
+                    .zip(output_effs)
+                    .all(|(assumed, effect)| {
+                        ty_inf.identify_effect(assumed) == ty_inf.identify_effect(effect)
+                    })
             {
                 return Ok(true);
             }
@@ -734,8 +728,8 @@ impl<'a> TraitSolver<'a> {
                     ty_inf,
                     trait_id,
                     &constraint_inputs,
-                    Some(&constraint_outputs),
-                    Some(&constraint_output_effs),
+                    &constraint_outputs,
+                    &constraint_output_effs,
                     assumptions,
                 )? {
                     continue;

@@ -531,7 +531,7 @@ impl UnifiedTypeInference {
 
 struct SubstituteTypes<'a> {
     ty_inf: &'a mut UnifiedTypeInference,
-    effect_cache: FxHashMap<EffectVar, EffType>,
+    effect_cache: FxHashMap<EffType, EffType>,
 }
 
 impl<'a> SubstituteTypes<'a> {
@@ -540,17 +540,6 @@ impl<'a> SubstituteTypes<'a> {
             ty_inf,
             effect_cache: FxHashMap::default(),
         }
-    }
-}
-
-impl SubstituteTypes<'_> {
-    fn substitute_effect_var(&mut self, var: EffectVar) -> EffType {
-        if let Some(cached) = self.effect_cache.get(&var) {
-            return cached.clone();
-        }
-        let effects = self.ty_inf.effects.substitute_var(var);
-        self.effect_cache.insert(var, effects.clone());
-        effects
     }
 }
 
@@ -573,10 +562,11 @@ impl TypeSubstituer for SubstituteTypes<'_> {
         if !eff_ty.has_variables() {
             return eff_ty.clone();
         }
-        let mut effects = EffType::multiple_primitive(&eff_ty.inner_non_vars());
-        for var in eff_ty.inner_vars() {
-            effects.extend(&self.substitute_effect_var(var));
+        if let Some(cached) = self.effect_cache.get(eff_ty) {
+            return cached.clone();
         }
+        let effects = self.ty_inf.effects.substitute(eff_ty);
+        self.effect_cache.insert(eff_ty.clone(), effects.clone());
         effects
     }
 }
@@ -745,7 +735,7 @@ mod tests {
     }
 
     /// Normalizing writes each effect as the solver knows it, so types that it knows to be equal
-    /// become one type; a variable that is only bounded stays as it is written.
+    /// become one type; a variable that is only bounded stays, with its least atoms.
     #[test]
     fn normalization_writes_equal_effects_as_one() {
         use crate::{
@@ -766,7 +756,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             inference.normalize_type(callable(&a)).unwrap(),
-            callable(&a)
+            callable(&effect(PrimitiveEffect::Read).union(&a))
         );
 
         inference.unify_same_effect(&a, span, &b, span).unwrap();

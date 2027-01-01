@@ -25,6 +25,7 @@ use crate::{
         r#trait::Trait,
         r#type::{FnType, SubscriptType, Type, TypeDisplayEnv, TypeKind},
         type_inference::unify::UnifiedTypeInference,
+        type_scheme::PubTypeConstraint,
     },
 };
 
@@ -674,4 +675,50 @@ fn unmaterialized_output_cache_does_not_reuse_constrained_effects() {
         .kept_selection(trait_id, &[int_type()], None, None)
         .expect("the unconstrained query must keep its selection");
     assert_eq!(kept.output_effs, vec![EffType::empty()]);
+}
+
+#[test]
+fn an_assumption_matches_what_is_known_to_be_the_same_however_it_is_written() {
+    let mut inference = UnifiedTypeInference::new_with_ty_vars(0);
+    let span = Location::new_synthesized();
+    let trait_id = TraitId::new(ModuleId::new(0), LocalTraitId::new(0));
+    let mut reading = || {
+        effect(PrimitiveEffect::Read).union(&EffType::single_variable(inference.fresh_effect_var()))
+    };
+    let (assumed, asked, other) = (reading(), reading(), reading());
+    inference
+        .unify_same_effect(&assumed, span, &asked, span)
+        .unwrap();
+
+    let callable = |row: &EffType| {
+        vec![Type::function_by_val_with_effects(
+            [],
+            Type::unit(),
+            row.clone(),
+        )]
+    };
+    let in_input = |row: &EffType| (callable(row), vec![], vec![]);
+    let in_output = |row: &EffType| (vec![Type::unit()], callable(row), vec![]);
+    let in_effect = |row: &EffType| (vec![Type::unit()], vec![], vec![row.clone()]);
+    let places: [&dyn Fn(&EffType) -> (Vec<Type>, Vec<Type>, Vec<EffType>); 3] =
+        [&in_input, &in_output, &in_effect];
+    for (place, requirement) in places.into_iter().enumerate() {
+        let (inputs, outputs, effects) = requirement(&assumed);
+        let assumption =
+            PubTypeConstraint::new_have_trait(trait_id, inputs, outputs, effects, span);
+        let assumptions = [&assumption];
+        for (row, expected) in [(&assumed, true), (&asked, true), (&other, false)] {
+            let (inputs, outputs, effects) = requirement(row);
+            let matches = TraitSolver::match_assumption(
+                &mut inference,
+                trait_id,
+                &inputs,
+                &outputs,
+                &effects,
+                ConstraintAssumptions::all(&assumptions),
+            )
+            .unwrap();
+            assert_eq!(matches, expected, "place {place}, row {row:?}");
+        }
+    }
 }

@@ -760,3 +760,36 @@ fn a_literal_beside_a_generic_value_defaults_under_a_complete_clause() {
         expected_tuple([bool(true), string("a"), int(3), float(5.0)])
     );
 }
+
+/// `Upper` bounds the unwritten effect of `Src` by `read`, so `(read, E)` is `read`, and the
+/// requirement on `Tag` makes the implementation of `Pick` available, in any order.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_bound_of_an_unwritten_effect_makes_an_implementation_available() {
+    let program = |clause: &str| {
+        format!(
+            "struct W<A, F>(A, F)
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Upper<Self |-> ! O> {{ fn upper(x: Self) -> int ! O; }}
+            trait Tag<Self> {{ fn tag(x: Self) -> int; }}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+            impl<A, ! E> Upper for <Self = A |-> ! O = E> where A: Src<! O = E> {{
+                fn upper(x: A) -> int {{ src(x) }}
+            }}
+            impl<A, ! E> Pick for <Self = A |-> Out = int>
+            where A: Src<! O = E>, W<A, (() -> int ! (read, E))>: Tag {{
+                fn pick(x: A) -> int {{ 1 }}
+            }}
+            fn test<A, R>(x: A) -> int where {clause} {{ 1 }}"
+        )
+    };
+    let upper = "A: Upper<! O = read>";
+    let tag = "W<A, (() -> int ! read)>: Tag";
+    let pick = "A: Pick<Out = R>";
+    for clause in [[upper, tag, pick], [upper, pick, tag], [pick, tag, upper]] {
+        let clause = format!("A: Src, {}", clause.join(", "));
+        expect_generic_fixed_by_impl(&program(&clause), "R", "int");
+    }
+    // Without the bound, no implementation is known to apply.
+    TestSession::new().compile(&program(&format!("A: Src, {tag}, {pick}")));
+}

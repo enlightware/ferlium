@@ -79,7 +79,7 @@ use crate::{
             expr::{AnnotationTypeMapper, TypeInference},
             signature::check_declared_signature,
             substitution::InstSubst,
-            unify::UnifiedTypeInference,
+            unify::{ObservableEffects, UnifiedTypeInference},
         },
         type_like::{TypeLike, instantiate_types_in_place},
         type_mapper::{BitmapInstantiationMapper, EffectErasingMapper, TypeMapper},
@@ -861,14 +861,9 @@ impl CompleteClause {
         requirements: Vec<PubTypeConstraint>,
         ty_inf: &mut UnifiedTypeInference,
     ) -> Result<Vec<PubTypeConstraint>, InternalCompilationError> {
-        let held = ty_inf.substitute_in_constraints(&self.held)?;
         let mut kept = Vec::new();
         for requirement in requirements {
-            let substituted = ty_inf.substitute_in_constraint(&requirement)?;
-            if !held
-                .iter()
-                .any(|held| same_trait_application(held, &substituted))
-            {
+            if !ty_inf.states_same_application(&self.held, &requirement)? {
                 kept.push(requirement);
             }
         }
@@ -3916,7 +3911,7 @@ where
             Some(descr) => descr,
             None => {
                 let descr = output.get_function_by_id_mut(*id).unwrap();
-                descr.definition.ty_scheme.ty.effects = ty_inf.unify_effects(
+                ty_inf.unify_same_effect(
                     &fn_arena[fn_node_id].effects,
                     &descr.definition.ty_scheme.ty.effects,
                     function.span,
@@ -4213,22 +4208,13 @@ where
         // variables, such as that of a callback parameter written without effects, are fixed.
         // An output effect is not observable as such: it is the least solution of what the
         // header writes for it and what the methods perform, unless a requirement determines it.
-        let mut head_effect_vars = FxHashSet::default();
-        for ty in trait_output
-            .input_tys
-            .iter()
-            .chain(&trait_output.output_tys)
-        {
-            head_effect_vars.extend(ty_inf.substitute_in_type(*ty)?.inner_effect_vars());
-        }
+        let mut head = ObservableEffects::default();
+        head.tys.extend(&trait_output.input_tys);
+        head.tys.extend(&trait_output.output_tys);
         if let Some((_, _, written_output_effs, _)) = &explicit_trait_impl {
-            for eff in written_output_effs {
-                ty_inf
-                    .substitute_in_effect_type(eff)
-                    .fill_with_inner_effect_vars(&mut head_effect_vars);
-            }
+            head.effs.extend(written_output_effs.iter().cloned());
         }
-        minimize_body_effects(output, &[], head_effect_vars, ty_inf)?;
+        ty_inf.minimize_unobservable_effects(&head)?;
         ty_inf.finalize_effects()?;
 
         // Body inference may not specialize written generics. An implementation that applies
@@ -5152,11 +5138,14 @@ where
     };
     // The written effect generics of a function that the round leaves out are not
     // judged: they are as its signature has them.
-    let mut observable = FxHashSet::default();
+    let mut observable = ObservableEffects::default();
     if let Some(settlement) = &*settlement {
         for (index, written) in function_written_effects.iter_enumerated() {
             if settlement.is_left_out(index) {
-                observable.extend(written.iter().copied());
+                let written = written.iter().copied();
+                observable
+                    .effs
+                    .extend(written.map(EffType::single_variable));
             }
         }
     }
@@ -6145,20 +6134,22 @@ fn function_defaulting_scope(
 }
 
 /// Reject functions whose published types combine two declared effect variables in one effect.
-/// The effect variables that neither the generalized `signatures`, the given `observable` variables
+/// The effect variables that neither the generalized `signatures`, the given `observable` ones
 /// nor a published constraint can observe take their least solution, so values inside a body keep
 /// the effects they were built with.
 fn minimize_body_effects(
     output: &Module,
     signatures: &[LocalFunctionId],
-    mut observable: FxHashSet<EffectVar>,
+    mut observable: ObservableEffects,
     ty_inf: &mut UnifiedTypeInference,
 ) -> Result<(), InternalCompilationError> {
     for id in signatures {
         let fn_ty = &output.functions[*id].definition.ty_scheme.ty;
-        observable.extend(ty_inf.substitute_in_fn_type(fn_ty)?.inner_effect_vars());
+        observable.tys.extend(fn_ty.args.iter().map(|arg| arg.ty));
+        observable.tys.push(fn_ty.ret);
+        observable.effs.push(fn_ty.effects.clone());
     }
-    ty_inf.minimize_unobservable_effects(observable)
+    ty_inf.minimize_unobservable_effects(&observable)
 }
 
 fn check_declared_effects_not_combined(

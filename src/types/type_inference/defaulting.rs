@@ -914,7 +914,11 @@ impl UnifiedTypeInference {
             // Solving may have made requirements known to hold the same application: they
             // state its outputs together before anything reads them.
             self.normalize_given_outputs(&|id| trait_solver.output_effect_polarities(id))?;
-            let contract_progress = self.improve_contract_by_impls(trait_solver)?;
+            let mut stated = self.contract_requirements();
+            stated.extend(self.remaining_ty_constraints.iter().cloned());
+            let applications = self.distinct_applications(&stated)?;
+            let applied_impls = self.applied_impl_count();
+            self.improve_contract_by_impls(trait_solver)?;
             self.normalize_remaining_constraints()?;
             let constraints = self.remaining_ty_constraints.take();
             let old_remaining_constraints = constraints.iter().collect::<FxHashSet<_>>();
@@ -946,9 +950,10 @@ impl UnifiedTypeInference {
                 .remaining_ty_constraints
                 .iter()
                 .collect::<FxHashSet<_>>();
-            if !contract_progress
+            if self.applied_impl_count() == applied_impls
                 && !bounds_progress
                 && new_remaining_constraints == old_remaining_constraints
+                && !self.have_some_become_one(&applications)?
             {
                 break;
             }

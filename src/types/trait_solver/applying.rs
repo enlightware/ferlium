@@ -58,24 +58,31 @@
 //! that state. A search that reaches the nesting limit, or looks into too many applications,
 //! is a resource limit, never an answer.
 
-use std::{collections::BTreeSet, mem, rc::Rc};
+use std::{collections::BTreeSet, iter, mem, rc::Rc};
 
 use crate::{
     FxHashMap, FxHashSet, Location,
     ast::ImplAstIndex,
     compiler::error::InternalCompilationError,
-    internal_compilation_error,
-    module::{LocalFunctionId, TraitId},
+    define_id_type, internal_compilation_error,
+    module::{
+        LocalFunctionId, TraitId,
+        id::{Id, IdVec},
+    },
     std::core_traits_names::VALUE_TRAIT_NAME,
     types::{
         effect_polarity::EffectPolarity,
         effects::{EffType, EffectVar},
         mutability::MutType,
         r#type::{Type, TypeKind, TypeVar},
-        type_inference::{effect_solver::EffectRelating, unify::UnifiedTypeInference},
+        type_inference::{
+            effect_solver::EffectRelating, effect_trials::TrialInclusion,
+            unify::UnifiedTypeInference,
+        },
         type_like::{TypeLike, instantiate_types},
         type_mapper::{BitmapInstantiationMapper, EffectErasingMapper, TypeMapper},
         type_scheme::PubTypeConstraint,
+        type_visitor::have_effect_places,
     },
 };
 
@@ -85,6 +92,22 @@ use super::{
     TRAIT_SOLVER_RECURSION_LIMIT, TraitSolver, improvement::TraitImprovementCandidate,
     matching::input_head_may_match,
 };
+
+define_id_type!(
+    /// The index of a [`Requirement`] in a [`Contract`].
+    RequirementId
+);
+
+/// A requirement of a contract, as a search takes it, see [`TraitSolver::contract_of`].
+struct Requirement {
+    stated: PubTypeConstraint,
+    /// Whether another one states the output effects of its application differently: no
+    /// prerequisite reads it yet.
+    is_unsettled: bool,
+}
+
+/// The requirements that a search reads, in the order that proofs name them by.
+type Contract = IdVec<RequirementId, Requirement>;
 
 /// Whether a candidate applies to an application: whether it does for every instantiation of
 /// it.
@@ -117,8 +140,8 @@ enum Could {
 enum Options {
     /// Nothing could.
     None,
-    /// Only the requirement of the contract of this index could.
-    Contract(usize),
+    /// Only this requirement of the contract could, or others that differ from it by effects only.
+    Contract(RequirementId),
     /// Only this implementation could.
     Candidate(Rc<TraitImprovementCandidate>),
     /// Several could, or something that the search does not look into.
@@ -134,9 +157,14 @@ struct Supposed {
     depth: usize,
     /// The applications that it is a prerequisite of, outermost first, see
     /// [`ApplyingSearch::supposing`].
-    under: Vec<(Application, Vec<Type>)>,
+    under: Vec<Supposing>,
     /// Whether the one thing that could provide it was found, and followed.
     followed: bool,
+}
+
+/// `tys` without their effects: what selects an implementation.
+fn structures(tys: &[Type]) -> Vec<Type> {
+    instantiate_types(tys, &mut EffectErasingMapper)
 }
 
 /// What a search found to provide an application.
@@ -156,8 +184,9 @@ enum Tried {
 /// What a prerequisite was last tried with, and what that gave.
 struct Attempt {
     /// Its inputs as it read them, in the state that the head and the proofs of the other
-    /// prerequisites gave, effects included; `None` if their effects could not be read.
-    reads: Option<Vec<Type>>,
+    /// prerequisites gave, effects included, and, if one of these effects was not known, what the
+    /// trial stated of effects.
+    reads: (Vec<Type>, Option<Vec<TrialInclusion>>),
     tried: Tried,
 }
 
@@ -176,6 +205,10 @@ pub(crate) enum Applying {
 /// another in many circles, make a search that the nesting limit alone does not end.
 const APPLYING_SEARCH_WORK_LIMIT: usize = 10_000;
 
+/// How many times one search may ask what could provide an application, also where it kept the
+/// answer: more than [`APPLYING_SEARCH_WORK_LIMIT`], as that is quicker than looking into one.
+const APPLYING_SEARCH_ASKED_LIMIT: usize = 100_000;
+
 /// The pending implementations that an answer rests on: once inferred, one of them could change
 /// it.
 type RestsOn = BTreeSet<ImplAstIndex>;
@@ -191,9 +224,17 @@ type Application = (TraitId, Vec<Type>);
 
 /// Names the type variables made from `first` on by the place where they first show in what
 /// it maps, see [`Application`].
+#[derive(Clone)]
 struct NamingByPlace {
     first: TypeVar,
     shown: Vec<TypeVar>,
+}
+
+impl NamingByPlace {
+    /// The structures of `tys`, without their effects.
+    fn structures(&mut self, tys: &[Type]) -> Vec<Type> {
+        structures(&tys.iter().map(|ty| ty.map(self)).collect::<Vec<_>>())
+    }
 }
 
 impl TypeMapper for NamingByPlace {
@@ -236,10 +277,143 @@ struct ProvingFrame {
 /// Where an answer is kept: its application and its nesting depth.
 type KeptAt = (Application, usize);
 
-/// Where what could provide an application is kept: the application, the output types asked
-/// of it, and what the variables that the search met first are in the trial, if it gave them
-/// anything, as the contract then states other applications.
-type OptionsAt = (Application, Vec<Type>, Option<Vec<Type>>);
+/// An application that the search is telling whether something could provide, as the trial had it
+/// when it started to.
+#[derive(Clone)]
+struct Supposing {
+    trait_id: TraitId,
+    input_tys: Vec<Type>,
+    /// The outputs asked of it.
+    output_tys: Vec<Type>,
+}
+
+/// Where what could provide an application is kept, by the structures of its types. Variables of the
+/// trial are named by their place in all of these together.
+#[derive(PartialEq, Eq, Hash)]
+struct OptionsAt {
+    trait_id: TraitId,
+    inputs: Vec<Type>,
+    /// The outputs asked of it.
+    outputs: Vec<Type>,
+    /// What the variables that the search met first are in the trial, as the contract then states
+    /// other applications.
+    met: Vec<Type>,
+    /// Its nesting depth, as the search stops at a limit.
+    depth: usize,
+}
+
+/// What could provide an application, as searches found it on different paths to it, see
+/// [`ApplyingSearch::supposing`]. A path matters only where the search met it again. So an answer
+/// holds on any path of which the search could have met the same.
+#[derive(Default)]
+struct KeptOptions {
+    /// The applications that the searches looked for, by their shapes, see [`ShapeMapper`]. Taking
+    /// those of all searches only tells more paths apart.
+    looked_for: FxHashSet<Application>,
+    /// The answers, by what looking for these could meet again of the path.
+    by_path: FxHashMap<Vec<OnPath>, KeptAnswer>,
+}
+
+struct KeptAnswer {
+    options: Options,
+    /// The pending implementations that it rests on.
+    rests_on: RestsOn,
+    path: Vec<OnPath>,
+}
+
+impl KeptOptions {
+    fn get(&self, path: &[OnPath], open: Type) -> Option<&KeptAnswer> {
+        self.by_path.get(&could_meet(path, &self.looked_for, open))
+    }
+
+    /// Keep `answer`, for which the search looked for `looked_for`.
+    fn insert(&mut self, answer: KeptAnswer, looked_for: FxHashSet<Application>, open: Type) {
+        if !looked_for.is_subset(&self.looked_for) {
+            self.looked_for.extend(looked_for);
+            let answers = mem::take(&mut self.by_path).into_values();
+            let by_path = answers.map(|answer| {
+                let could_meet = could_meet(&answer.path, &self.looked_for, open);
+                (could_meet, answer)
+            });
+            self.by_path = by_path.collect();
+        }
+        let could_meet = could_meet(&answer.path, &self.looked_for, open);
+        self.by_path.insert(could_meet, answer);
+    }
+}
+
+/// An application on the path to another one that is looked for, as far as looking for the latter
+/// can tell.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OnPath {
+    trait_id: TraitId,
+    /// Its structures, with the variables of the trial named after those of the [`OptionsAt`] of the
+    /// other one. Those that the latter does not have cannot show in what it looks for, so
+    /// it does not matter which of them the applications on the path share.
+    inputs: Vec<Type>,
+    outputs: Vec<Type>,
+    /// The shapes of its inputs.
+    shapes: Vec<Type>,
+    /// Whether all applications from it on may be on a circle.
+    may_close: bool,
+}
+
+/// Maps types to their shapes: what is known of them for good, in every state of a search. That is
+/// their structure, with the same variable wherever one may still be given.
+struct ShapeMapper<'a> {
+    /// The variables that the callers choose, and what each is in the trial.
+    chosen: &'a [Type],
+    roots: Vec<Type>,
+    open: Type,
+}
+
+impl TypeMapper for ShapeMapper<'_> {
+    fn map_type(&mut self, ty: Type) -> Type {
+        if !ty.data().is_variable() {
+            return ty;
+        }
+        let chosen = self.roots.iter().position(|root| *root == ty);
+        chosen.map_or(self.open, |index| self.chosen[index])
+    }
+
+    fn map_mut_type(&mut self, mut_ty: MutType) -> MutType {
+        mut_ty
+    }
+
+    fn map_effect_type(&mut self, _eff_ty: &EffType) -> EffType {
+        EffType::empty()
+    }
+}
+
+/// Those of `path` that looking for `looked_for` could meet again, in any state that the trial can
+/// come to from now on, see [`could_shapes_meet`] for `open`.
+fn could_meet(path: &[OnPath], looked_for: &FxHashSet<Application>, open: Type) -> Vec<OnPath> {
+    let could_meet = |on: &&OnPath| {
+        looked_for.iter().any(|(trait_id, shapes)| {
+            let mut pairs = shapes.iter().zip(&on.shapes);
+            *trait_id == on.trait_id && pairs.all(|(a, b)| could_shapes_meet(*a, *b, open))
+        })
+    };
+    path.iter().filter(could_meet).cloned().collect()
+}
+
+/// Whether types of the shapes `a` and `b` could become the same, where `open` stands for any type.
+/// Errs on the side of yes.
+fn could_shapes_meet(a: Type, b: Type, open: Type) -> bool {
+    if a == b || a == open || b == open || a.is_global_recursive() || b.is_global_recursive() {
+        return true;
+    }
+    if a.data().is_variable() || b.data().is_variable() || !input_head_may_match(a, b) {
+        return false;
+    }
+    let inner = |ty: Type| {
+        let mut inner = Vec::new();
+        ty.data().for_each_inner_type(|ty| inner.push(ty));
+        inner
+    };
+    let mut pairs = inner(a).into_iter().zip(inner(b));
+    pairs.all(|(a, b)| could_shapes_meet(a, b, open))
+}
 
 /// A state of the trial that a prerequisite is looked for in, which stays as it is meanwhile.
 struct Scope {
@@ -264,7 +438,7 @@ struct Kept {
 /// [`TraitSolver::build_applied`].
 pub(crate) struct AppliedProof {
     proof: Rc<Proof>,
-    contract: Vec<PubTypeConstraint>,
+    contract: Contract,
 }
 
 /// Why an implementation applies to an application: what provides each of its prerequisites.
@@ -284,7 +458,7 @@ enum Provider {
     /// The representation of its input.
     Representation,
     /// The requirement of the contract of this index, see [`ApplyingSearch::contract`].
-    Contract(usize),
+    Contract(RequirementId),
     /// An implementation that applies to it.
     Implementation(Rc<Proof>),
 }
@@ -292,7 +466,7 @@ enum Provider {
 /// The building of proofs in one state of an inference.
 struct Building<'a> {
     /// The requirements of the contract, see [`ApplyingSearch::contract`].
-    contract: &'a [PubTypeConstraint],
+    contract: &'a Contract,
     /// Whether a search builds them, see [`TraitSolver::build_provider`].
     in_trial: bool,
     /// The outputs of the proofs built so far, by their inputs: a proof that several rest on
@@ -301,7 +475,7 @@ struct Building<'a> {
 }
 
 impl<'a> Building<'a> {
-    fn new(contract: &'a [PubTypeConstraint], in_trial: bool) -> Self {
+    fn new(contract: &'a Contract, in_trial: bool) -> Self {
         Self {
             contract,
             in_trial,
@@ -318,11 +492,7 @@ struct ApplyingSearch {
     /// The states that prerequisites are being looked for in, outermost first, after the one
     /// that the search started in.
     scopes: Vec<Scope>,
-    /// The requirements of the contract, in the order that proofs name them by.
-    contract: Vec<PubTypeConstraint>,
-    /// For each of them, whether another states the output effects of its application
-    /// differently, see [`TraitSolver::contract_of`]: no prerequisite reads it yet.
-    unsettled: Vec<bool>,
+    contract: Contract,
     /// The type variables that existed before the search and that it could meet: those of the
     /// application and of the contract. An implementation applies for every instantiation of
     /// them, so the search never narrows them to tell that one does.
@@ -333,19 +503,18 @@ struct ApplyingSearch {
     chosen: Vec<Type>,
     /// The applications being proven, outermost first.
     proving: Vec<ProvingFrame>,
-    /// What the search found that could provide an application, with the pending
-    /// implementations that it rests on.
-    options: FxHashMap<OptionsAt, (Options, RestsOn)>,
+    /// What the search found that could provide an application.
+    options: FxHashMap<OptionsAt, KeptOptions>,
     /// The applications that the search is telling whether something could provide,
-    /// outermost first, each with its inputs as the trial had them.
-    supposing: Vec<(Application, Vec<Type>)>,
-    /// How many times it met one of them again and took it that something could provide it,
-    /// and how many times that nothing could, see [`TraitSolver::met_again`].
-    circles_supposed: usize,
-    circles_refused: usize,
+    /// outermost first.
+    supposing: Vec<Supposing>,
+    /// The applications that the answer under way looked for, see [`KeptOptions`].
+    looked_for: FxHashSet<Application>,
     /// How many applications the search looked into, each time it did: a search that looks
     /// into more than [`APPLYING_SEARCH_WORK_LIMIT`] does not tell.
     work: usize,
+    /// How many times it asked what could provide one, see [`APPLYING_SEARCH_ASKED_LIMIT`].
+    asked: usize,
 }
 
 impl ApplyingSearch {
@@ -371,13 +540,36 @@ impl ApplyingSearch {
         input_tys: &[Type],
         output_tys: &[Type],
     ) -> (Application, Vec<Type>) {
-        let mut naming = NamingByPlace {
-            first: self.first_ty_var,
-            shown: Vec::new(),
-        };
+        let mut naming = self.naming_by_place();
         let input_tys = input_tys.iter().map(|ty| ty.map(&mut naming)).collect();
         let output_tys = output_tys.iter().map(|ty| ty.map(&mut naming)).collect();
         ((trait_id, input_tys), output_tys)
+    }
+
+    /// What stands for any type in shapes, see [`ShapeMapper`]: no variable that the callers choose.
+    fn open(&self) -> Type {
+        Type::variable(self.first_ty_var)
+    }
+
+    /// The shapes of `tys` as the trial `ty_inf` has them, see [`ShapeMapper`].
+    fn shapes(
+        &self,
+        ty_inf: &mut UnifiedTypeInference,
+        tys: &[Type],
+    ) -> Result<Vec<Type>, InternalCompilationError> {
+        let mut mapper = ShapeMapper {
+            chosen: &self.chosen,
+            roots: ty_inf.substitute_in_types(&self.chosen)?,
+            open: self.open(),
+        };
+        Ok(tys.iter().map(|ty| ty.map(&mut mapper)).collect())
+    }
+
+    fn naming_by_place(&self) -> NamingByPlace {
+        NamingByPlace {
+            first: self.first_ty_var,
+            shown: Vec::new(),
+        }
     }
 
     /// Record that the answer under way asked for the application proven at `start` of the
@@ -504,7 +696,7 @@ impl TraitSolver<'_> {
         span: Location,
     ) -> Result<Applying, InternalCompilationError> {
         let first_effect_var = ty_inf.next_effect_var();
-        let (contract, unsettled) = self.contract_of(ty_inf, reader, span)?;
+        let contract = self.contract_of(ty_inf, reader, span)?;
         let mut search = ApplyingSearch {
             first_ty_var: ty_inf.next_type_var(),
             scopes: vec![Scope {
@@ -512,15 +704,14 @@ impl TraitSolver<'_> {
                 found: FxHashMap::default(),
             }],
             contract,
-            unsettled,
             met: ty_inf.applying_protected_roots(input_tys)?,
             chosen: ty_inf.rigid_declared_roots()?,
             proving: Vec::new(),
             options: FxHashMap::default(),
             supposing: Vec::new(),
-            circles_supposed: 0,
-            circles_refused: 0,
+            looked_for: FxHashSet::default(),
             work: 0,
+            asked: 0,
         };
         let mut rests_on = RestsOn::new();
         let holds = {
@@ -578,8 +769,8 @@ impl TraitSolver<'_> {
         self.build_proof(ty_inf, &mut building, &proven.proof, &input_tys, span)
     }
 
-    /// The requirements of the contract of `reader` as a search takes them, and for each,
-    /// whether it is unsettled. Those of one trait with the same inputs are one, with their
+    /// The requirements of the contract of `reader` as a search takes them. Those of one trait
+    /// with the same inputs are one, see [`UnifiedTypeInference::identify_types`], with their
     /// fixed output effects together as inference combines such bounds: an effect that the
     /// implementation performs fits all of them, one that it receives includes all of them.
     ///
@@ -594,10 +785,13 @@ impl TraitSolver<'_> {
         ty_inf: &mut UnifiedTypeInference,
         reader: Option<LocalFunctionId>,
         span: Location,
-    ) -> Result<(Vec<PubTypeConstraint>, Vec<bool>), InternalCompilationError> {
+    ) -> Result<Contract, InternalCompilationError> {
         let requirements = ty_inf.contract_requirements_of(reader);
-        let mut contract: Vec<PubTypeConstraint> = Vec::new();
-        let mut unsettled: Vec<bool> = Vec::new();
+        let mut contract = Contract::new();
+        let settled = |stated| Requirement {
+            stated,
+            is_unsettled: false,
+        };
         for requirement in ty_inf.substitute_in_constraints(&requirements)? {
             let PubTypeConstraint::HaveTrait {
                 trait_id,
@@ -606,25 +800,35 @@ impl TraitSolver<'_> {
                 ..
             } = &requirement
             else {
-                contract.push(requirement);
-                unsettled.push(false);
+                contract.push(settled(requirement));
                 continue;
             };
-            let same = contract.iter_mut().position(|stated| {
-                matches!(stated, PubTypeConstraint::HaveTrait {
+            let identity = ty_inf.identify_types(input_tys)?;
+            let mut same = None;
+            for (id, Requirement { stated, .. }) in contract.iter_enumerated() {
+                if let PubTypeConstraint::HaveTrait {
                     trait_id: stated_trait,
                     input_tys: stated_inputs,
                     ..
-                } if stated_trait == trait_id && stated_inputs == input_tys)
-            });
+                } = stated
+                    && stated_trait == trait_id
+                    && ty_inf.identify_types(stated_inputs)? == identity
+                {
+                    same = Some(id);
+                    break;
+                }
+            }
             let Some(same) = same else {
-                contract.push(requirement);
-                unsettled.push(false);
+                contract.push(settled(requirement));
                 continue;
             };
-            let PubTypeConstraint::HaveTrait {
-                output_effs: stated_effs,
-                ..
+            let Requirement {
+                stated:
+                    PubTypeConstraint::HaveTrait {
+                        output_effs: stated_effs,
+                        ..
+                    },
+                is_unsettled,
             } = &mut contract[same]
             else {
                 unreachable!("the same application is a trait application")
@@ -632,7 +836,8 @@ impl TraitSolver<'_> {
             let polarities = self.output_effect_polarities(*trait_id);
             for (index, (stated, effect)) in stated_effs.iter_mut().zip(output_effs).enumerate() {
                 if stated.has_variables() || effect.has_variables() {
-                    unsettled[same] |= stated != effect;
+                    *is_unsettled |=
+                        ty_inf.identify_effect(stated) != ty_inf.identify_effect(effect);
                     continue;
                 }
                 let combined = polarities
@@ -644,46 +849,42 @@ impl TraitSolver<'_> {
             }
         }
         // Once solving has nothing left to do, no two requirements become one any more.
-        if !ty_inf.waits_ended() {
-            let chosen = ty_inf.rigid_declared_roots()?;
-            for first in 0..contract.len() {
-                for second in first + 1..contract.len() {
-                    let (
-                        PubTypeConstraint::HaveTrait {
-                            trait_id: first_trait,
-                            input_tys: first_inputs,
-                            output_effs: first_effs,
-                            ..
-                        },
-                        PubTypeConstraint::HaveTrait {
-                            trait_id: second_trait,
-                            input_tys: second_inputs,
-                            output_effs: second_effs,
-                            ..
-                        },
-                    ) = (&contract[first], &contract[second])
-                    else {
-                        continue;
-                    };
-                    let other_bounds = first_effs.iter().zip(second_effs).any(|(first, second)| {
-                        first != second && !first.has_variables() && !second.has_variables()
-                    });
-                    if first_trait != second_trait || !other_bounds {
-                        continue;
-                    }
-                    if ty_inf.could_become_same_inputs(
-                        first_inputs,
-                        second_inputs,
-                        &chosen,
-                        span,
-                    )? {
-                        unsettled[first] = true;
-                        unsettled[second] = true;
-                    }
+        if ty_inf.waits_ended() {
+            return Ok(contract);
+        }
+        let chosen = ty_inf.rigid_declared_roots()?;
+        for first in contract.ids() {
+            for second in contract.ids().skip(first.as_index() + 1) {
+                let (
+                    PubTypeConstraint::HaveTrait {
+                        trait_id: first_trait,
+                        input_tys: first_inputs,
+                        output_effs: first_effs,
+                        ..
+                    },
+                    PubTypeConstraint::HaveTrait {
+                        trait_id: second_trait,
+                        input_tys: second_inputs,
+                        output_effs: second_effs,
+                        ..
+                    },
+                ) = (&contract[first].stated, &contract[second].stated)
+                else {
+                    continue;
+                };
+                let other_bounds = first_effs.iter().zip(second_effs).any(|(first, second)| {
+                    first != second && !first.has_variables() && !second.has_variables()
+                });
+                if first_trait != second_trait || !other_bounds {
+                    continue;
+                }
+                if ty_inf.could_become_same_inputs(first_inputs, second_inputs, &chosen, span)? {
+                    contract[first].is_unsettled = true;
+                    contract[second].is_unsettled = true;
                 }
             }
         }
-        Ok((contract, unsettled))
+        Ok(contract)
     }
 
     /// Build `proof` that an implementation applies to an application of inputs `input_tys`,
@@ -754,7 +955,7 @@ impl TraitSolver<'_> {
                     output_tys,
                     output_effs,
                     ..
-                } = &building.contract[*given]
+                } = &building.contract[*given].stated
                 else {
                     unreachable!("a requirement of the contract that provides is an application")
                 };
@@ -1021,16 +1222,22 @@ impl TraitSolver<'_> {
                 continue;
             }
             let mut could_rest_on = RestsOn::new();
-            match self.could_apply(
+            // Effects do not select an implementation, so this search does not relate them.
+            let mut trial = ty_inf.speculate();
+            let relating = trial.set_effect_relating(EffectRelating::Nothing);
+            let could_apply = self.could_apply(
                 search,
-                &mut ty_inf.speculate(),
+                &mut trial,
                 &candidates[index],
                 input_tys,
                 &[],
                 span,
                 depth,
                 &mut could_rest_on,
-            )? {
+            );
+            trial.set_effect_relating(relating);
+            drop(trial);
+            match could_apply? {
                 Could::No => continue,
                 Could::Undecided => undecided = true,
                 Could::Yes => {
@@ -1104,8 +1311,8 @@ impl TraitSolver<'_> {
             return Ok(Applies::No);
         }
         // The effects of the head are the application's, whatever the prerequisites give them.
-        let head_effects = ty_inf.unread_effect_classes(&head_inputs, &[])?;
-        ty_inf.read_effects_at_least_solution(&head_effects);
+        let head_effects = ty_inf.open_effect_vars_in_trial(&head_inputs)?;
+        ty_inf.fix_effects_in_trial(head_effects);
 
         // The prerequisites that read what the head alone gives: no other changes that, so
         // they are tried once.
@@ -1117,7 +1324,7 @@ impl TraitSolver<'_> {
         {
             let reads_effects = match prerequisite {
                 PubTypeConstraint::HaveTrait { input_tys, .. } => {
-                    !ty_inf.unread_effect_classes(input_tys, &[])?.is_empty()
+                    !ty_inf.open_effect_vars_in_trial(input_tys)?.is_empty()
                 }
                 _ => false,
             };
@@ -1223,18 +1430,20 @@ impl TraitSolver<'_> {
         }
         let mut through = RestsOn::new();
         loop {
-            let (mut follows, mut undecided) = (false, false);
-            // Following a prerequisite adds those of what provides it, which this turn looks
-            // at too.
-            let mut index = 0;
-            while index < supposed.len() {
+            let stated = supposed.iter().map(|supposed| &supposed.prerequisite);
+            if !Self::could_hold_together(search, ty_inf, stated)? {
+                return Ok(Could::No);
+            }
+            // All are looked at in one state before any is followed, so their order does not matter.
+            let mut undecided = false;
+            let mut follows = Vec::new();
+            for (index, prerequisite) in supposed.iter_mut().enumerate() {
                 let Supposed {
                     prerequisite,
                     depth,
                     under,
                     followed,
-                } = &mut supposed[index];
-                index += 1;
+                } = prerequisite;
                 if *followed {
                     continue;
                 }
@@ -1245,24 +1454,26 @@ impl TraitSolver<'_> {
                 mem::swap(&mut search.supposing, under);
                 match options? {
                     Options::None => return Ok(Could::No),
-                    Options::Many => {}
                     Options::Undecided => undecided = true,
-                    only => {
-                        if !Self::follow(search, ty_inf, index - 1, only, span, &mut supposed)? {
-                            return Ok(Could::No);
-                        }
-                        supposed[index - 1].followed = true;
-                        follows = true;
+                    only @ (Options::Contract(_) | Options::Candidate(_)) => {
+                        follows.push((index, only));
                     }
+                    Options::Many => {}
                 }
             }
-            if !follows {
+            if follows.is_empty() {
                 rests_on.extend(through);
                 return Ok(if undecided {
                     Could::Undecided
                 } else {
                     Could::Yes
                 });
+            }
+            for (index, only) in follows {
+                supposed[index].followed = true;
+                if !Self::follow(search, ty_inf, index, only, span, &mut supposed)? {
+                    return Ok(Could::No);
+                }
             }
         }
     }
@@ -1280,7 +1491,7 @@ impl TraitSolver<'_> {
         output_tys: &[Type],
         span: Location,
         depth: usize,
-        under: &[(Application, Vec<Type>)],
+        under: &[Supposing],
         supposed: &mut Vec<Supposed>,
     ) -> Result<bool, InternalCompilationError> {
         let CandidateInstance {
@@ -1313,51 +1524,23 @@ impl TraitSolver<'_> {
         span: Location,
     ) -> Result<bool, InternalCompilationError> {
         Ok(ty_inf.try_unify_same_types(pairs, span)?
-            && Self::contract_could_hold(search, ty_inf, span)?)
+            && Self::could_hold_together(search, ty_inf, iter::empty())?)
     }
 
-    /// Whether the requirements of the contract could hold together as the trial `ty_inf` has
-    /// them, once it gave some of their variables: those that it made the same application
-    /// have the same output types, as an application has one implementation. That makes them
-    /// so in the trial, which may make others the same application in turn. So which of them
-    /// is written first does not matter to what the trial takes from them.
-    fn contract_could_hold(
-        search: &ApplyingSearch,
+    /// Whether the requirements of the contract and `supposed` could hold together as the trial
+    /// `ty_inf` has them: relates their outputs in the trial, see
+    /// [`UnifiedTypeInference::try_relate_output_structures`]. So which of them is written first
+    /// does not matter to what the trial takes from them.
+    fn could_hold_together<'a>(
+        search: &'a ApplyingSearch,
         ty_inf: &mut UnifiedTypeInference,
-        span: Location,
+        supposed: impl Iterator<Item = &'a PubTypeConstraint>,
     ) -> Result<bool, InternalCompilationError> {
-        // Giving types only makes more requirements the same application: when a turn makes
-        // none, the outputs of those that are were all made the same by the turn before.
-        let mut applications = usize::MAX;
-        loop {
-            if ty_inf.substitute_in_types(&search.met)? == search.met {
-                break;
-            }
-            let mut stated: FxHashMap<Application, &[Type]> = FxHashMap::default();
-            let mut same = Vec::new();
-            for requirement in &search.contract {
-                let PubTypeConstraint::HaveTrait {
-                    trait_id,
-                    input_tys,
-                    output_tys,
-                    ..
-                } = requirement
-                else {
-                    continue;
-                };
-                let application = (*trait_id, ty_inf.substitute_in_types(input_tys)?);
-                match stated.get(&application) {
-                    Some(first) => same.extend(first.iter().zip(output_tys)),
-                    None => {
-                        stated.insert(application, output_tys);
-                    }
-                }
-            }
-            if same.is_empty() || stated.len() == applications {
-                break;
-            }
-            applications = stated.len();
-            if !ty_inf.try_unify_same_types(same, span)? {
+        let mut supposed = supposed.peekable();
+        // The requirements alone were related before the search, as they are stated.
+        if supposed.peek().is_some() || ty_inf.substitute_in_types(&search.met)? != search.met {
+            let stated = search.contract.iter().map(|given| &given.stated);
+            if !ty_inf.try_relate_output_structures(stated.chain(supposed))? {
                 return Ok(false);
             }
         }
@@ -1397,7 +1580,7 @@ impl TraitSolver<'_> {
                     input_tys: given_inputs,
                     output_tys: given_outputs,
                     ..
-                } = &search.contract[given]
+                } = &search.contract[given].stated
                 else {
                     unreachable!("a requirement of the contract that provides is an application")
                 };
@@ -1408,9 +1591,12 @@ impl TraitSolver<'_> {
                 Self::could_be_same(search, ty_inf, same, span)
             }
             Options::Candidate(candidate) => {
-                let (application, _) = search.known_as(trait_id, &input_tys, &[]);
                 let mut under = under.clone();
-                under.push((application, input_tys.clone()));
+                under.push(Supposing {
+                    trait_id,
+                    input_tys: input_tys.clone(),
+                    output_tys: output_tys.clone(),
+                });
                 let depth = *depth;
                 Self::suppose(
                     search,
@@ -1464,31 +1650,48 @@ impl TraitSolver<'_> {
         if depth > TRAIT_SOLVER_RECURSION_LIMIT {
             return Ok(Options::Undecided);
         }
-        // The requirement of the contract with the same inputs provides it, whatever else
-        // could: an implementation that applies too gives the same outputs.
-        if let Some(given) = Self::contract_provider(search, ty_inf, trait_id, &input_tys)? {
-            return Ok(Options::Contract(given));
+        // A requirement of the contract provides it, whatever else could. Nothing more follows from
+        // that: their outputs are related already, see [`Self::could_hold_together`].
+        if Self::is_given(search, ty_inf, trait_id, &input_tys)? {
+            return Ok(Options::Many);
+        }
+        search.asked += 1;
+        if search.asked > APPLYING_SEARCH_ASKED_LIMIT {
+            return Ok(Options::Undecided);
+        }
+        let shapes = search.shapes(ty_inf, &input_tys)?;
+        search.looked_for.insert((trait_id, shapes));
+        if let Some(options) = self.met_again(search, ty_inf, trait_id, &input_tys, &output_tys)? {
+            return Ok(options);
         }
         let met = ty_inf.substitute_in_types(&search.met)?;
-        let (application, known_outputs) = search.known_as(trait_id, &input_tys, &output_tys);
-        let key = (
-            application.clone(),
-            known_outputs,
-            (met != search.met).then_some(met),
-        );
-        if let Some((options, through)) = search.options.get(&key) {
-            rests_on.extend(through.iter().copied());
-            return Ok(options.clone());
-        }
-        if let Some(options) = self.met_again(search, ty_inf, &application, &input_tys)? {
-            return Ok(options);
+        let mut naming = search.naming_by_place();
+        let key = OptionsAt {
+            trait_id,
+            met: naming.structures(&met),
+            inputs: naming.structures(&input_tys),
+            outputs: naming.structures(&output_tys),
+            depth,
+        };
+        let path = self.path(search, ty_inf, &naming)?;
+        let open = search.open();
+        if let Some(kept) = search.options.get(&key)
+            && let Some(answer) = kept.get(&path, open)
+        {
+            rests_on.extend(answer.rests_on.iter().copied());
+            search.looked_for.extend(kept.looked_for.iter().cloned());
+            return Ok(answer.options.clone());
         }
         search.work += 1;
         if search.work > APPLYING_SEARCH_WORK_LIMIT {
             return Ok(Options::Undecided);
         }
-        let circles = (search.circles_supposed, search.circles_refused);
-        search.supposing.push((application, input_tys.clone()));
+        search.supposing.push(Supposing {
+            trait_id,
+            input_tys: input_tys.clone(),
+            output_tys: output_tys.clone(),
+        });
+        let looked_for_before = mem::take(&mut search.looked_for);
         let mut through = RestsOn::new();
         let options = self.options_now(
             search,
@@ -1501,57 +1704,180 @@ impl TraitSolver<'_> {
             &mut through,
         );
         search.supposing.pop();
+        let looked_for = mem::replace(&mut search.looked_for, looked_for_before);
+        search.looked_for.extend(looked_for.iter().cloned());
         let options = options?;
-        // What rested on an application being looked for holds on that path only: that
-        // something could provide, where a circle was taken to hold, and anything, where one
-        // was not.
-        let supposed = search.circles_supposed != circles.0;
-        let refused = search.circles_refused != circles.1;
-        if !refused && (matches!(options, Options::None) || !supposed) {
-            search
-                .options
-                .insert(key, (options.clone(), through.clone()));
-        }
+        let answer = KeptAnswer {
+            options: options.clone(),
+            rests_on: through.clone(),
+            path,
+        };
+        let kept = search.options.entry(key).or_default();
+        kept.insert(answer, looked_for, open);
         rests_on.extend(through);
         Ok(options)
     }
 
-    /// What could provide `application`, of inputs `input_tys` in the trial `ty_inf`, if the
-    /// search is already telling that of it, see [`ApplyingSearch::supposing`]. Where it is
-    /// the same application, that is a circle of prerequisites, which holds as selecting
-    /// implementations has it: if each application on it may be on one, something could
-    /// provide it, and otherwise nothing does on this path. Where it is another instance of
-    /// it, by the variables still to be given, something could, as far as that goes.
+    /// The applications that the search is telling whether something could provide, as the path to
+    /// one whose variables `naming` names. Sorted, as nothing else of their order matters.
+    fn path(
+        &self,
+        search: &ApplyingSearch,
+        ty_inf: &mut UnifiedTypeInference,
+        naming: &NamingByPlace,
+    ) -> Result<Vec<OnPath>, InternalCompilationError> {
+        let mut path = Vec::new();
+        // Innermost first, as a circle has all from where it starts.
+        let mut may_close = true;
+        for supposing in search.supposing.iter().rev() {
+            may_close &= self.trait_def(supposing.trait_id).allows_recursive_impls();
+            let input_tys = ty_inf.substitute_in_types(&supposing.input_tys)?;
+            let output_tys = ty_inf.substitute_in_types(&supposing.output_tys)?;
+            let mut naming = naming.clone();
+            path.push(OnPath {
+                trait_id: supposing.trait_id,
+                inputs: naming.structures(&input_tys),
+                outputs: naming.structures(&output_tys),
+                shapes: search.shapes(ty_inf, &input_tys)?,
+                may_close,
+            });
+        }
+        path.sort_by(|a, b| {
+            let index = |on: &OnPath| (on.trait_id.module.as_index(), on.trait_id.index.as_index());
+            (index(a), &a.inputs, &a.outputs).cmp(&(index(b), &b.inputs, &b.outputs))
+        });
+        Ok(path)
+    }
+
+    /// What could provide the application of `trait_id` to `input_tys`, with the outputs `output_tys`
+    /// asked of it, if the search is already telling that of it, see
+    /// [`ApplyingSearch::supposing`].
+    ///
+    /// Where it is the same application, that is a circle of prerequisites, which holds as
+    /// selecting implementations has it: if each application on it may be on one, something
+    /// could provide it. Otherwise nothing does on this path, and refusing it loses nothing: what
+    /// proves the application within its own proof proves it without the circle too. Inputs
+    /// with a place for an effect can be those of another application, though, which shows in
+    /// its outputs: so it is the same one only if they are the same too.
+    ///
+    /// Where it is another instance of it, by the variables still to be given, something could,
+    /// as far as that goes.
+    ///
+    /// All are compared as the trial has them now, without their effects: as these do not select
+    /// an implementation, the same ones would be looked at again, whatever the effects are.
     fn met_again(
         &self,
-        search: &mut ApplyingSearch,
+        search: &ApplyingSearch,
         ty_inf: &mut UnifiedTypeInference,
-        application: &Application,
+        trait_id: TraitId,
         input_tys: &[Type],
+        output_tys: &[Type],
     ) -> Result<Option<Options>, InternalCompilationError> {
-        let mut instance = false;
-        for start in 0..search.supposing.len() {
-            let (supposed, supposed_inputs) = &search.supposing[start];
-            if supposed != application {
+        // Variables of the trial that the contract has are the same for both.
+        let met = ty_inf.substitute_in_types(&search.met)?;
+        let by_place = |tys: &[Type]| {
+            let mut naming = search.naming_by_place();
+            naming.structures(&met);
+            naming.structures(tys)
+        };
+        let asked = by_place(input_tys);
+        let mut met_again = false;
+        for (start, supposing) in search.supposing.iter().enumerate() {
+            if supposing.trait_id != trait_id {
                 continue;
             }
-            instance = true;
-            if !ty_inf.knows_same_types(supposed_inputs, input_tys)? {
+            let inputs = ty_inf.substitute_in_types(&supposing.input_tys)?;
+            if by_place(&inputs) != asked {
                 continue;
+            }
+            met_again = true;
+            if structures(&inputs) != structures(input_tys) {
+                continue;
+            }
+            // Without one, equal inputs have equal outputs wherever all applications hold together.
+            if have_effect_places(input_tys) {
+                let outputs = ty_inf.substitute_in_types(&supposing.output_tys)?;
+                if structures(&outputs) != structures(output_tys) {
+                    continue;
+                }
             }
             let may_close = search.supposing[start..]
                 .iter()
-                .all(|((trait_id, _), _)| self.trait_def(*trait_id).allows_recursive_impls());
+                .all(|on| self.trait_def(on.trait_id).allows_recursive_impls());
             if !may_close {
-                search.circles_refused += 1;
                 return Ok(Some(Options::None));
             }
-            break;
         }
-        if instance {
-            search.circles_supposed += 1;
+        Ok(met_again.then_some(Options::Many))
+    }
+
+    /// Whether a requirement of the contract is the application of `trait_id` to `input_tys`, as far
+    /// as structures tell: if they have a place for an effect, it can be another one.
+    fn is_given(
+        search: &ApplyingSearch,
+        ty_inf: &mut UnifiedTypeInference,
+        trait_id: TraitId,
+        input_tys: &[Type],
+    ) -> Result<bool, InternalCompilationError> {
+        if have_effect_places(input_tys) {
+            return Ok(false);
         }
-        Ok(instance.then_some(Options::Many))
+        for Requirement { stated, .. } in &search.contract {
+            if let PubTypeConstraint::HaveTrait {
+                trait_id: given_trait,
+                input_tys: given_inputs,
+                ..
+            } = stated
+                && *given_trait == trait_id
+                && ty_inf.substitute_in_types(given_inputs)? == input_tys
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The requirements of the contract that could be the application of `trait_id` to
+    /// `input_tys` with outputs `output_tys`, one of each structure.
+    fn requirements_for(
+        search: &ApplyingSearch,
+        ty_inf: &mut UnifiedTypeInference,
+        trait_id: TraitId,
+        input_tys: &[Type],
+        output_tys: &[Type],
+        span: Location,
+    ) -> Result<Vec<RequirementId>, InternalCompilationError> {
+        let mut of_trait = Vec::new();
+        for (id, Requirement { stated, .. }) in search.contract.iter_enumerated() {
+            let PubTypeConstraint::HaveTrait {
+                trait_id: given_trait,
+                input_tys: given_inputs,
+                output_tys: given_outputs,
+                ..
+            } = stated
+            else {
+                continue;
+            };
+            if *given_trait == trait_id {
+                let inputs = structures(&ty_inf.substitute_in_types(given_inputs)?);
+                let outputs = structures(&ty_inf.substitute_in_types(given_outputs)?);
+                let stated = (inputs, outputs);
+                if of_trait.iter().all(|(_, other)| *other != stated) {
+                    of_trait.push((id, stated));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for (id, (inputs, outputs)) in of_trait {
+            let same = inputs
+                .iter()
+                .zip(input_tys)
+                .chain(outputs.iter().zip(output_tys));
+            if Self::could_be_same(search, &mut ty_inf.speculate(), same, span)? {
+                found.push(id);
+            }
+        }
+        Ok(found)
     }
 
     /// As [`Self::options`], for an application that is not being looked for and that no
@@ -1568,28 +1894,8 @@ impl TraitSolver<'_> {
         depth: usize,
         rests_on: &mut RestsOn,
     ) -> Result<Options, InternalCompilationError> {
-        let mut found = Vec::new();
-        for (index, constraint) in search.contract.iter().enumerate() {
-            let PubTypeConstraint::HaveTrait {
-                trait_id: given_trait,
-                input_tys: given_inputs,
-                output_tys: given_outputs,
-                ..
-            } = constraint
-            else {
-                continue;
-            };
-            if *given_trait != trait_id {
-                continue;
-            }
-            let same = given_inputs
-                .iter()
-                .zip(input_tys)
-                .chain(given_outputs.iter().zip(output_tys));
-            if Self::could_be_same(search, &mut ty_inf.speculate(), same, span)? {
-                found.push(Options::Contract(index));
-            }
-        }
+        let given = Self::requirements_for(search, ty_inf, trait_id, input_tys, output_tys, span)?;
+        let mut found = given.into_iter().map(Options::Contract).collect::<Vec<_>>();
         let mut candidates = self.applying_candidates(trait_id, input_tys, false);
         candidates.extend(self.applying_candidates(trait_id, input_tys, true));
         // A variable that may still be given could be a type that any of them serves.
@@ -1683,27 +1989,31 @@ impl TraitSolver<'_> {
                     continue;
                 }
                 let mut attempt_rests_on = RestsOn::new();
-                let found = match &reads {
-                    Some(_) => {
-                        // The state stays as it is while the prerequisite is looked for.
-                        search.scopes.push(Scope {
-                            first_effect_var: state.next_effect_var(),
-                            found: FxHashMap::default(),
-                        });
-                        let found = self.find_provider(
-                            search,
-                            &mut state,
-                            &prerequisites[index],
-                            span,
-                            depth,
-                            protected,
-                            &mut attempt_rests_on,
-                        );
-                        search.scopes.pop();
-                        found?
-                    }
-                    None => Tried::Blocked,
-                };
+                let (inputs, _) = &reads;
+                let mut prerequisite = prerequisites[index].clone();
+                if let PubTypeConstraint::HaveTrait { input_tys, .. } = &mut prerequisite {
+                    input_tys.clone_from(inputs);
+                }
+                // The state stays as it is while the prerequisite is looked for: all its variables
+                // are given there. So what is found holds whatever an effect that is not known is.
+                let first = state.next_effect_var();
+                search.scopes.push(Scope {
+                    first_effect_var: first,
+                    found: FxHashMap::default(),
+                });
+                let relating = state.set_effect_relating(EffectRelating::Trial { first });
+                let found = self.find_provider(
+                    search,
+                    &mut state,
+                    &prerequisite,
+                    span,
+                    depth,
+                    protected,
+                    &mut attempt_rests_on,
+                );
+                state.set_effect_relating(relating);
+                search.scopes.pop();
+                let found = found?;
                 drop(state);
                 rests_on.extend(attempt_rests_on);
                 tried.push((
@@ -1735,7 +2045,7 @@ impl TraitSolver<'_> {
     #[allow(clippy::too_many_arguments)]
     fn build_providers<'a>(
         &self,
-        contract: &[PubTypeConstraint],
+        contract: &Contract,
         ty_inf: &mut UnifiedTypeInference,
         prerequisites: &[PubTypeConstraint],
         attempts: impl Iterator<Item = Option<&'a Attempt>>,
@@ -1764,26 +2074,20 @@ impl TraitSolver<'_> {
         ty_inf.roots_still_distinct_variables(protected)
     }
 
-    /// The inputs of `prerequisite` as it reads them in the trial `ty_inf`: its types as they
-    /// are given, and the effects that they hold at their least solution, which they keep in
-    /// that trial: what the prerequisite gives them there is checked against it, as for an
-    /// effect generic. `None` if an inclusion that is still a disjunction could give them
-    /// more.
+    /// The input types of `prerequisite` as the trial `ty_inf` reads them. An effect that it does not
+    /// know stays as it is stated, and comes with what the trial states of effects.
     fn read_inputs(
         ty_inf: &mut UnifiedTypeInference,
         prerequisite: &PubTypeConstraint,
-    ) -> Result<Option<Vec<Type>>, InternalCompilationError> {
+    ) -> Result<(Vec<Type>, Option<Vec<TrialInclusion>>), InternalCompilationError> {
         let PubTypeConstraint::HaveTrait { input_tys, .. } = prerequisite else {
-            return Ok(Some(Vec::new()));
+            return Ok((Vec::new(), None));
         };
-        let effects = ty_inf.unread_effect_classes(input_tys, &[])?;
-        if !effects.is_empty() {
-            let Some(upstream) = ty_inf.effects_upstream_if_settled(&effects) else {
-                return Ok(None);
-            };
-            ty_inf.read_effects_at_least_solution(&upstream);
-        }
-        Ok(Some(ty_inf.normalize_types(input_tys)?))
+        let (inputs, is_known) = ty_inf.read_types_in_trial(input_tys)?;
+        Ok((
+            inputs,
+            (!is_known).then(|| ty_inf.effects_stated_in_trial()),
+        ))
     }
 
     /// For each of `prerequisites`, its open inputs: the variables of its input types but those
@@ -1856,14 +2160,16 @@ impl TraitSolver<'_> {
         if let Ok(Some(_)) = self.repr_of_head_for(trait_id, &input_tys, span) {
             return Ok(Tried::Provided(Provider::Representation));
         }
-        if let Some(given) = Self::contract_provider(search, ty_inf, trait_id, &input_tys)? {
-            return Ok(if search.unsettled[given] {
+        let (given, could_be_given) =
+            Self::contract_provider(search, ty_inf, trait_id, &input_tys, span)?;
+        if let Some(given) = given {
+            return Ok(if search.contract[given].is_unsettled {
                 Tried::Blocked
             } else {
                 Tried::Provided(Provider::Contract(given))
             });
         }
-        self.applying_impl_outputs_at(
+        let found = self.applying_impl_outputs_at(
             search,
             ty_inf,
             trait_id,
@@ -1872,32 +2178,44 @@ impl TraitSolver<'_> {
             depth + 1,
             protected,
             rests_on,
-        )
+        )?;
+        Ok(match found {
+            Tried::NoProvider if could_be_given => Tried::Blocked,
+            found => found,
+        })
     }
 
     /// The requirement of the contract that provides the application of `trait_id` to
-    /// `input_tys` in a trial, by its index, as evidence is taken from the contract: the one
-    /// with the same inputs, effects included.
+    /// `input_tys` in a trial, as evidence is taken from the contract: the one
+    /// with the same inputs, effects included. If there is none, whether one could be, as the
+    /// trial does not know an effect.
     fn contract_provider(
         search: &ApplyingSearch,
         ty_inf: &mut UnifiedTypeInference,
         trait_id: TraitId,
         input_tys: &[Type],
-    ) -> Result<Option<usize>, InternalCompilationError> {
-        for (index, constraint) in search.contract.iter().enumerate() {
+        span: Location,
+    ) -> Result<(Option<RequirementId>, bool), InternalCompilationError> {
+        let mut could_be_given = false;
+        for (id, Requirement { stated, .. }) in search.contract.iter_enumerated() {
             let PubTypeConstraint::HaveTrait {
                 trait_id: given_trait,
                 input_tys: given_inputs,
                 ..
-            } = constraint
+            } = stated
             else {
                 continue;
             };
-            if *given_trait == trait_id && ty_inf.knows_same_types(given_inputs, input_tys)? {
-                return Ok(Some(index));
+            if *given_trait != trait_id {
+                continue;
+            }
+            match ty_inf.are_same_types_in_trial(given_inputs, input_tys, span)? {
+                Some(true) => return Ok((Some(id), false)),
+                Some(false) => {}
+                None => could_be_given = true,
             }
         }
-        Ok(None)
+        Ok((None, could_be_given))
     }
 
     /// Make `current` and `expected` the same type, effects included, for an implementation

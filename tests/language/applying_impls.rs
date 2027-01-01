@@ -11,6 +11,7 @@ use test_log::test;
 use ferlium::{
     FxHashSet,
     compiler::error::{CompilationErrorImpl, InvalidGenericParamsKind},
+    types::effects::{PrimitiveEffect, effect, no_effects},
 };
 use indoc::{formatdoc, indoc};
 use itertools::Itertools;
@@ -2977,4 +2978,1150 @@ fn none_applying_for_a_function_of_a_group_decides_for_all() {
         }
         assert_eq!(signatures.len(), 1, "{signatures:?}");
     }
+}
+
+/// A prerequisite whose effect is not known holds if it does whatever that effect is. `E` is what
+/// `Src` performs beyond `read`, which no effect says, and `Tag` holds for all.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_prerequisite_may_hold_whatever_an_effect_is() {
+    for requirements in ["A: Src", "A: Src, A: Pick<Out = int>"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Tag<Self> {{}}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+
+            impl<A, F> Tag for W<A, F> {{}}
+            impl<A, ! E> Pick for <Self = A |-> Out = int>
+            where A: Src<! O = (read, E)>, W<A, (() -> int ! E)>: Tag {{
+                fn pick(x: A) -> int {{ 1 }}
+            }}
+            impl Src for <Self = int |-> ! O = ()> {{ fn src(x: int) -> int {{ x }} }}
+
+            fn test<A>(x: A) -> int where {requirements} {{ pick(x) }}
+            test(42)
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(1), "{src}");
+    }
+}
+
+/// What `Src` performs beyond `read` has no name, but it is not `read`: what is given for `read` does
+/// not provide the prerequisite, so the implementation does not apply, and `Pick` is the caller's.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn evidence_that_no_value_of_an_effect_matches_is_not_waited_for() {
+    for effect in ["E", "(E, write)"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Tag<Self> {{}}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+
+            impl<A, ! E> Pick for <Self = A |-> Out = int>
+            where A: Src<! O = (read, E)>, W<A, (() -> int ! {effect})>: Tag {{
+                fn pick(x: A) -> int {{ 1 }}
+            }}
+            impl<F> Tag for W<int, F> {{}}
+            impl Src for <Self = int |-> ! O = ()> {{ fn src(x: int) -> int {{ x }} }}
+
+            fn test<A>(x: A) -> int
+            where A: Src, W<A, (() -> int ! read)>: Tag, A: Pick<Out = int> {{ pick(x) }}
+            test(42)
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(1), "{src}");
+    }
+}
+
+/// An effect that a signature declares may be any. What `Src` performs beyond `read` is then not `G`,
+/// so what is given for `G` does not make the implementation apply, and `R` stays the caller's.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_declared_effect_is_not_taken_for_a_part_of_it() {
+    let src = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Src<Self |-> ! O> { fn src(x: Self) -> int ! O; }
+        trait Tag<Self> {}
+        trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }
+
+        impl<A, ! E> Pick for <Self = A |-> Out = int>
+        where A: Src<! O = (read, E)>, W<A, (() -> int ! E)>: Tag {
+            fn pick(x: A) -> int { 1 }
+        }
+
+        fn test<A, R, ! G>(x: A) -> R
+        where A: Src<! O = G>, W<A, (() -> int ! G)>: Tag, A: Pick<Out = R> { pick(x) }
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(0));
+}
+
+/// A requirement on a declared effect that an implementation does not meet for all its values is
+/// the caller's to meet, whatever the order of the requirements.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_that_a_declared_effect_is_pure_is_the_callers() {
+    for requirements in [
+        "A: Src<! O = G>, A: Pick<! O = ()>",
+        "A: Pick<! O = ()>, A: Src<! O = G>",
+    ] {
+        let src = formatdoc! { r#"
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Pick<Self |-> ! O> {{ fn pick(x: Self) -> int ! O; }}
+
+            impl<A, ! E> Pick for <Self = A |-> ! O = E> where A: Src<! O = E> {{
+                fn pick(x: A) -> int {{ src(x) }}
+            }}
+            impl Src for <Self = int |-> ! O = ()> {{ fn src(x: int) -> int {{ x }} }}
+
+            fn f<A, ! G>(x: A) -> int where {requirements} {{ 1 }}
+            f(42)
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(1), "{src}");
+        let reading = src.replace("<Self = int |-> ! O = ()>", "<Self = int |-> ! O = read>");
+        TestSession::new().fail_compilation(&reading);
+    }
+}
+
+/// `(read, X)` and `(read, Y)` are the same effect, but `X` and `Y` need not be. What is given for `Y`
+/// does not make the implementation apply, and `R` stays the caller's.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_that_are_equal_beside_another_are_not_taken_as_equal() {
+    let src = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Same<Self |-> Out> { fn same(x: Self) -> Out; }
+        trait Src<Self |-> ! O> { fn src(x: Self) -> int ! O; }
+        trait Tag<Self> {}
+        trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }
+        trait PG<Self |-> ! X> where Self: Src<! O = X>, Self: Same<Out = (() -> int ! (read,X))> { fn pg(x: Self) -> int ! X; }
+        trait PH<Self |-> ! Y> where W<Self, (() -> int ! Y)>: Tag, Self: Same<Out = (() -> int ! (read,Y))> { fn ph(x: Self) -> int ! Y; }
+        impl<A, ! E> Pick for <Self = A |-> Out = int>
+        where A: Src<! O = E>, W<A, (() -> int ! E)>: Tag { fn pick(x: A) -> int { 1 } }
+        fn test<A, R>(x: A) -> int where A: PG, A: PH, A: Pick<Out = R> { 1 }
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(0));
+}
+
+/// While requirements are still being followed, an effect that is empty so far may get `read` from the
+/// next one. Both implementations may then apply, whatever the order of the requirements.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_effect_that_may_still_grow_does_not_rule_out_an_implementation() {
+    let [tag, source] = [
+        "W<[S], (() -> int ! E)>: Tg<Out = B>",
+        "[S]: Source<Out = (B, C, (() -> int ! E))>",
+    ];
+    for requirements in [format!("{tag}, {source}"), format!("{source}, {tag}")] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Big<Self> {{}}
+            trait Mark<Self> {{}}
+            impl Mark for int {{}}
+            trait Source<Self |-> Out> {{ fn src(x: Self) -> Out; }}
+            trait Tg<Self |-> Out> {{ fn tg(x: Self) -> Out; }}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{ fn pick(x: [S]) -> bool {{ true }} }}
+            impl<S, B, C, ! E> Pick for <Self = [S] |-> Out = float>
+            where [S]: Big, C: Mark, {requirements}
+            {{ fn pick(x: [S]) -> float {{ 1.0 }} }}
+            fn test<A, R, U, V>(x: [A], u: U, v: V) -> int where [A]: Small, [A]: Big, [A]: Source<Out = (V, _, (() -> int ! read))>,
+            W<[A], (() -> int ! ())>: Tg<Out = U>, W<[A], (() -> int ! read)>: Tg<Out = V>, [A]: Pick<Out = R> {{ 1 }}
+            0
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(0), "{src}");
+    }
+}
+
+/// `X` and `Y` are the same beside `read` through `M`, which no requirement of the implementation
+/// names. It applies, so `R` is not the caller's to choose.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_are_known_as_equal_through_others() {
+    let src = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Same<Self |-> Out> { fn same(x: Self) -> Out; }
+        trait Link<Self |-> Out> { fn link(x: Self) -> Out; }
+        trait Src<Self |-> ! O> { fn src(x: Self) -> int ! O; }
+        trait Tag<Self> {}
+        trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }
+        trait PG<Self |-> ! X> where Self: Src<! O = X>, Self: Same<Out = (() -> int ! (read,X))> { fn pg(x: Self) -> int ! X; }
+        trait PM<Self |-> ! M> where Self: Same<Out = (() -> int ! (read,M))>, Self: Link<Out = (() -> int ! (read,M))> { fn pm(x: Self) -> int ! M; }
+        trait PH<Self |-> ! Y> where W<Self, (() -> int ! (read,Y))>: Tag, Self: Link<Out = (() -> int ! (read,Y))> { fn ph(x: Self) -> int ! Y; }
+        impl<A, ! E> Pick for <Self = A |-> Out = int>
+        where A: Src<! O = E>, W<A, (() -> int ! (read,E))>: Tag { fn pick(x: A) -> int { 1 } }
+        fn test<A, R>(x: A) -> int where A: PG, A: PM, A: PH, A: Pick<Out = R> { 1 }
+        0
+    "# };
+    expect_generic_fixed_by_impl(src, "R", "int");
+}
+
+/// `(read, X)` and `(read, Y)` are the same effect, so both requirements of `Tag` are of one
+/// application, and what it performs fits both bounds: it is pure. The implementation then applies,
+/// whatever the order of the requirements.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn requirements_with_inputs_that_are_known_as_equal_are_one() {
+    for order in ["A: PG, A: PH", "A: PH, A: PG"] {
+        for bound in ["()", "read"] {
+            let src = formatdoc! { r#"
+                struct W<A, F>(A, F)
+                trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+                trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+                trait Tag<Self |-> ! O> {{ fn tag(x: Self) -> int ! O; }}
+                trait End<Self> {{}}
+                trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+                trait PG<Self |-> ! X> where Self: Src<! O = X>, W<Self, (() -> int ! (read,X))>: Tag<! O = {bound}>, W<Self, (() -> int ! ())>: End, Self: Same<Out = (() -> int ! (read,X))> {{ fn pg(x: Self) -> int ! X; }}
+                trait PH<Self |-> ! Y> where W<Self, (() -> int ! (read,Y))>: Tag<! O = write>, Self: Same<Out = (() -> int ! (read,Y))> {{ fn ph(x: Self) -> int ! Y; }}
+                impl<A, ! E, F> Pick for <Self = A |-> Out = int>
+                where A: Src<! O = E>, W<A, (() -> int ! (read,E))>: Tag<! O = F>, W<A, (() -> int ! F)>: End {{ fn pick(x: A) -> int {{ 1 }} }}
+                fn test<A, R>(x: A) -> int where {order}, A: Pick<Out = R> {{ 1 }}
+                0
+            "# };
+            expect_generic_fixed_by_impl(&src, "R", "int");
+        }
+    }
+}
+
+/// None of the effects of the prerequisite can be `read`. Each is looked at apart, so there can be
+/// many.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_that_do_not_depend_on_one_another_are_compared_apart() {
+    let src = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Src<Self |-> Out> { fn src(x: Self) -> Out; }
+        trait Tag<Self> {}
+        trait Pick<Self |-> Out> { fn pick(x: Self) -> Out; }
+        impl<A, ! E0, E1, E2, E3, E4, E5, E6, E7> Pick for <Self = A |-> Out = int>
+        where A: Src<Out = ((() -> int ! (read,E0)), (() -> int ! (read,E1)), (() -> int ! (read,E2)), (() -> int ! (read,E3)), (() -> int ! (read,E4)), (() -> int ! (read,E5)), (() -> int ! (read,E6)), (() -> int ! (read,E7)))>, W<A, ((() -> int ! E0), (() -> int ! E1), (() -> int ! E2), (() -> int ! E3), (() -> int ! E4), (() -> int ! E5), (() -> int ! E6), (() -> int ! E7))>: Tag { fn pick(x: A) -> int { 1 } }
+        fn test<A, R, ! X0, X1, X2, X3, X4, X5, X6, X7>(x: A) -> int where A: Src<Out = ((() -> int ! X0), (() -> int ! X1), (() -> int ! X2), (() -> int ! X3), (() -> int ! X4), (() -> int ! X5), (() -> int ! X6), (() -> int ! X7))>, W<A, ((() -> int ! read), (() -> int ! read), (() -> int ! read), (() -> int ! read), (() -> int ! read), (() -> int ! read), (() -> int ! read), (() -> int ! read))>: Tag, A: Pick<Out = R> { 1 }
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(0));
+}
+
+/// The two requirements of `Tag` are of one application and state the same effect for it, though they
+/// write it differently: nothing about it is open.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn requirements_that_state_the_same_effect_differently_are_settled() {
+    let rows = [["(read,X)", "(read,Y)", "(read,E)"], ["read"; 3]];
+    for (order, [x, y, e]) in ["A: PG, A: PH", "A: PH, A: PG"]
+        .into_iter()
+        .cartesian_product(rows)
+    {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Tag<Self |-> ! O> {{ fn tag(x: Self) -> int ! O; }}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+            trait PG<Self |-> ! X> where Self: Src<! O = X>, W<Self, (() -> int ! {x})>: Tag<! O = (read,X)>, Self: Same<Out = (() -> int ! (read,X))> {{ fn pg(x: Self) -> int ! X; }}
+            trait PH<Self |-> ! Y> where W<Self, (() -> int ! {y})>: Tag<! O = (read,Y)>, Self: Same<Out = (() -> int ! (read,Y))> {{ fn ph(x: Self) -> int ! Y; }}
+            impl<A, ! E, F> Pick for <Self = A |-> Out = int>
+            where A: Src<! O = E>, W<A, (() -> int ! {e})>: Tag<! O = F> {{ fn pick(x: A) -> int {{ 1 }} }}
+            fn test<A, R>(x: A) -> int where {order}, A: Pick<Out = R> {{ 1 }}
+            0
+        "# };
+        expect_generic_fixed_by_impl(&src, "R", "int");
+    }
+}
+
+/// The two requirements on `Tag` are one, as `Same` gives `(read, X)` and `(read, Y)`: `Tag` performs
+/// `Y`, which is pure.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_of_requirements_that_are_known_as_one_are_combined() {
+    for order in ["A: PG, A: PH", "A: PH, A: PG"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+            trait Tag<Self |-> ! O> {{ fn tag(x: Self) -> int ! O; }}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+            trait PG<Self |-> ! X> where W<Self, (() -> int ! (read,X))>: Tag<! O = ()>, Self: Same<Out = (() -> int ! (read,X))> {{ fn pg(x: Self) -> int ! X; }}
+            trait PH<Self |-> ! Y> where W<Self, (() -> int ! (read,Y))>: Tag<! O = Y>, Self: Same<Out = (() -> int ! (read,Y))> {{ fn ph(x: Self) -> int ! Y; }}
+            impl<A, B, ! F> Pick for <Self = A |-> Out = int>
+            where A: Same<Out = B>, W<A, B>: Tag<! O = F> {{ fn pick(x: A) -> int {{ 1 }} }}
+            fn test<A>(x: A) -> int where {order}, A: Pick<Out = int> {{ 1 }}
+            0
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(0));
+    }
+}
+
+/// As above, but `Tag` gives a type that holds the effect.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn output_types_of_requirements_that_are_known_as_one_are_equal() {
+    for order in ["A: PG, A: PH", "A: PH, A: PG"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Tag<Self |-> Out> {{ fn tag(x: Self) -> Out; }}
+            trait End<Self> {{}}
+            trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+            trait PG<Self |-> ! X> where Self: Src<! O = X>, W<Self, (() -> int ! (read,X))>: Tag<Out = (() -> int ! ())>, W<Self, (() -> int ! ())>: End, Self: Same<Out = (() -> int ! (read,X))> {{ fn pg(x: Self) -> int ! X; }}
+            trait PH<Self |-> ! Y> where W<Self, (() -> int ! (read,Y))>: Tag<Out = (() -> int ! Y)>, Self: Same<Out = (() -> int ! (read,Y))> {{ fn ph(x: Self) -> int ! Y; }}
+            impl<A, ! E, F> Pick for <Self = A |-> Out = int>
+            where A: Src<! O = E>, W<A, (() -> int ! (read,E))>: Tag<Out = (() -> int ! F)>, W<A, (() -> int ! F)>: End {{ fn pick(x: A) -> int {{ 1 }} }}
+            fn test<A, R>(x: A) -> int where {order}, A: Pick<Out = R> {{ 1 }}
+            0
+        "# };
+        expect_generic_fixed_by_impl(&src, "R", "int");
+    }
+}
+
+/// The code calls `tag` with one of the two forms of an input, whichever the requirement has.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn code_uses_a_requirement_whose_inputs_are_known_as_equal() {
+    for order in ["A: PG, A: PH", "A: PH, A: PG"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+            trait Tag<Self |-> Out> {{ fn tag(x: Self) -> Out; }}
+            trait PG<Self |-> ! X> where W<Self, (() -> int ! (read,X))>: Tag<Out = int>, Self: Same<Out = (() -> int ! (read,X))> {{ fn pg(x: Self) -> int ! X; }}
+            trait PH<Self |-> ! Y> where Self: Same<Out = (() -> int ! (read,Y))> {{ fn ph(x: Self) -> int ! Y; }}
+            fn seven() -> int {{ 7 }}
+            impl Same for <Self = int |-> Out = (() -> int ! read)> {{ fn same(x: int) -> (() -> int ! read) {{ seven }} }}
+            impl PG for <Self = int |-> ! X = ()> {{ fn pg(x: int) -> int {{ x }} }}
+            impl PH for <Self = int |-> ! Y = ()> {{ fn ph(x: int) -> int {{ x }} }}
+            impl<! E> Tag for <Self = W<int, (() -> int ! E)> |-> Out = int> {{ fn tag(x: W<int, (() -> int ! E)>) -> int {{ x.0 + 2 }} }}
+            fn run<A>(x: A) -> int where {order} {{ tag(W(x, same(x))) }}
+            run(20)
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(22));
+    }
+}
+
+/// Each effect of the prerequisite is `G` without `read`: they share `G`, but none depends on
+/// another.
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_that_share_a_declared_one_are_compared_apart() {
+    const COUNT: usize = 14;
+    let list = |of: &dyn Fn(usize) -> String| (0..COUNT).map(of).join(", ");
+    let [effects, given] = ["", "read,"].map(|read| {
+        let row = |index| match read {
+            "" => format!("(() -> int ! E{index})"),
+            _ => format!("(() -> int ! ({read}E{index}))"),
+        };
+        list(&row)
+    });
+    let names = list(&|index| format!("E{index}"));
+    let declared = list(&|_| "(() -> int ! G)".to_owned());
+    let reads = list(&|_| "(() -> int ! read)".to_owned());
+    let src = formatdoc! { r#"
+        struct W<A, F>(A, F)
+        trait Src<Self |-> Out> {{ fn src(x: Self) -> Out; }}
+        trait Tag<Self> {{}}
+        trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+        impl<A, ! {names}> Pick for <Self = A |-> Out = int>
+        where A: Src<Out = ({given})>, W<A, ({effects})>: Tag {{ fn pick(x: A) -> int {{ 1 }} }}
+        fn test<A, R, ! G>(x: A) -> int where A: Src<Out = ({declared})>, W<A, ({reads})>: Tag, A: Pick<Out = R> {{ 1 }}
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(&src), int(0));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_candidate_that_makes_two_requirements_one_gives_them_one_output() {
+    // The candidate for `float` needs `C` to be `int`. Both `Tag` then have the same inputs, as both
+    // rows are what `Same` gives, so it applies only if they state the same output.
+    for order in ["[A]: PG<C = _>, [A]: PH", "[A]: PH, [A]: PG<C = _>"] {
+        let src = |out| {
+            formatdoc! { r#"
+                struct W<A, F>(A, F)
+                trait Small<Self> {{}}
+                trait Big<Self> {{}}
+                trait Source<Self |-> Out> {{ fn src(x: Self) -> Out; }}
+                trait Tag<Self |-> Out> {{ fn tag(x: Self) -> Out; }}
+                trait Same<Self |-> Out> {{ fn same(x: Self) -> Out; }}
+                trait Pick<Self |-> Out> {{ fn pick(x: Self) -> Out; }}
+                trait PG<Self |-> C, ! X> where Self: Source<Out = C>, Self: Same<Out = (() -> int ! (read, X))>, W<C, (() -> int ! (read, X))>: Tag<Out = int> {{ fn pg(x: Self) -> C ! X; }}
+                trait PH<Self |-> ! Y> where Self: Same<Out = (() -> int ! (read, Y))>, W<int, (() -> int ! (read, Y))>: Tag<Out = {out}> {{ fn ph(x: Self) -> int ! Y; }}
+                impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{ fn pick(x: [S]) -> bool {{ true }} }}
+                impl<S> Pick for <Self = [S] |-> Out = float> where [S]: Big, [S]: Source<Out = int> {{ fn pick(x: [S]) -> float {{ 1.0 }} }}
+                fn test<A, R>(x: [A]) -> int where [A]: Small, [A]: Big, {order}, [A]: Pick<Out = R> {{ 1 }}
+                0
+            "# }
+        };
+        expect_generic_fixed_by_impl(&src("bool"), "R", "bool");
+        assert_val_eq!(TestSession::new().run(&src("int")), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn equal_applications_make_others_equal_however_long_the_chain() {
+    // Each link makes the inputs of the next equal, without a change to how they are written.
+    const LINKS: usize = 12;
+    let src = |last: &str, reversed: bool| {
+        let mids = (0..LINKS)
+            .map(|link| format!("trait Mid{link}<Self |-> Out> {{}}\n"))
+            .collect::<String>();
+        let requirements =
+            |name: &str, last: &str| {
+                let row = |link| format!("(() -> int ! (read, {name}{link}))");
+                let mut stated = vec![format!("Self: Same<Out = {}>", row(0))];
+                stated.extend((0..LINKS).map(|link| {
+                    format!("W<Self, {}>: Mid{link}<Out = {}>", row(link), row(link + 1))
+                }));
+                stated.push(format!(
+                    "W<Self, {}>: Tag<Out = (() -> int ! {last})>",
+                    row(LINKS)
+                ));
+                if reversed {
+                    stated.reverse();
+                }
+                let effects = (0..=LINKS).map(|link| format!("{name}{link}")).join(", ");
+                format!(
+                    "trait P{name}<Self |-> ! {effects}> where {} {{}}\n",
+                    stated.join(", ")
+                )
+            };
+        format!(
+            "struct W<A, F>(A, F)\n\
+             trait Same<Self |-> Out> {{}}\n\
+             trait Tag<Self |-> Out> {{}}\n\
+             {mids}{}{}\
+             fn test<A>(x: A) -> int where A: PX, A: PY {{ 1 }}\n\
+             0",
+            requirements("X", "()"),
+            requirements("Y", last),
+        )
+    };
+    for reversed in [false, true] {
+        TestSession::new()
+            .fail_compilation(&src("read", reversed))
+            .expect_invalid_effect_inclusion(effect(PrimitiveEffect::Read), no_effects());
+        assert_val_eq!(TestSession::new().run(&src("()", reversed)), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_impl_that_applies_can_make_another_one_apply_in_any_order() {
+    // Each impl tells that two effects are equal, which no requirement shows, and with which the
+    // next impl applies.
+    const LINKS: usize = 9;
+    let links = |line: &dyn Fn(usize) -> String| (0..LINKS).map(line).collect::<Vec<_>>();
+    let row = |name: &str, link: usize| format!("(() -> int ! (read, {name}{link}))");
+    let traits = links(&|link| {
+        format!(
+            "trait Src{link}<Self |-> Out> {{}}\n\
+             trait Mid{link}<Self |-> Out> {{}}\n\
+             trait Guard{link}<Self> {{}}\n"
+        )
+    });
+    let impls = links(&|link| match link.checked_sub(1) {
+        None => "impl<A, B> Mid0 for <Self = A |-> Out = B> where A: Src0<Out = B> {}\n".into(),
+        Some(before) => format!(
+            "impl<A, B, C> Mid{link} for <Self = A |-> Out = B> \
+             where A: Src{link}<Out = B>, A: Src{before}<Out = C>, W<A, C>: Guard{before} {{}}\n"
+        ),
+    });
+    let sources = links(&|link| format!("Self: Src{link}<Out = {}>", row("X", link)));
+    let guards = links(&|link| format!("W<Self, {}>: Guard{link}", row("Y", link)));
+    let effects = |name: &str| (0..LINKS).map(|link| format!("{name}{link}")).join(", ");
+    for reversed in [false, true] {
+        let mut mids = links(&|link| format!("Self: Mid{link}<Out = {}>", row("Y", link)));
+        if reversed {
+            mids.reverse();
+        }
+        let last = LINKS - 1;
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Pick<Self |-> Out> {{}}
+            {traits}{impls}
+            impl<A, C> Pick for <Self = A |-> Out = int> where A: Src{last}<Out = C>, W<A, C>: Guard{last} {{}}
+            trait PG<Self |-> ! {xs}> where {sources} {{}}
+            trait PH<Self |-> ! {ys}> where {mids}, {guards} {{}}
+            fn test<A, R>(x: A) -> int where A: PG, A: PH, A: Pick<Out = R> {{ 1 }}
+            0
+        "#,
+            traits = traits.concat(),
+            impls = impls.concat(),
+            xs = effects("X"),
+            ys = effects("Y"),
+            sources = sources.join(", "),
+            mids = mids.join(", "),
+            guards = guards.join(", "),
+        };
+        expect_generic_fixed_by_impl(&src, "R", "int");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_candidate_that_makes_requirements_differ_only_by_effects_gives_them_one_structure() {
+    // The candidate for `float` needs `C` to be `int`. The inputs of both `Tag` then differ only by
+    // effects, so one implementation gives both outputs.
+    let src = |first, second| {
+        formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Big<Self> {{}}
+            trait Source<Self |-> Out> {{}}
+            trait Tag<Self |-> Out> {{}}
+            trait PG<Self |-> C> where Self: Source<Out = C>, W<(Self, C), (() -> int ! read)>: Tag<Out = {first}>, W<(Self, int), (() -> int ! write)>: Tag<Out = {second}> {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S> Pick for <Self = [S] |-> Out = float> where [S]: Big, [S]: Source<Out = int> {{}}
+            fn test<A, R>(x: [A]) -> int where [A]: Small, [A]: Big, [A]: PG<C = _>, [A]: Pick<Out = R> {{ 1 }}
+            0
+        "# }
+    };
+    expect_generic_fixed_by_impl(&src("int", "bool"), "R", "bool");
+    for (first, second) in [("int", "int"), ("(() -> int ! ())", "(() -> int ! read)")] {
+        assert_val_eq!(TestSession::new().run(&src(first, second)), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_that_are_known_as_equal_take_their_bounds_together() {
+    // Both `Same` have one output, so `(read, X)` and `(read, Y)` are equal: each of `Src` and `Tag`
+    // performs at most what the bounds of both allow.
+    let src = |requirements: &str, src_bound: &str, tag_bound: &str| {
+        formatdoc! { r#"
+            trait Same<Self |-> Out> {{}}
+            trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+            trait Tag<Self |-> ! O> {{ fn tag(x: Self) -> int ! O; }}
+            trait PG<Self |-> ! X> where Self: Src<! O = (read, X)>, Self: Same<Out = (() -> int ! (read, X))> {{}}
+            trait PH<Self |-> ! Y> where Self: Tag<! O = (read, Y)>, Self: Same<Out = (() -> int ! (read, Y))> {{}}
+            fn test<A>(x: A) -> int where {requirements}, A: Src<! O = {src_bound}>, A: Tag<! O = {tag_bound}> {{ tag(x) }}
+            impl Same for <Self = int |-> Out = (() -> int ! read)> {{}}
+            impl Src for <Self = int |-> ! O = ()> {{ fn src(x: int) -> int {{ x }} }}
+            impl Tag for <Self = int |-> ! O = ()> {{ fn tag(x: int) -> int {{ x }} }}
+            impl PG for <Self = int |-> ! X = read> {{}}
+            impl PH for <Self = int |-> ! Y = read> {{}}
+            test(17)
+        "# }
+    };
+    for requirements in ["A: PG, A: PH", "A: PH, A: PG"] {
+        for (src_bound, tag_bound) in [
+            ("read", "(read, write)"),
+            ("(read, write)", "read"),
+            ("(read, write)", "(read, fallible)"),
+        ] {
+            let src = src(requirements, src_bound, tag_bound);
+            assert_val_eq!(TestSession::new().run(&src), int(17));
+        }
+        TestSession::new()
+            .fail_compilation(&src(requirements, "()", "read"))
+            .expect_invalid_effect_inclusion(effect(PrimitiveEffect::Read), no_effects());
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_circle_of_prerequisites_closes_when_a_type_variable_carries_the_effects() {
+    // `P` and `Q` require each other and have outputs, so no implementation of either applies, and
+    // only the candidate for `bool` is left. Each time round, binding `A` or `F` to the function
+    // gives its effect a new variable.
+    let src = |function: &str, out: &str| {
+        formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait P<Self |-> Out> {{}}
+            trait Q<Self |-> Out> {{}}
+            trait Pick<Self |-> Out> {{}}
+            trait Small<Self> {{}}
+            trait Big<Self> {{}}
+            impl<A, F> P for <Self = W<A, F> |-> Out = int> where W<A, F>: Q<Out = int> {{}}
+            impl<A, F> Q for <Self = W<A, F> |-> Out = int> where W<A, F>: P<Out = int> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S> Pick for <Self = [S] |-> Out = int> where [S]: Big, W<S, {function}>: P<Out = int> {{}}
+            fn test<A, R>(x: [A]) -> int where [A]: Small, [A]: Big, [A]: Pick<Out = {out}> {{ 1 }}
+            0
+        "# }
+    };
+    for function in [
+        "(() -> int)",
+        "(() -> int ! read)",
+        "((S) -> int ! (read, write))",
+    ] {
+        // `R` is not used where the output is written.
+        let written = src(function, "bool").replace("<A, R>", "<A>");
+        assert_val_eq!(TestSession::new().run(&written), int(0));
+        expect_generic_fixed_by_impl(&src(function, "R"), "R", "bool");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_circle_of_prerequisites_closes_when_each_round_makes_a_new_type() {
+    // As above, where each time round makes a `C`, which `Src` gives, before or after the circle is
+    // entered: until then the application is another instance, and then the same.
+    let src = |prerequisites: &str, given: &str, out: &str| {
+        formatdoc! { r#"
+            struct W<A, B, F>(A, B, F)
+            trait Src<Self |-> Out> {{}}
+            trait P<Self |-> Out> {{}}
+            trait Pick<Self |-> Out> {{}}
+            trait Small<Self> {{}}
+            trait Big<Self> {{}}
+            impl<A, B, C, F> P for <Self = W<A, B, F> |-> Out = int> where {prerequisites} {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S> Pick for <Self = [S] |-> Out = int> where [S]: Big, W<S, int, (() -> int ! read)>: P<Out = int> {{}}
+            fn test<A, R>(x: [A]) -> int where [A]: Src<Out = {given}>, [A]: Small, [A]: Big, [A]: Pick<Out = {out}> {{ 1 }}
+            0
+        "# }
+    };
+    for prerequisites in [
+        "W<A, C, F>: P<Out = int>, [A]: Src<Out = C>",
+        "[A]: Src<Out = C>, W<A, C, F>: P<Out = int>",
+    ] {
+        for given in ["int", "(() -> int ! write)"] {
+            let written = src(prerequisites, given, "bool").replace("<A, R>", "<A>");
+            assert_val_eq!(TestSession::new().run(&written), int(0));
+            expect_generic_fixed_by_impl(&src(prerequisites, given, "R"), "R", "bool");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn effects_do_not_tell_whether_another_implementation_could_apply() {
+    // The `int` implementation asks for `Bridge` with `read`, for which the contract gives `U`, which
+    // is not `Good`, and the `float` one with `write`, for which it gives `V`, which is. Both could
+    // apply: an implementation is selected with all effects ignored.
+    let by_read = "impl<S, C, ! E> Pick for <Self = [S] |-> Out = int> where [S]: S1<Out = (() -> int ! E)>, [S]: S3<Out = C>, W<[S], (() -> int ! E)>: Bridge, C: Mark {}";
+    let by_write = "impl<S, C, ! E> Pick for <Self = [S] |-> Out = float> where [S]: S2<Out = (() -> int ! E)>, [S]: S3<Out = C>, W<[S], (() -> int ! E)>: Bridge, C: Mark {}";
+    let src = |impls: &[&str]| {
+        let impls = impls.join("\n");
+        formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Mark<Self> {{}}
+            impl Mark for int {{}}
+            trait S1<Self |-> Out> {{}}
+            trait S2<Self |-> Out> {{}}
+            trait S3<Self |-> Out> {{}}
+            trait Good<Self> {{}}
+            trait Tg<Self |-> Out> {{}}
+            trait Bridge<Self> {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<A, F, B> Bridge for W<A, F> where W<A, F>: Tg<Out = B>, B: Good {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            {impls}
+            fn test<A, R, U, V>(x: [A], u: U, v: V) -> int
+            where
+                [A]: Small,
+                [A]: S1<Out = (() -> int ! read)>,
+                [A]: S2<Out = (() -> int ! write)>,
+                [A]: S3<Out = _>,
+                W<[A], (() -> int ! read)>: Tg<Out = U>,
+                W<[A], (() -> int ! write)>: Tg<Out = V>,
+                V: Good,
+                [A]: Pick<Out = R>
+            {{ 1 }}
+            0
+        "# }
+    };
+    for impls in [
+        &[by_read][..],
+        &[by_write],
+        &[by_read, by_write],
+        &[by_write, by_read],
+    ] {
+        assert_val_eq!(TestSession::new().run(&src(impls)), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn what_could_apply_does_not_depend_on_which_effect_is_known_first() {
+    // `Choose` gives `V`, which the contract gives for `write` only. The `int` implementation could
+    // apply whatever `Source` gives, whichever of its prerequisites is looked at first.
+    let prerequisites = [
+        "[S]: Choose<Out = B>",
+        "[S]: Source<Out = (() -> int ! E)>",
+        "W<[S], (() -> int ! E)>: Tg<Out = B>",
+    ];
+    for prerequisites in prerequisites.iter().permutations(prerequisites.len()) {
+        let prerequisites = prerequisites.into_iter().join(", ");
+        let src = |given: &str| {
+            formatdoc! { r#"
+                struct W<A, F>(A, F)
+                trait Small<Self> {{}}
+                trait Choose<Self |-> Out> {{}}
+                trait Source<Self |-> Out> {{}}
+                trait Tg<Self |-> Out> {{}}
+                trait Pick<Self |-> Out> {{}}
+                impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+                impl<S, B, ! E> Pick for <Self = [S] |-> Out = int> where {prerequisites} {{}}
+                fn test<A, R, U, V>(x: [A], u: U, v: V) -> int
+                where
+                    [A]: Small,
+                    [A]: Choose<Out = V>,
+                    [A]: Source<Out = (() -> int ! {given})>,
+                    W<[A], (() -> int ! read)>: Tg<Out = U>,
+                    W<[A], (() -> int ! write)>: Tg<Out = V>,
+                    [A]: Pick<Out = R>
+                {{ 1 }}
+                0
+            "# }
+        };
+        for given in ["read", "write"] {
+            assert_val_eq!(TestSession::new().run(&src(given)), int(0));
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_with_the_inputs_does_not_hide_another_that_could_get_them() {
+    // `Hd` hides the input of a second `Tg` requirement. If it is `int`, that one gives `V` as asked,
+    // where the one which has `int` already gives `U`.
+    let prerequisites = [
+        "[S]: Choose<Out = B>",
+        "W<[S], int, (() -> int ! write)>: Tg<Out = B>",
+        "[S]: Hd<M = int, T = B>",
+    ];
+    for prerequisites in prerequisites.iter().permutations(prerequisites.len()) {
+        let prerequisites = prerequisites.into_iter().join(", ");
+        for hidden in ["_", "int"] {
+            let src = formatdoc! { r#"
+                struct W<A, D, F>(A, D, F)
+                trait Small<Self> {{}}
+                trait Choose<Self |-> Out> {{}}
+                trait Tg<Self |-> Out> {{}}
+                trait Hd<Self |-> M, T> where W<Self, M, (() -> int ! write)>: Tg<Out = T> {{}}
+                trait Pick<Self |-> Out> {{}}
+                impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+                impl<S, B> Pick for <Self = [S] |-> Out = int> where {prerequisites} {{}}
+                fn test<A, R, U, V>(x: [A], u: U, v: V) -> int
+                where
+                    [A]: Small,
+                    [A]: Choose<Out = V>,
+                    [A]: Hd<M = {hidden}, T = V>,
+                    W<[A], int, (() -> int ! read)>: Tg<Out = U>,
+                    [A]: Pick<Out = R>
+                {{ 1 }}
+                0
+            "# };
+            assert_val_eq!(TestSession::new().run(&src), int(0));
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_says_nothing_of_another_effect_than_its_own() {
+    // One implementation gives `Tg` for every function, and its output can differ with the effect. So
+    // that the contract has it give `U` for `read` does not prevent it from giving `V` for `write`.
+    for hidden in ["_", "int"] {
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Mark<Self> {{}}
+            impl Mark for int {{}}
+            trait Hidden<Self |-> Out> {{}}
+            trait Choose<Self |-> Out> {{}}
+            trait Src<Self |-> Out> {{}}
+            trait Tg<Self |-> Out> {{}}
+            impl<A, F, O> Tg for <Self = W<A, F> |-> Out = O> where W<A, F>: Src<Out = O> {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S, B, C> Pick for <Self = [S] |-> Out = int>
+            where
+                [S]: Choose<Out = B>,
+                W<S, (() -> int ! write)>: Tg<Out = B>,
+                [S]: Hidden<Out = C>,
+                C: Mark
+            {{}}
+            fn test<A, R, U, V>(x: [A], u: U, v: V) -> int
+            where
+                [A]: Small,
+                [A]: Choose<Out = V>,
+                [A]: Hidden<Out = {hidden}>,
+                W<A, (() -> int ! read)>: Src<Out = U>,
+                W<A, (() -> int ! write)>: Src<Out = V>,
+                W<A, (() -> int ! read)>: Tg<Out = U>,
+                [A]: Pick<Out = R>
+            {{ 1 }}
+            0
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_circle_of_prerequisites_closes_when_each_round_has_its_own_effect() {
+    // Each time round, the effect comes from the output of another prerequisite. As `P` has an
+    // output, the circle does not hold, so the `int` implementation cannot apply.
+    let prerequisites = ["[A]: Src<! O = E>", "W<A, (() -> int ! E)>: Q<Out = int>"];
+    for prerequisites in prerequisites.iter().permutations(prerequisites.len()) {
+        let prerequisites = prerequisites.into_iter().join(", ");
+        let src = |given: &str, output: &str| {
+            formatdoc! { r#"
+                struct W<A, F>(A, F)
+                trait Src<Self |-> ! O> {{ fn src(x: Self) -> int ! O; }}
+                trait P<Self |-> Out> {{}}
+                trait Q<Self |-> Out> {{}}
+                trait Small<Self> {{}}
+                trait Big<Self> {{}}
+                impl<A, F, ! E> P for <Self = W<A, F> |-> Out = int> where {prerequisites} {{}}
+                impl<A> Q for <Self = A |-> Out = int> where A: P<Out = int> {{}}
+                trait Pick<Self |-> Out> {{}}
+                impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+                impl<S> Pick for <Self = [S] |-> Out = int>
+                where [S]: Big, W<S, (() -> int ! read)>: P<Out = int> {{}}
+                fn test<A{given}>(x: [A]) -> int
+                where [A]: Src<! O = read>, [A]: Small, [A]: Big, [A]: Pick<Out = {output}> {{ 1 }}
+                0
+            "# }
+        };
+        assert_val_eq!(TestSession::new().run(&src("", "bool")), int(0));
+        expect_generic_fixed_by_impl(&src(", R", "R"), "R", "bool");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_circle_of_prerequisites_does_not_depend_on_their_order() {
+    // `P` asks for `Q` at the `[Y]` that `H` gives: for `[bool]`, `Q` needs `H` to give `[int]`, and
+    // for `[int]`, `[bool]`. So nothing provides `P`. With independent variables in place of `Y`, it
+    // would look the same as the application that it is a prerequisite of.
+    let prerequisites = [
+        "[A]: H<Out = [Y]>",
+        "W<A, [Y]>: P",
+        "W<A, X>: Mark",
+        "W<A, X>: Q",
+    ];
+    for prerequisites in prerequisites.iter().permutations(prerequisites.len()) {
+        let prerequisites = prerequisites.into_iter().join(", ");
+        let src = formatdoc! { r#"
+            struct W<A, X>(A, X)
+            trait Small<Self> {{}}
+            trait Mark<Self> {{}}
+            impl<A, Z> Mark for W<A, [Z]> {{}}
+            trait H<Self |-> Out> {{}}
+            trait Q<Self> {{}}
+            impl<A> Q for W<A, [bool]> where [A]: H<Out = [int]> {{}}
+            impl<A> Q for W<A, [int]> where [A]: H<Out = [bool]> {{}}
+            trait P<Self> {{}}
+            impl<A, X, Y> P for W<A, X> where {prerequisites} {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S, X> Pick for <Self = [S] |-> Out = int> where W<S, X>: P, S: Repr<Is = X> {{}}
+            fn test<A, R>(x: [A]) -> int where [A]: H<Out = _>, [A]: Small, [A]: Pick<Out = R> {{ 1 }}
+            0
+        "# };
+        expect_generic_fixed_by_impl(&src, "R", "bool");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn what_could_apply_does_not_depend_on_which_implementation_is_looked_at_first() {
+    // Both alternatives ask for `Bridge`, one with `read` and one with `write`. The contract gives
+    // `Tg` for `read`, and for what `Hd` hides.
+    let by_read = "impl<S, D, B> Pick for <Self = [S] |-> Out = int> where [S]: Hd<M = (() -> int ! read), D = D, T = B>, [S]: Bridge {}";
+    let by_write = "impl<S, D, B> Pick for <Self = [S] |-> Out = float> where [S]: Hd<M = (() -> int ! write), D = D, T = B>, [S]: Bridge {}";
+    for impls in [[by_read, by_write], [by_write, by_read]] {
+        let impls = impls.join("\n");
+        let src = formatdoc! { r#"
+            struct W<A, D, F>(A, D, F)
+            trait Small<Self> {{}}
+            trait Tg<Self |-> Out> {{}}
+            trait Hd<Self |-> M, D, T> where W<Self, D, M>: Tg<Out = T> {{}}
+            trait Bridge<Self> {{}}
+            impl<A, F, B> Bridge for [A] where [A]: Hd<M = F, D = int, T = B> {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            {impls}
+            fn test<A, R, U, V>(x: [A], u: U, v: V) -> int
+            where
+                [A]: Small,
+                [A]: Hd<M = _, D = _, T = V>,
+                W<[A], int, (() -> int ! read)>: Tg<Out = U>,
+                [A]: Pick<Out = R>
+            {{ 1 }}
+            0
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(0));
+    }
+    // `Bridge` can hold for the second part of what `Src` gives, and not for the first.
+    let first = "impl<S, B, C> Pick for <Self = [S] |-> Out = int> where [S]: Src<Out = (B, C)>, W<[S], B>: Bridge {}";
+    let second = "impl<S, B, C> Pick for <Self = [S] |-> Out = float> where [S]: Src<Out = (B, C)>, W<[S], C>: Bridge {}";
+    for impls in [[first, second], [second, first]] {
+        let impls = impls.join("\n");
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Src<Self |-> Out> {{}}
+            trait Mark<Self> {{}}
+            impl Mark for bool {{}}
+            trait Bridge<Self> {{}}
+            impl<A, X> Bridge for W<A, X> where A: Src<Out = (int, bool)>, X: Mark {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            {impls}
+            fn test<A, R>(x: [A]) -> int where [A]: Small, [A]: Src<Out = _>, [A]: Pick<Out = R> {{ 1 }}
+            0
+        "# };
+        assert_val_eq!(TestSession::new().run(&src), int(0));
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_followed_implementation_gives_what_the_contract_does() {
+    // `Source` asks for what `Get` gives, and then gives an effect for which the contract has `Tg`
+    // give `bool`. So the `int` implementation cannot apply, though one of `Tg` gives `int`.
+    let prerequisites = [
+        "W<[S], D>: Source<Out = (() -> int ! E)>",
+        "W<[S], (() -> int ! E)>: Tg<Out = int>",
+        "[S]: Get<Out = D>",
+    ];
+    for prerequisites in prerequisites.iter().permutations(prerequisites.len()) {
+        let prerequisites = prerequisites.into_iter().join(", ");
+        let src = formatdoc! { r#"
+            struct W<A, F>(A, F)
+            trait Small<Self> {{}}
+            trait Get<Self |-> Out> {{}}
+            trait Source<Self |-> Out> {{}}
+            trait Tg<Self |-> Out> {{}}
+            trait Mark<Self> {{}}
+            impl Mark for int {{}}
+            trait Src<Self |-> Out> {{}}
+            impl<A, F, C> Tg for <Self = W<A, F> |-> Out = int> where A: Src<Out = C>, C: Mark {{}}
+            trait Pick<Self |-> Out> {{}}
+            impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+            impl<S, D, ! E> Pick for <Self = [S] |-> Out = int> where {prerequisites} {{}}
+            fn test<A, R>(x: [A]) -> int
+            where
+                [A]: Small,
+                [A]: Src<Out = _>,
+                [A]: Get<Out = int>,
+                W<[A], int>: Source<Out = (() -> int ! read)>,
+                W<[A], (() -> int ! read)>: Tg<Out = bool>,
+                [A]: Pick<Out = R>
+            {{ 1 }}
+            0
+        "# };
+        expect_generic_fixed_by_impl(&src, "R", "bool");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_input_found_to_be_a_function_can_differ_by_its_effect() {
+    // `Bridge` asks for `Tg` at what `Ch` and `Dh` give: functions, which is known only once their
+    // outputs are related. The contract gives `Tg` for `read` and for `write`.
+    let header = indoc! { r#"
+        struct W<A, F>(A, F)
+        trait Small<Self> {}
+        trait Ch<Self |-> Out> {}
+        trait Dh<Self |-> Out> {}
+        trait First<Self |-> Out> {}
+        trait Second<Self |-> Out> {}
+        trait Tg<Self |-> Out> {}
+        trait Bridge<Self> {}
+        trait Pick<Self |-> Out> {}
+        impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {}
+        impl<S, X, Y, B, C> Bridge for [S]
+        where
+            S: Ch<Out = X>,
+            S: Dh<Out = Y>,
+            S: First<Out = B>,
+            S: Second<Out = C>,
+            W<S, X>: Tg<Out = B>,
+            W<S, Y>: Tg<Out = C>
+        {}
+    "# };
+    let user = indoc! { r#"
+        fn test<A, R, U, V>(x: A, u: U, v: V) -> int
+        where
+            [A]: Small,
+            A: Ch<Out = (() -> int ! read)>,
+            A: Dh<Out = _>,
+            A: First<Out = U>,
+            A: Second<Out = V>,
+            W<A, (() -> int ! read)>: Tg<Out = U>,
+            W<A, (() -> int ! write)>: Tg<Out = V>,
+            [A]: Pick<Out = R>
+        { 1 }
+        0
+    "# };
+    let by_read = "impl<S> Pick for <Self = [S] |-> Out = int> where S: Dh<Out = (() -> int ! read)>, [S]: Bridge {}";
+    let by_write = "impl<S> Pick for <Self = [S] |-> Out = float> where S: Dh<Out = (() -> int ! write)>, [S]: Bridge {}";
+    for impls in [
+        vec![by_read],
+        vec![by_read, by_write],
+        vec![by_write, by_read],
+    ] {
+        let src = format!("{header}{}\n{user}", impls.join("\n"));
+        assert_val_eq!(TestSession::new().run(&src), int(0), "{src}");
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn a_requirement_of_the_contract_can_end_an_apparent_circle() {
+    // `Tg` for `write` asks for `Tg` for `read`, which the contract gives.
+    let src = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait Small<Self> {}
+        trait P<Self> {}
+        trait Ch<Self |-> Out> {}
+        trait Dh<Self |-> Out> {}
+        trait Tg<Self |-> Out> {}
+        trait Th<Self |-> Out> {}
+        trait Pick<Self |-> Out> {}
+        impl<A, B, C, D> Tg for <Self = W<A, B> |-> Out = C>
+        where W<A, B>: Th<Out = C>, W<A, (() -> int ! read)>: Tg<Out = D> {}
+        impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {}
+        impl<S, C> Pick for <Self = [S] |-> Out = int>
+        where W<S, int>: P, S: Ch<Out = C>, W<S, (() -> int ! write)>: Tg<Out = C>, S: Dh<Out = int> {}
+        fn test<A, R, U, V>(x: A, u: U, v: V) -> int
+        where
+            W<A, (() -> int ! write)>: Th<Out = V>,
+            A: Ch<Out = V>,
+            A: Dh<Out = _>,
+            W<A, int>: P,
+            W<A, (() -> int ! read)>: Tg<Out = U>,
+            [A]: Small,
+            [A]: Pick<Out = R>
+        { 1 }
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(0));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn what_could_apply_is_not_reused_where_it_would_be_met_again() {
+    // Looking for `P` giving `int` meets `P` giving `bool` for another instance of its input, and
+    // stops there. Looking for the latter on its own finds that nothing provides it. It is asked for
+    // directly, or through `H`.
+    for asked in ["W<A, T, Y>: P<Out = bool>", "W<A, T, Y>: H"] {
+        let to_int = "impl<S, T, X> Pick for <Self = [(S, T)] |-> Out = int> where [(S, T)]: Big, W<S, T, X>: P<Out = int>, S: Repr<Is = X> {}";
+        let to_float = format!(
+            "impl<A, T, Y> Pick for <Self = [(A, T)] |-> Out = float> where [(A, T)]: Big, {asked}, A: Repr<Is = Y> {{}}"
+        );
+        for impls in [[to_int, &to_float], [&to_float, to_int]] {
+            let impls = impls.join("\n");
+            let src = formatdoc! { r#"
+                struct W<A, T, X>(A, T, X)
+                trait Small<Self> {{}}
+                trait Big<Self> {{}}
+                trait H<Self> {{}}
+                trait P<Self |-> Out> {{}}
+                trait Pick<Self |-> Out> {{}}
+                impl<A, T, Z> H for W<A, T, Z> where W<A, T, Z>: P<Out = bool> {{}}
+                impl<A, T, X, Y> P for <Self = W<A, T, X> |-> Out = int> where T: Repr<Is = Y>, {asked} {{}}
+                impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+                {impls}
+                fn test<A, T, R>(x: [(A, T)]) -> int
+                where [(A, T)]: Small, [(A, T)]: Big, [(A, T)]: Pick<Out = R>
+                {{ 1 }}
+                0
+            "# };
+            assert_val_eq!(TestSession::new().run(&src), int(0), "{src}");
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn an_application_met_again_for_another_output_is_no_circle() {
+    // `Tg` for `write` must give `V`. It is given through `Th`, which asks for `Tg` for `read`, which
+    // gives `U`, through what the contract says of `Th`.
+    let src = indoc! { r#"
+        struct W<A, B>(A, B)
+        trait Small<Self> {}
+        trait P<Self> {}
+        trait Dh<Self |-> Out> {}
+        trait Tg<Self |-> Out> {}
+        trait Th<Self |-> Out> {}
+        trait Src<Self> {}
+        trait Pick<Self |-> Out> {}
+        impl<A, B, C> Tg for <Self = W<A, B> |-> Out = C> where W<A, B>: Th<Out = C> {}
+        impl<U, V, B> Th for <Self = W<(U, V), B> |-> Out = V>
+        where W<(U, V), B>: Src, W<(U, V), (() -> int ! read)>: Tg<Out = U> {}
+        impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {}
+        impl<U, V> Pick for <Self = [(U, V)] |-> Out = int>
+        where [(U, V)]: P, W<(U, V), (() -> int ! write)>: Tg<Out = V>, [(U, V)]: Dh<Out = int> {}
+        fn test<R, U, V>(u: U, v: V) -> int
+        where
+            W<(U, V), (() -> int ! write)>: Src,
+            [(U, V)]: Dh<Out = _>,
+            [(U, V)]: P,
+            W<(U, V), (() -> int ! read)>: Th<Out = U>,
+            [(U, V)]: Small,
+            [(U, V)]: Pick<Out = R>
+        { 1 }
+        0
+    "# };
+    assert_val_eq!(TestSession::new().run(src), int(0));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn what_could_apply_is_reused_on_every_path_that_it_does_not_depend_on() {
+    // Each level asks for the same three applications of the next one, so there are 3^9 paths, and
+    // nothing on a path is met again.
+    let levels = 9;
+    let src = formatdoc! { r#"
+        struct W<A, N, T, X>(A, N, T, X)
+        trait Small<Self> {{}}
+        trait Big<Self> {{}}
+        trait Guard<Self> {{}}
+        trait Step<Self> {{}}
+        trait Pick<Self |-> Out> {{}}
+        impl<A, T, X> Step for W<A, int, T, X> {{}}
+        impl<A, N, T, Y> Step for W<A, [N], T, int>
+        where [A]: Guard, A: Repr<Is = Y>, W<A, N, int, Y>: Step, W<A, N, bool, Y>: Step, W<A, N, float, Y>: Step {{}}
+        impl<A, N, T, Y> Step for W<A, [N], T, bool>
+        where [A]: Guard, A: Repr<Is = Y>, W<A, N, int, Y>: Step, W<A, N, bool, Y>: Step, W<A, N, float, Y>: Step {{}}
+        impl<S> Pick for <Self = [S] |-> Out = bool> where [S]: Small {{}}
+        impl<S, X> Pick for <Self = [S] |-> Out = int>
+        where [S]: Big, S: Repr<Is = X>, W<S, {open}int{close}, int, X>: Step {{}}
+        fn test<A, R>(x: A) -> int where [A]: Guard, [A]: Small, [A]: Big, [A]: Pick<Out = R> {{ 1 }}
+        0
+    "#, open = "[".repeat(levels), close = "]".repeat(levels) };
+    assert_val_eq!(TestSession::new().run(&src), int(0));
+}
+
+#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn reaching_the_nesting_limit_does_not_depend_on_the_order_of_prerequisites() {
+    // Looking for `Gate` on its own ends just before the limit, and through `Far` just after.
+    let last = 126;
+    let chain = (0..=last)
+        .map(|n| format!("trait L{n}<Self> {{}}"))
+        .chain((0..last).map(|n| format!("impl<A> L{n} for [A] where [A]: L{} {{}}", n + 1)))
+        .join("\n");
+    let is_limit_reached = |prerequisites: &str| {
+        let src = formatdoc! { r#"
+            struct W<A, X>(A, X)
+            trait Small<Self> {{}}
+            trait Big<Self> {{}}
+            trait Hd<Self |-> Out> {{}}
+            trait Gate<Self> {{}}
+            trait Far<Self> {{}}
+            trait Pick<Self |-> Out> {{}}
+            {chain}
+            impl<A, X> Gate for W<A, X> where [A]: Small {{}}
+            impl<A> Gate for W<A, int> where [A]: Big, [A]: L0 {{}}
+            impl<A, X> Far for W<A, X> where W<A, X>: Gate {{}}
+            impl<S, X> Pick for <Self = [S] |-> Out = bool> where S: Hd<Out = X>, {prerequisites} {{}}
+            fn test<A>(x: A) -> int where [A]: Small, [A]: Big, A: Hd<Out = _>, [A]: Pick<Out = bool> {{ 1 }}
+            0
+        "# };
+        TestSession::new().try_compile_and_run(&src).is_err()
+    };
+    assert_eq!(
+        is_limit_reached("W<S, X>: Gate, W<S, X>: Far"),
+        is_limit_reached("W<S, X>: Far, W<S, X>: Gate"),
+    );
 }

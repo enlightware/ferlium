@@ -22,9 +22,7 @@
 //! does not depend on the order of the inclusions. A choice can still give a variable two
 //! declared effects, a row that no signature can express.
 
-use super::effect_solver::{
-    BoundSource, Ceiling, EffectInclusion, EffectSolver, RowBound, narrow_ceilings,
-};
+use super::effect_solver::{BoundSource, Ceiling, EffectInclusion, EffectSolver};
 use crate::{
     FxHashMap, FxHashSet,
     compiler::error::InternalCompilationError,
@@ -189,26 +187,6 @@ impl EffectSolver {
         self.settle_and_read_needs().map(|_| ())
     }
 
-    /// The variables of a trial that a choice could give more, once the facts are added. A fact
-    /// can contradict what the trial read. None is added then, and every variable that could take
-    /// something is open, also where only a fact would exclude it.
-    pub(super) fn open_destinations(&mut self) -> Vec<EffectVar> {
-        let snapshot = self.snapshot();
-        let settled = self.settle_and_read_needs();
-        if let Ok((flows, needs)) = settled {
-            self.commit(snapshot);
-            let open = flows.without_implied(&needs).into_iter();
-            return open
-                .flat_map(|need| need.destinations.iter().copied())
-                .collect();
-        }
-        self.rollback_to(snapshot);
-        let undecided = self.deferred_inclusions.clone().into_iter();
-        undecided
-            .flat_map(|inclusion| self.split_inclusion(&inclusion).upper_vars)
-            .collect()
-    }
-
     /// Settle the deferred inclusions, and return the needs that remain, which all leave a
     /// choice.
     fn settle_and_read_needs(&mut self) -> Result<(Flows, Vec<Need>), InternalCompilationError> {
@@ -274,43 +252,55 @@ impl EffectSolver {
         let mut kept = Vec::new();
         for inclusion in self.deferred_inclusions.clone() {
             let split = self.split_inclusion(&inclusion);
-            // With only atoms on its right, an inclusion bounds from above, which a trial leaves
-            // out. So it does if the variables were made before it, or were read.
-            if self.in_trial() && split.upper_vars.is_empty() {
-                kept.push(inclusion);
-            } else {
-                inclusions.push((inclusion, split));
-            }
+            inclusions.push((inclusion, split));
         }
+        self.bound_lower_vars(&inclusions)?;
         let flows = self.read_flows(&inclusions);
         let mut needs = Vec::new();
         for (inclusion, split) in inclusions {
-            // A ceiling may follow from this inclusion only: it stays when the inclusion goes.
-            for var in &split.lower_vars {
-                let Some(row) = flows.ceilings.get(var) else {
-                    continue;
-                };
-                let known = self.class(*var).ceiling;
-                if known.is_some_and(|ceiling| ceiling.row == *row) {
-                    continue;
-                }
-                let ceiling = Ceiling {
-                    row: row.clone(),
-                    source: BoundSource {
-                        span: inclusion.upper_span,
-                        origin: inclusion.origin.clone(),
-                    },
-                };
-                self.add_ceiling(*var, ceiling, &inclusion.origin)?;
-            }
             let count = needs.len();
             self.read_needs_of(&inclusion, &split, &flows, &mut needs)?;
             if needs.len() > count {
                 kept.push(inclusion);
             }
         }
-        self.deferred_inclusions = kept;
+        self.set_deferred_inclusions(kept);
         Ok((flows, needs))
+    }
+
+    /// Bound the variables on the left of `inclusions` whose right side is bounded.
+    fn bound_lower_vars(
+        &mut self,
+        inclusions: &[(EffectInclusion, SplitInclusion)],
+    ) -> Result<(), InternalCompilationError> {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (inclusion, split) in inclusions {
+                let mut row = split.upper_atoms.clone();
+                let bounded = split.upper_vars.iter().all(|var| {
+                    let ceiling = self.class(*var).ceiling;
+                    ceiling.map(|ceiling| row.extend(&ceiling.row)).is_some()
+                });
+                if !bounded {
+                    continue;
+                }
+                for var in &split.lower_vars {
+                    let known = self.class(*var).ceiling;
+                    if known.is_some_and(|known| known.row.difference(&row).is_empty()) {
+                        continue;
+                    }
+                    let source = BoundSource {
+                        span: inclusion.upper_span,
+                        origin: inclusion.origin.clone(),
+                    };
+                    let ceiling = Ceiling::new(row.clone(), source);
+                    self.add_ceiling(*var, ceiling, &inclusion.origin)?;
+                    changed = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn read_needs_of(
@@ -369,11 +359,8 @@ impl EffectSolver {
         // What its variables may come to hold.
         for var in &split.lower_vars {
             let atoms = flows.ceilings.get(var).unwrap_or(&flows.named);
-            let mut parts = atoms
-                .difference(&held)
-                .iter()
-                .map(Part::Atom)
-                .collect::<Vec<_>>();
+            let beyond = atoms.difference(&held);
+            let mut parts = beyond.iter().map(Part::Atom).collect::<Vec<_>>();
             parts.push(Part::Other);
             for part in parts {
                 let mut upper_vars = split.upper_vars.iter();
@@ -395,20 +382,12 @@ impl EffectSolver {
 
     /// Read what `inclusions` name and flow into, with the greatest solution of all inclusions.
     fn read_flows(&mut self, inclusions: &[(EffectInclusion, SplitInclusion)]) -> Flows {
-        let mut bounds = Vec::new();
         let mut reached = Vec::new();
         let mut named = EffType::empty();
         for (_, split) in inclusions {
             named.extend(&split.lower_atoms);
             named.extend(&split.upper_atoms);
             reached.extend(split.lower_vars.iter().chain(&split.upper_vars).copied());
-            for var in &split.lower_vars {
-                bounds.push(RowBound {
-                    var: *var,
-                    atoms: split.upper_atoms.clone(),
-                    targets: split.upper_vars.clone(),
-                });
-            }
         }
         let mut flows = Flows::default();
         while let Some(var) = reached.pop() {
@@ -423,14 +402,7 @@ impl EffectSolver {
             for (target, mask) in class.successors {
                 let target = self.table.find(target);
                 let target_class = self.class(target);
-                // What flows into a variable that a trial read is left out, as it is a row then.
-                let is_read = self.in_trial() && Self::is_row(&target_class);
-                if !target_class.rigid && target_class.alias.is_none() && !is_read {
-                    bounds.push(RowBound {
-                        var,
-                        atoms: mask.clone(),
-                        targets: vec![target],
-                    });
+                if !target_class.rigid && target_class.alias.is_none() {
                     successors.push((target, mask));
                     reached.push(target);
                 }
@@ -456,8 +428,6 @@ impl EffectSolver {
             }
         }
         flows.named = named;
-
-        narrow_ceilings(&mut flows.ceilings, &bounds);
         flows
     }
 }
@@ -467,10 +437,7 @@ mod tests {
     use itertools::Itertools;
 
     use super::*;
-    use crate::{
-        parser::location::Location,
-        types::{effects::PrimitiveEffect, type_inference::effect_solver::EffectRelating},
-    };
+    use crate::{parser::location::Location, types::effects::PrimitiveEffect};
 
     /// A row of atoms and of variables, given by index.
     #[derive(Clone, Debug)]
@@ -781,29 +748,6 @@ mod tests {
     }
 
     #[test]
-    fn a_contradiction_in_a_trial_hides_no_open_variable() {
-        // `c ⊆ a` and `read ⊆ (c, a)` make `read ⊆ a` a fact, which contradicts that `a` was read
-        // as pure. So it does not decide `read ⊆ (c, d)` either.
-        let mut solver = EffectSolver::default();
-        let first = EffectVar::new(solver.var_count());
-        solver.set_relating(EffectRelating::Trial { first });
-        let vars = (0..3).map(|_| solver.fresh_var()).collect::<Vec<_>>();
-        let [a, c, d] = [0, 1, 2];
-        for statement in [
-            within(row(PURE, [c]), row(PURE, [a])),
-            within(row(READ, []), row(PURE, [c, a])),
-        ] {
-            state(&mut solver, &vars, &statement).unwrap();
-        }
-        let read = solver.unread_classes([vars[a]]);
-        solver.read_at_least_solution(&read);
-        let last = within(row(READ, []), row(PURE, [c, d]));
-        state(&mut solver, &vars, &last).unwrap();
-        let classes = solver.unread_classes([vars[d]]);
-        assert_eq!(solver.upstream_if_settled(&classes), None);
-    }
-
-    #[test]
     fn a_variable_that_became_a_row_does_not_prevent_minimizing() {
         // `b ⊆ e` is stated before `b = (read, d)`, where nothing observes `d`.
         let [b, c, d, e] = [0, 1, 2, 3];
@@ -841,6 +785,37 @@ mod tests {
     }
 
     #[test]
+    fn an_error_names_the_limit_that_excludes_the_effect() {
+        let mut solver = EffectSolver::default();
+        let one = EffType::single_variable;
+        let [read, write, fallible] = [
+            PrimitiveEffect::Read,
+            PrimitiveEffect::Write,
+            PrimitiveEffect::Fallible,
+        ]
+        .map(|effect| EffType::single(Effect::Primitive(effect)));
+        let at = |start| Location::new(start, start + 1, Location::new_synthesized().source_id());
+        let (x, c) = (solver.fresh_var(), solver.fresh_var());
+        solver
+            .add_effect_inclusion(&one(x), at(1), &read.union(&write), at(2))
+            .unwrap();
+        solver
+            .add_effect_inclusion(&one(x), at(3), &one(c), at(4))
+            .unwrap();
+        solver
+            .add_effect_inclusion(&one(c), at(5), &read.union(&fallible), at(6))
+            .unwrap();
+        let error = solver
+            .add_effect_inclusion(&fallible, at(7), &one(x), at(8))
+            .unwrap_err();
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("start: 2") && !error.contains("start: 6"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn settling_leaves_choices_open() {
         // `read ⊆ (a, b)`, settled before `b ⊆ ()` is known.
         let span = Location::new_synthesized();
@@ -859,30 +834,6 @@ mod tests {
         solver.finalize().unwrap();
         assert!(read.difference(&solver.substitute_var(a)).is_empty());
         assert_eq!(solver.substitute_var(b), EffType::empty());
-    }
-
-    #[test]
-    fn a_trial_settles_a_variable_that_no_choice_can_reach() {
-        // `read ⊆ (a, b)`, `read ⊆ (b, c)` and `b = c`: `b` takes `read`, and `a` nothing.
-        let span = Location::new_synthesized();
-        let read = EffType::single(Effect::Primitive(PrimitiveEffect::Read));
-        let mut solver = EffectSolver::default();
-        let first = EffectVar::new(solver.var_count());
-        solver.set_relating(EffectRelating::Trial { first });
-        let a = solver.fresh_var();
-        let (b, c) = (solver.fresh_var_ty(), solver.fresh_var_ty());
-        let first_row = EffType::single_variable(a).union(&b);
-        solver
-            .add_effect_inclusion(&read, span, &first_row, span)
-            .unwrap();
-        solver
-            .add_effect_inclusion(&read, span, &b.union(&c), span)
-            .unwrap();
-        let classes = solver.unread_classes([a]);
-        assert_eq!(solver.upstream_if_settled(&classes), None);
-        solver.unify_same_effect(&b, span, &c, span).unwrap();
-        let classes = solver.unread_classes([a]);
-        assert_eq!(solver.upstream_if_settled(&classes), Some(classes.clone()));
     }
 
     /// The solutions of `statements` for `atom`: each is the set of the variables that hold it.
@@ -1016,6 +967,95 @@ mod tests {
             upper.0.extend(&more.0);
             upper.1.extend(more.1);
             within(lower, upper)
+        }
+    }
+
+    /// A row that was read, stored and read again is the row read afresh.
+    #[test]
+    fn reading_a_stored_row_again_reads_it_afresh() {
+        let mut random = Random::new();
+        for _ in 0..4_000 {
+            let mut statements = random.inclusions();
+            for _ in 0..random.below(3) {
+                statements.push(random.simple_equality());
+            }
+            statements.push(Statement::Settle);
+            random.shuffle(&mut statements);
+            let mut solver = EffectSolver::default();
+            solver.fresh_rigid_var(None);
+            let vars = (0..VARS).map(|_| solver.fresh_var()).collect::<Vec<_>>();
+            let rows = (0..4)
+                .map(|_| {
+                    let row = Random::row(random.atoms & random.below(8), random.below(1 << VARS));
+                    let mut effects = row.0;
+                    for v in row.1 {
+                        effects.insert(Effect::Variable(vars[v]));
+                    }
+                    effects
+                })
+                .collect::<Vec<_>>();
+            let mut stored: Vec<(usize, EffType)> = Vec::new();
+            let mut ok = true;
+            for statement in &statements {
+                if state(&mut solver, &vars, statement).is_none() {
+                    ok = false;
+                    break;
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    stored.push((i, solver.substitute(row)));
+                    stored.push((i, solver.normalize(row)));
+                }
+                for (i, old) in &stored {
+                    let old_n = solver.normalize(old);
+                    let old_s = solver.substitute(old);
+                    let fresh_s = solver.substitute(&rows[*i]);
+                    assert_eq!(
+                        old_s, fresh_s,
+                        "substituted {old} of {} {statements:?}",
+                        rows[*i]
+                    );
+                    // Normalizing keeps the least atoms that a substituted row holds.
+                    let fresh_n = solver.normalize(&rows[*i]);
+                    assert_eq!(
+                        old_n, fresh_n,
+                        "normalized {old} of {} {statements:?}",
+                        rows[*i]
+                    );
+                }
+            }
+            if ok && solver.finalize().is_ok() {
+                for (i, old) in &stored {
+                    assert_eq!(
+                        solver.substitute(old),
+                        solver.substitute(&rows[*i]),
+                        "published {old} {statements:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `c = (atoms, x)` where `x` is bounded by some of the atoms.
+    #[test]
+    fn covered_equalities_in_any_order() {
+        let mut random = Random::new();
+        for _ in 0..4_000 {
+            let mut statements = random.inclusions();
+            let c = random.below(VARS);
+            let x = (c + 1 + random.below(VARS - 1)) % VARS;
+            let atoms = random.atoms & (1 + random.below(7));
+            statements.push(Statement::Equal(c, Random::row(atoms, 1 << x)));
+            statements.push(within(
+                Random::row(0, 1 << [c, x][random.below(2)]),
+                Random::row(atoms, 0),
+            ));
+            let observed = random.below(1 << VARS);
+            let rows = solve_observing(VARS, observed, &statements).map(|r| without_names(&r));
+            for _ in 0..6 {
+                random.shuffle(&mut statements);
+                let again = solve_observing(VARS, observed, &statements).map(|r| without_names(&r));
+                assert_eq!(again, rows, "{observed} {statements:?}");
+            }
         }
     }
 
@@ -1181,41 +1221,6 @@ mod tests {
         }
     }
 
-    /// What a trial finds settled does not depend on what was stated about other variables
-    /// before it, nor on having asked already.
-    #[test]
-    fn a_trial_is_isolated_from_what_precedes_it() {
-        let mut random = Random::new();
-        for _ in 0..2_000 {
-            let before = random.inclusions();
-            let statements = random.inclusions();
-            let answers = [&before[..], &[]].map(|before| {
-                let (mut solver, _) = solver_after(VARS, before)?;
-                let first = EffectVar::new(solver.var_count());
-                solver.set_relating(EffectRelating::Trial { first });
-                // The declared effect is an atom of both.
-                let vars = (0..VARS).map(|_| solver.fresh_var()).collect::<Vec<_>>();
-                for statement in &statements {
-                    state(&mut solver, &vars, statement)?;
-                }
-                let mut ask = || {
-                    let settled = vars.iter().map(|var| {
-                        let classes = solver.unread_classes([*var]);
-                        let upstream = solver.upstream_if_settled(&classes)?;
-                        Some(upstream.len())
-                    });
-                    settled.collect::<Vec<_>>()
-                };
-                let answer = ask();
-                assert_eq!(ask(), answer);
-                Some(answer)
-            });
-            if answers[0].is_some() {
-                assert_eq!(answers[0], answers[1], "{before:?} before {statements:?}");
-            }
-        }
-    }
-
     /// Settling adds facts only: each solution stays one.
     #[test]
     fn settling_keeps_every_solution() {
@@ -1240,31 +1245,6 @@ mod tests {
                 statements.push(Statement::Equal(index, Row(row.clone(), vec![])));
             }
             assert_eq!(solve(VARS, &statements), Some(rows), "{statements:?}");
-        }
-    }
-
-    /// Whatever a trial states and reads, a variable that nothing relates is settled.
-    #[test]
-    fn a_trial_settles_an_unrelated_variable() {
-        let mut random = Random::new();
-        for _ in 0..4_000 {
-            let mut solver = EffectSolver::default();
-            solver.fresh_rigid_var(None);
-            let first = EffectVar::new(solver.var_count());
-            solver.set_relating(EffectRelating::Trial { first });
-            let vars = (0..VARS).map(|_| solver.fresh_var()).collect::<Vec<_>>();
-            let unrelated = solver.fresh_var();
-            let statements = random.inclusions();
-            for statement in &statements {
-                state(&mut solver, &vars, statement).unwrap();
-                if random.below(3) == 0 {
-                    let read = solver.unread_classes([vars[random.below(VARS)]]);
-                    solver.read_at_least_solution(&read);
-                }
-                let classes = solver.unread_classes([unrelated]);
-                let upstream = solver.upstream_if_settled(&classes);
-                assert_eq!(upstream, Some(classes), "{statements:?}");
-            }
         }
     }
 }

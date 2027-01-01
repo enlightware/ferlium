@@ -7036,14 +7036,14 @@ impl TypeInference {
         self.effects.make_dependent_effect(deps)
     }
 
-    /// Make the two effects equal and fuse their dependencies
-    pub fn unify_effects(
+    /// Make the two effects equal.
+    pub fn unify_same_effect(
         &mut self,
-        eff1: &EffType,
-        eff2: &EffType,
+        current: &EffType,
+        target: &EffType,
         span: Location,
-    ) -> Result<EffType, InternalCompilationError> {
-        self.effects.unify_effects(eff1, eff2, span)
+    ) -> Result<(), InternalCompilationError> {
+        self.effects.unify_same_effect(current, span, target, span)
     }
 
     pub fn unify(

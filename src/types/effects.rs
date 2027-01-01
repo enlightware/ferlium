@@ -27,6 +27,10 @@ pub enum PrimitiveEffect {
     Fallible,
 }
 
+impl PrimitiveEffect {
+    pub const ALL: [Self; 3] = [Self::Read, Self::Write, Self::Fallible];
+}
+
 impl Display for PrimitiveEffect {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use PrimitiveEffect::*;
@@ -76,12 +80,6 @@ impl Display for Effect {
         }
     }
 }
-
-const PRIMITIVE_EFFECTS: [PrimitiveEffect; 3] = [
-    PrimitiveEffect::Read,
-    PrimitiveEffect::Write,
-    PrimitiveEffect::Fallible,
-];
 
 type InlineVarBits = usize;
 type PrimitiveEffectsStorage = u16;
@@ -139,7 +137,7 @@ impl Iterator for PrimitiveEffectsIter {
     type Item = PrimitiveEffect;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(effect) = PRIMITIVE_EFFECTS.get(self.index).copied() {
+        while let Some(effect) = PrimitiveEffect::ALL.get(self.index).copied() {
             self.index += 1;
             if self.bits.contains(effect) {
                 return Some(effect);
@@ -222,7 +220,7 @@ impl EffType {
 
     /// The row of every primitive effect, the largest row without variables.
     pub fn all_primitives() -> Self {
-        Self::multiple_primitive(&PRIMITIVE_EFFECTS)
+        Self::multiple_primitive(&PrimitiveEffect::ALL)
     }
 
     pub fn multiple_primitive(effects: &[PrimitiveEffect]) -> Self {
